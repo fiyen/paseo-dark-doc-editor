@@ -1,0 +1,73 @@
+{
+  "name": "paseo-dark-doc-editor",
+  "version": "1.0.0",
+  "description": "Dual-mode Word and WPS document editor for Paseo (ONLYOFFICE WYSIWYG + Canvas lossless review) with native AgentChat collaboration.",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "author": "fiyen & Gemini Neon",
+  "contributors": [
+    {
+      "name": "fiyen",
+      "url": "https://github.com/fiyen"
+    },
+    {
+      "name": "Gemini Neon"
+    }
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fiyen/paseo-dark-doc-editor.git"
+  },
+  "homepage": "https://github.com/fiyen/paseo-dark-doc-editor#readme",
+  "bugs": {
+    "url": "https://github.com/fiyen/paseo-dark-doc-editor/issues"
+  },
+  "keywords": [
+    "paseo",
+    "paseo-plugin",
+    "docx",
+    "word",
+    "wps",
+    "onlyoffice",
+    "document-editor",
+    "annotations",
+    "ai-agent"
+  ],
+  "type": "module",
+  "files": [
+    "paseo-plugin.json",
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "INSTALL_FOR_AI.md",
+    "llms.txt",
+    "OVERVIEW.md",
+    "OVERVIEW.*.md",
+    "assets/",
+    "index.client.ts",
+    "index.client.tsx",
+    "index.server.ts",
+    "index.server.tsx",
+    "client/",
+    "server/",
+    "shared/",
+    "scripts/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "jszip": "^3.10.1"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.21.6",
+    "@tanstack/react-query": "^5.90.11",
+    "@types/node": "^20.9.0",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4",
+    "zod": "^4.4.3"
+  }
+}

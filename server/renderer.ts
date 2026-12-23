@@ -1,0 +1,311 @@
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { access, mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import type { DocBlock, PageBox, RenderedPage } from "../shared/types";
+import { decodeXml } from "./ooxml";
+
+const execFileAsync = promisify(execFile);
+
+const CACHE_BASE = path.join(os.homedir(), ".cache", "dark-doc-editor");
+const inflight = new Map<string, Promise<RenderedCacheResult>>();
+
+export interface RenderedPageMeta {
+  page: number;
+  width: number;
+  height: number;
+  pngPath: string;
+  boxes: PageBox[];
+}
+
+export interface RenderedCacheResult {
+  pages: RenderedPageMeta[];
+  pdfPath: string;
+}
+
+async function findBinary(candidates: readonly string[]): Promise<string | null> {
+  for (const bin of candidates) {
+    if (bin.includes("/")) {
+      try {
+        await access(bin);
+        return bin;
+      } catch {
+        continue;
+      }
+    } else {
+      try {
+        const { stdout } = await execFileAsync("which", [bin], { timeout: 3000 });
+        const found = stdout.trim();
+        if (found) return found;
+      } catch {
+        continue;
+      }
+    }
+  }
+  return null;
+}
+
+let cachedLibreOfficeInfo: { available: boolean; path: string | null; version: string | null } | null = null;
+
+export async function detectLibreOffice(): Promise<{ available: boolean; path: string | null; version: string | null }> {
+  if (cachedLibreOfficeInfo?.available) return cachedLibreOfficeInfo;
+  const bin = await findBinary(["/usr/local/bin/soffice", "/usr/bin/soffice", "soffice", "libreoffice"]);
+  if (!bin) return { available: false, path: null, version: null };
+  try {
+    const { stdout } = await execFileAsync(bin, ["--version"], { timeout: 5000 });
+    cachedLibreOfficeInfo = { available: true, path: bin, version: stdout.trim().split("\n")[0] ?? null };
+    return cachedLibreOfficeInfo;
+  } catch {
+    cachedLibreOfficeInfo = { available: true, path: bin, version: null };
+    return cachedLibreOfficeInfo;
+  }
+}
+
+function normalizeMatchText(s: string): string {
+  return s.replace(/\s+/g, "").toLowerCase();
+}
+
+function matchBlockForLine(lineText: string, blocks: readonly DocBlock[]): string | null {
+  const normLine = normalizeMatchText(lineText);
+  if (normLine.length < 2) return null;
+
+  let bestId: string | null = null;
+  let bestScore = 0;
+
+  for (const block of blocks) {
+    const normBlock = normalizeMatchText(block.text);
+    if (!normBlock) continue;
+    if (normBlock === normLine) return block.id;
+    if (normBlock.includes(normLine)) {
+      const score = normLine.length / Math.max(normBlock.length, 1) + 0.5;
+      if (score > bestScore) {
+        bestScore = score;
+        bestId = block.id;
+      }
+    } else if (normLine.includes(normBlock) && normBlock.length >= 4) {
+      const score = normBlock.length / Math.max(normLine.length, 1) + 0.3;
+      if (score > bestScore) {
+        bestScore = score;
+        bestId = block.id;
+      }
+    }
+  }
+
+  return bestScore >= 0.35 ? bestId : null;
+}
+
+function parseBboxXml(xml: string, blocks: readonly DocBlock[]): Array<{ width: number; height: number; boxes: PageBox[] }> {
+  const pages: Array<{ width: number; height: number; boxes: PageBox[] }> = [];
+  const pageRe = /<page\b([^>]*)>([\s\S]*?)<\/page>/g;
+  let pm: RegExpExecArray | null;
+
+  while ((pm = pageRe.exec(xml)) !== null) {
+    const attrs = pm[1] ?? "";
+    const inner = pm[2] ?? "";
+    const widthMatch = /width="([\d.]+)"/.exec(attrs);
+    const heightMatch = /height="([\d.]+)"/.exec(attrs);
+    const pw = Number.parseFloat(widthMatch?.[1] ?? "595") || 595;
+    const ph = Number.parseFloat(heightMatch?.[1] ?? "842") || 842;
+
+    const boxes: PageBox[] = [];
+    const lineRe = /<line\b([^>]*)>([\s\S]*?)<\/line>/g;
+    let lm: RegExpExecArray | null;
+    while ((lm = lineRe.exec(inner)) !== null) {
+      const lAttrs = lm[1] ?? "";
+      const lInner = lm[2] ?? "";
+      const xMin = Number.parseFloat(/xMin="([\d.]+)"/.exec(lAttrs)?.[1] ?? "0");
+      const yMin = Number.parseFloat(/yMin="([\d.]+)"/.exec(lAttrs)?.[1] ?? "0");
+      const xMax = Number.parseFloat(/xMax="([\d.]+)"/.exec(lAttrs)?.[1] ?? "0");
+      const yMax = Number.parseFloat(/yMax="([\d.]+)"/.exec(lAttrs)?.[1] ?? "0");
+
+      const words: string[] = [];
+      const wordRe = /<word\b[^>]*>([\s\S]*?)<\/word>/g;
+      let wm: RegExpExecArray | null;
+      while ((wm = wordRe.exec(lInner)) !== null) {
+        words.push(decodeXml(wm[1] ?? ""));
+      }
+      const text = words.join(" ").trim();
+      if (!text) continue;
+
+      const x = Math.max(0, Math.min(1, xMin / pw));
+      const y = Math.max(0, Math.min(1, yMin / ph));
+      const w = Math.max(0.01, Math.min(1 - x, (xMax - xMin) / pw));
+      const h = Math.max(0.008, Math.min(1 - y, (yMax - yMin) / ph));
+
+      boxes.push({
+        x,
+        y,
+        w,
+        h,
+        text,
+        blockId: matchBlockForLine(text, blocks),
+      });
+    }
+
+    pages.push({ width: pw, height: ph, boxes });
+  }
+
+  return pages;
+}
+
+export async function renderDocumentPages(
+  absPath: string,
+  version: string,
+  dpi: number,
+  blocks: readonly DocBlock[],
+): Promise<RenderedCacheResult> {
+  const key = createHash("sha1").update(`${absPath}|${version}|${dpi}`).digest("hex").slice(0, 20);
+  const existing = inflight.get(key);
+  if (existing) return existing;
+
+  const task = doRender(absPath, key, dpi, blocks).finally(() => {
+    inflight.delete(key);
+  });
+  inflight.set(key, task);
+  return task;
+}
+
+async function doRender(
+  absPath: string,
+  cacheKey: string,
+  dpi: number,
+  blocks: readonly DocBlock[],
+): Promise<RenderedCacheResult> {
+  const outDir = path.join(CACHE_BASE, cacheKey);
+  const metaPath = path.join(outDir, "meta.json");
+
+  // Reuse cache if valid
+  try {
+    const raw = await readFile(metaPath, "utf8");
+    const cached = JSON.parse(raw) as RenderedCacheResult;
+    if (cached.pages.length > 0) {
+      await stat(cached.pages[0]!.pngPath);
+      return cached;
+    }
+  } catch {
+    // Render fresh
+  }
+
+  const lo = await detectLibreOffice();
+  if (!lo.available || !lo.path) {
+    throw new Error("未检测到 LibreOffice (soffice)，无法进行本地分页渲染。请安装 LibreOffice 或启用 ONLYOFFICE 模式。");
+  }
+  const pdftoppm = await findBinary(["/usr/bin/pdftoppm", "pdftoppm"]);
+  if (!pdftoppm) {
+    throw new Error("未检测到 pdftoppm (poppler-utils)，无法生成页面预览图。");
+  }
+  const pdftotext = await findBinary(["/usr/bin/pdftotext", "pdftotext"]);
+
+  await mkdir(outDir, { recursive: true });
+  const loProfile = path.join(outDir, "lo-profile");
+  await mkdir(loProfile, { recursive: true });
+
+  await execFileAsync(
+    lo.path,
+    [
+      "--headless",
+      "--nologo",
+      "--nodefault",
+      "--nofirststartwizard",
+      `-env:UserInstallation=file://${loProfile}`,
+      "--convert-to",
+      "pdf",
+      "--outdir",
+      outDir,
+      absPath,
+    ],
+    {
+      timeout: 90_000,
+      env: { ...process.env, HOME: os.homedir() },
+    },
+  );
+
+  const files = await readdir(outDir);
+  const pdfFile = files.find((f) => f.toLowerCase().endsWith(".pdf"));
+  if (!pdfFile) {
+    throw new Error("LibreOffice 转换 PDF 失败，未生成输出文件。");
+  }
+  const pdfPath = path.join(outDir, pdfFile);
+
+  const prefix = path.join(outDir, "page");
+  await execFileAsync(pdftoppm, ["-png", "-r", String(dpi), pdfPath, prefix], { timeout: 90_000 });
+
+  let parsedPages: Array<{ width: number; height: number; boxes: PageBox[] }> = [];
+  if (pdftotext) {
+    try {
+      const { stdout } = await execFileAsync(pdftotext, ["-bbox-layout", pdfPath, "-"], {
+        timeout: 30_000,
+        maxBuffer: 25 * 1024 * 1024,
+      });
+      parsedPages = parseBboxXml(stdout, blocks);
+    } catch {
+      // Fall back to empty boxes if pdftotext fails
+    }
+  }
+
+  const outFiles = (await readdir(outDir))
+    .filter((f) => /^page-\d+\.png$/.test(f))
+    .sort((a, b) => {
+      const na = Number.parseInt(/page-(\d+)\.png/.exec(a)?.[1] ?? "0", 10);
+      const nb = Number.parseInt(/page-(\d+)\.png/.exec(b)?.[1] ?? "0", 10);
+      return na - nb;
+    });
+
+  const pages: RenderedPageMeta[] = outFiles.map((file, idx) => {
+    const info = parsedPages[idx];
+    return {
+      page: idx + 1,
+      width: info?.width ?? 595,
+      height: info?.height ?? 842,
+      pngPath: path.join(outDir, file),
+      boxes: info?.boxes ?? [],
+    };
+  });
+
+  const result: RenderedCacheResult = { pages, pdfPath };
+  await writeFile(metaPath, JSON.stringify(result), "utf8");
+  return result;
+}
+
+export async function convertLegacyDocToDocx(absPath: string): Promise<string> {
+  const lo = await detectLibreOffice();
+  if (!lo.available || !lo.path) {
+    throw new Error("未检测到 LibreOffice (soffice)，无法转换旧版文档。");
+  }
+  const dir = path.dirname(absPath);
+  const loProfile = path.join(CACHE_BASE, `conv-${process.pid}-${Date.now()}`);
+  await mkdir(loProfile, { recursive: true });
+  await execFileAsync(
+    lo.path,
+    [
+      "--headless",
+      "--nologo",
+      "--nodefault",
+      "--nofirststartwizard",
+      `-env:UserInstallation=file://${loProfile}`,
+      "--convert-to",
+      "docx",
+      "--outdir",
+      dir,
+      absPath,
+    ],
+    { timeout: 90_000, env: { ...process.env, HOME: os.homedir() } },
+  );
+  const baseName = path.basename(absPath, path.extname(absPath));
+  return path.join(dir, `${baseName}.docx`);
+}
+
+export function attachPageUrls(
+  pages: readonly RenderedPageMeta[],
+  makeUrl: (pngPath: string) => string,
+): RenderedPage[] {
+  return pages.map((p) => ({
+    page: p.page,
+    width: p.width,
+    height: p.height,
+    imageUrl: makeUrl(p.pngPath),
+    boxes: p.boxes,
+  }));
+}

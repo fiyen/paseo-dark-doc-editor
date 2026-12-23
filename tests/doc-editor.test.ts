@@ -1,0 +1,1082 @@
+import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import os from "node:os";
+import path from "node:path";
+import JSZip from "jszip";
+import { defineTranslations } from "@getpaseo/plugin/client";
+import { describe, expect, it } from "vitest";
+import {
+  FULL_NESTED_TRANSLATION_RESOURCES,
+  isChineseLocale,
+  MESSAGES,
+  normalizeUiLocale,
+  PASEO_TRANSLATION_RESOURCES,
+  resolveUiLocale,
+  SUPPORTED_LOCALES,
+  toOnlyOfficeLang,
+  tr,
+} from "../shared/i18n";
+import { enMessages } from "../shared/locales/en";
+import { buildMobilePageFrameHtml } from "../shared/mobile-reader-html";
+import {
+  buildAgentFeedbackPrompt,
+  buildTargetedAskPrompt,
+  buildTargetedEditPrompt,
+} from "../shared/prompts";
+import { DEFAULT_SETTINGS, shouldSyncSettingsDraft } from "../shared/settings";
+import {
+  buildBlockPageIndex,
+  extractSearchSnippets,
+  filterLocateBlocks,
+  findNearestHeading,
+  findNextPageBlockId,
+  formatBlockKindLabel,
+  hitTestPageBoxes,
+  matchTextToBlock,
+} from "../shared/block-locate";
+import {
+  formatRelativeTime,
+  groupDocsByFolder,
+  groupDocsByRecency,
+  isTempOrBackupDoc,
+  matchesDocQuery,
+} from "../shared/doc-organize";
+import { computeAndroidKeyboardInset } from "../shared/keyboard-inset";
+import { orderBridgeCandidates, probeFastestBridgeOrigin } from "../shared/bridge-probe";
+import {
+  type DocBlock,
+  type DocSummary,
+  type RenderedPage,
+  isAiNativeComment,
+  sanitizeUploadFileName,
+  stripAiCommentPrefix,
+} from "../shared/types";
+import { sendMessageToAgent } from "../client/agents";
+import { LocalBridgeServer, signJwtHs256 } from "../server/bridge";
+import { computeBlockDiffs, parseDocxBuffer, patchDocxBuffer } from "../server/ooxml";
+import { renderDocumentPages } from "../server/renderer";
+import {
+  editDocumentBlocks,
+  getDocumentVersionInfo,
+  prepareAgentFeedback,
+  prepareTargetedBlockDispatch,
+} from "../server/service";
+import * as store from "../server/store";
+
+async function createRichTestDocx(): Promise<Buffer> {
+  const zip = new JSZip();
+  zip.file(
+    "[Content_Types].xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/comments.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/>
+</Types>`,
+  );
+  zip.file(
+    "_rels/.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`,
+  );
+  zip.file(
+    "word/_rels/document.xml.rels",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/>
+</Relationships>`,
+  );
+  zip.file(
+    "word/comments.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:comment w:id="1" w:author="Reviewer" w:date="2026-12-22T10:00:00Z">
+    <w:p><w:r><w:t>请把这一段改得更简洁平实</w:t></w:r></w:p>
+  </w:comment>
+</w:comments>`,
+  );
+  zip.file(
+    "word/document.xml",
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:r><w:rPr><w:b/></w:rPr><w:t>一、研究背景与目标</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:jc w:val="both"/></w:pPr>
+      <w:commentRangeStart w:id="1"/>
+      <w:r><w:rPr><w:rFonts w:eastAsia="宋体"/><w:sz w:val="24"/></w:rPr><w:t>本文提出一种用于交通系统分析的新方法。</w:t></w:r>
+      <w:commentRangeEnd w:id="1"/>
+      <w:r><w:commentReference w:id="1"/></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>目标函数定义为：</w:t></w:r>
+      <m:oMath><m:r><m:t>min Z = c^T x</m:t></m:r></m:oMath>
+    </w:p>
+    <w:p>
+      <w:r><w:t>模型假设</w:t></w:r>
+      <w:del w:id="10" w:author="Reviewer" w:date="2026-12-22T10:01:00Z"><w:r><w:delText>旧条件</w:delText></w:r></w:del>
+      <w:ins w:id="11" w:author="Reviewer" w:date="2026-12-22T10:01:00Z"><w:r><w:t>新约束条件</w:t></w:r></w:ins>
+    </w:p>
+    <w:tbl>
+      <w:tblPr><w:tblBorders><w:top w:val="single" w:sz="12"/></w:tblBorders></w:tblPr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>指标</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>数值</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>准确率</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>96.5%</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>`,
+  );
+  return zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+}
+
+describe("Dark Doc Editor core engine", () => {
+  it("parses paragraphs, tables, OMML math, native comments, and tracked changes", async () => {
+    const buf = await createRichTestDocx();
+    const parsed = await parseDocxBuffer(buf);
+
+    expect(parsed.blocks.length).toBe(8);
+    expect(parsed.blocks[0]).toMatchObject({ id: "p:0", kind: "heading", level: 1, text: "一、研究背景与目标" });
+    expect(parsed.blocks[2]).toMatchObject({ id: "p:2", hasMath: true });
+    expect(parsed.blocks[3]!.text).toContain("新约束条件");
+    expect(parsed.blocks[3]!.text).not.toContain("旧条件");
+    expect(parsed.blocks[7]).toMatchObject({ id: "t:0:r1:c1:p0", kind: "table_cell", text: "96.5%" });
+
+    expect(parsed.nativeComments).toHaveLength(1);
+    expect(parsed.nativeComments[0]).toMatchObject({
+      id: "1",
+      author: "Reviewer",
+      text: "请把这一段改得更简洁平实",
+      quotedText: "本文提出一种用于交通系统分析的新方法。",
+      blockId: "p:1",
+    });
+
+    expect(parsed.trackedChanges).toHaveLength(2);
+    expect(parsed.trackedChanges.map((c) => c.kind).sort()).toEqual(["delete", "insert"]);
+  });
+
+  it("losslessly patches paragraph and table cell while preserving styles, borders, math, and comment markers", async () => {
+    const buf = await createRichTestDocx();
+    const before = await parseDocxBuffer(buf);
+
+    const { buffer: patched, applied } = await patchDocxBuffer(buf, [
+      { blockId: "p:1", newText: "本文提出一种交通系统评价方法。" },
+      { blockId: "p:2", newText: "目标函数如下：" },
+      { blockId: "t:0:r1:c1:p0", newText: "98.2%" },
+    ]);
+    expect(applied).toHaveLength(3);
+
+    const after = await parseDocxBuffer(patched);
+    expect(after.blocks[1]!.text).toBe("本文提出一种交通系统评价方法。");
+    expect(after.blocks[2]!.hasMath).toBe(true);
+    expect(after.blocks[2]!.text).toContain("min Z = c^T x");
+    expect(after.blocks[7]!.text).toBe("98.2%");
+    expect(after.nativeComments).toHaveLength(1);
+    expect(after.nativeComments[0]!.quotedText).toBe("本文提出一种交通系统评价方法。");
+
+    // Verify font & table border XML survived intact
+    const zip = await JSZip.loadAsync(patched);
+    const xml = await zip.file("word/document.xml")!.async("string");
+    expect(xml).toContain('w:eastAsia="宋体"');
+    expect(xml).toContain('<w:top w:val="single" w:sz="12"/>');
+
+    const diffs = computeBlockDiffs(before.blocks, after.blocks, "canvas");
+    expect(diffs).toHaveLength(3);
+  });
+
+  it("runs full annotation + direct edit + feedback prompt + agent resolve + LibreOffice page render pipeline", async () => {
+    const tmpWorkspace = await mkdtemp(path.join(os.tmpdir(), "dde-test-"));
+    const docPath = path.join(tmpWorkspace, "draft.docx");
+    await writeFile(docPath, await createRichTestDocx());
+
+    // 1. User adds pin annotation
+    const ann = await store.addAnnotation(tmpWorkspace, "draft.docx", {
+      page: 1,
+      x: 0.35,
+      y: 0.25,
+      blockId: "p:1",
+      quote: "本文提出一种用于交通系统分析的新方法。",
+      body: "请补充说明数据来源。",
+    });
+    expect(ann.number).toBe(1);
+
+    // 2. User directly edits table cell in Canvas mode
+    const editRes = await editDocumentBlocks({
+      root: tmpWorkspace,
+      relPath: "draft.docx",
+      patches: [{ blockId: "t:0:r1:c1:p0", newText: "97.8%" }],
+      source: "canvas",
+      autoBackup: true,
+    });
+    expect(editRes.edits).toHaveLength(1);
+    expect(editRes.edits[0]).toMatchObject({ before: "96.5%", after: "97.8%" });
+
+    // 3. Prepare combined prompt for Agent (explicitly test selective nativeCommentIds & tracked changes)
+    const feedback = await prepareAgentFeedback({
+      root: tmpWorkspace,
+      relPath: "draft.docx",
+      nativeCommentIds: ["1"],
+      includeTrackedChanges: true,
+      extraInstruction: "保持学术论文平实风格",
+      markSent: true,
+    });
+    expect(feedback.counts).toEqual({
+      annotations: 1,
+      nativeComments: 1,
+      trackedChanges: 2,
+      userEdits: 1,
+    });
+    // Also verify excluding native comments works cleanly
+    const cleanFeedback = await prepareAgentFeedback({
+      root: tmpWorkspace,
+      relPath: "draft.docx",
+      nativeCommentIds: [],
+      includeNativeComments: false,
+      includeTrackedChanges: false,
+    });
+    expect(cleanFeedback.counts.nativeComments).toBe(0);
+    expect(cleanFeedback.counts.trackedChanges).toBe(0);
+    expect(feedback.prompt).toContain("请补充说明数据来源");
+    expect(feedback.prompt).toContain("96.5%");
+    expect(feedback.prompt).toContain("97.8%");
+    expect(feedback.prompt).toContain("doc_editor_resolve_notes");
+
+    // 4. Agent resolves items
+    const resolved = await store.resolveItems(tmpWorkspace, "draft.docx", {
+      annotations: [{ idOrNumber: 1, resolution: "已补充数据来源说明" }],
+      nativeCommentIds: [{ id: "1", resolution: "已精简表述" }],
+      acknowledgeUserEdits: true,
+    });
+    expect(resolved).toEqual({
+      resolvedAnnotations: 1,
+      resolvedNativeComments: 1,
+      acknowledgedEdits: 1,
+    });
+
+    // 5. Real LibreOffice + pdftoppm + pdftotext rendering
+    const parsed = await parseDocxBuffer(await readFile(docPath));
+    const st = await stat(docPath);
+    const rendered = await renderDocumentPages(docPath, `${st.mtimeMs}:${st.size}`, 110, parsed.blocks);
+    expect(rendered.pages.length).toBeGreaterThanOrEqual(1);
+    const page1Stat = await stat(rendered.pages[0]!.pngPath);
+    expect(page1Stat.size).toBeGreaterThan(1000);
+    expect(rendered.pages[0]!.boxes.length).toBeGreaterThan(0);
+
+    // 6. LocalBridgeServer endpoints + JWT signing
+    const bridge = new LocalBridgeServer(async () => ({
+      ...DEFAULT_SETTINGS,
+      onlyofficeJwtSecret: "test-secret",
+    }));
+    try {
+      await bridge.ensureStarted();
+      const pageUrl = bridge.registerPageImage(rendered.pages[0]!.pngPath);
+      const imgRes = await fetch(pageUrl);
+      expect(imgRes.status).toBe(200);
+      expect(imgRes.headers.get("content-type")).toBe("image/png");
+
+      const sess = bridge.createOnlyOfficeSession({
+        workspaceRoot: tmpWorkspace,
+        relPath: "draft.docx",
+        absPath: docPath,
+        ext: "docx",
+        version: `${st.mtimeMs}:${st.size}`,
+        darkTheme: true,
+        darkPaper: false,
+      });
+      const editorRes = await fetch(sess.editorUrl);
+      expect(editorRes.status).toBe(200);
+      const html = await editorRes.text();
+      expect(html).toContain("DocsAPI.DocEditor");
+      expect(html).toContain("theme-contrast-dark");
+
+      const jwt = signJwtHs256({ hello: "world" }, "test-secret");
+      expect(jwt.split(".")).toHaveLength(3);
+    } finally {
+      await bridge.close();
+    }
+  }, 45_000);
+
+  it("organizes documents by temp/backup detection, multi-word search, recency, and folder tree", () => {
+    const now = Date.now();
+    const mk = (relPath: string, mtimeOffsetMs: number, openAnnotations = 0): DocSummary => {
+      const parts = relPath.split("/");
+      const name = parts.pop()!;
+      return {
+        relPath,
+        name,
+        folder: parts.join("/"),
+        ext: "docx",
+        size: 12000,
+        mtimeMs: now - mtimeOffsetMs,
+        version: "1:12000",
+        openAnnotations,
+        nativeComments: 0,
+        trackedChanges: 0,
+        pendingUserEdits: 0,
+      };
+    };
+
+    const docs = [
+      mk("docs/proposal_final.docx", 60_000),
+      mk("docs/过程文件/proposal_v1_backup.docx", 120_000),
+      mk("reports/quarter1/summary_a.docx", 3_600_000, 3),
+      mk("archive/old_draft.docx", 20 * 86_400_000),
+    ];
+
+    expect(isTempOrBackupDoc(docs[0]!)).toBe(false);
+    expect(isTempOrBackupDoc(docs[1]!)).toBe(true);
+    expect(isTempOrBackupDoc(docs[3]!)).toBe(true);
+    expect(matchesDocQuery(docs[2]!, "quarter1 summary_a")).toBe(true);
+    expect(matchesDocQuery(docs[2]!, "quarter1 summary_b")).toBe(false);
+
+    const recency = groupDocsByRecency(docs, new Set(["docs/proposal_final.docx"]), now);
+    expect(recency[0]!.id).toBe("pinned");
+    expect(recency[1]!.id).toBe("feedback");
+
+    const folders = groupDocsByFolder(docs);
+    expect(folders[folders.length - 1]!.isTempFolder).toBe(true);
+  });
+
+  it("locates blocks accurately (including duplicate disambiguation, snippets, page index) and dispatches targeted session edits", async () => {
+    const sampleBlocks: DocBlock[] = [
+      { id: "p:0", kind: "heading", level: 1, text: "1 研究背景", hasMath: false, hasImage: false },
+      { id: "p:1", kind: "paragraph", text: "本段为通用说明，用于测试重复段落消歧。", hasMath: false, hasImage: false },
+      { id: "p:2", kind: "paragraph", text: "上文紧接第一章的独特内容。", hasMath: false, hasImage: false },
+      { id: "p:3", kind: "heading", level: 2, text: "4.2 关键性能指标", hasMath: false, hasImage: false },
+      { id: "p:4", kind: "paragraph", text: "本段为通用说明，用于测试重复段落消歧。", hasMath: false, hasImage: false },
+      { id: "p:5", kind: "paragraph", text: "系统端到端响应延迟控制在200ms以内，基准测试误差降至1.25%。", hasMath: false, hasImage: false },
+    ];
+
+    // Disambiguate duplicate paragraph using nextText
+    const disambig = matchTextToBlock(sampleBlocks, {
+      paragraphText: "本段为通用说明，用于测试重复段落消歧。",
+      nextText: "系统端到端响应延迟控制在200ms以内",
+    });
+    expect(disambig?.block.id).toBe("p:4");
+    expect(disambig?.confidence).toBe("exact");
+
+    // Nearest heading lookup & multi-word search across section heading + body
+    expect(findNearestHeading(sampleBlocks, "p:5")).toBe("4.2 关键性能指标");
+    const filtered = filterLocateBlocks(sampleBlocks, "性能指标 1.25%");
+    expect(filtered.map((b) => b.id)).toEqual(["p:5"]);
+
+    // Search snippets for ONLYOFFICE SearchNext
+    const snippets = extractSearchSnippets("1. 本方案采用分布式缓存机制，将系统端到端响应延迟控制在200ms以内。其余说明略。");
+    expect(snippets.length).toBeGreaterThanOrEqual(1);
+    expect(snippets[0]).toContain("本方案采用分布式缓存机制");
+
+    // Block page index aggregates multi-line boxes for the same blockId
+    const fakePages: RenderedPage[] = [
+      {
+        page: 3,
+        width: 595,
+        height: 842,
+        imageUrl: "",
+        boxes: [
+          { x: 0.1, y: 0.2, w: 0.8, h: 0.03, text: "系统端到端响应延迟", blockId: "p:5" },
+          { x: 0.1, y: 0.24, w: 0.6, h: 0.03, text: "降至1.25%", blockId: "p:5" },
+        ],
+      },
+    ];
+    const pageMap = buildBlockPageIndex(fakePages);
+    expect(pageMap.get("p:5")?.page).toBe(3);
+    expect(pageMap.get("p:5")?.rect.h).toBeCloseTo(0.07, 4);
+
+    // Hit-test selects wide lines accurately even when tapping near left edge, groups all boxes of block, and ignores far margins
+    const hitBoxes = [
+      { x: 0.1, y: 0.2, w: 0.8, h: 0.03, text: "第一段长文本左侧", blockId: "p:5" },
+      { x: 0.1, y: 0.24, w: 0.6, h: 0.03, text: "第一段第二行", blockId: "p:5" },
+      { x: 0.1, y: 0.30, w: 0.18, h: 0.03, text: "左列标签", blockId: "t:0:r0:c0:p0" },
+      { x: 0.30, y: 0.30, w: 0.60, h: 0.03, text: "右列正文内容", blockId: "t:0:r0:c1:p0" },
+    ];
+    const hitLeft = hitTestPageBoxes(hitBoxes, 0.14, 0.215);
+    expect(hitLeft?.blockId).toBe("p:5");
+    expect(hitLeft?.boxes).toHaveLength(2);
+    const hitRightCell = hitTestPageBoxes(hitBoxes, 0.65, 0.315);
+    expect(hitRightCell?.blockId).toBe("t:0:r0:c1:p0");
+    expect(hitTestPageBoxes(hitBoxes, 0.5, 0.92)).toBeNull();
+    expect(findNextPageBlockId(hitBoxes, "p:5")).toBe("t:0:r0:c0:p0");
+    expect(findNextPageBlockId(hitBoxes, "t:0:r0:c0:p0")).toBe("t:0:r0:c1:p0");
+
+    // End-to-end targeted dispatch on a real docx + ONLYOFFICE embedded plugin endpoints
+    const tmpWorkspace = await mkdtemp(path.join(os.tmpdir(), "dde-locate-test-"));
+    const docPath = path.join(tmpWorkspace, "target.docx");
+    await writeFile(docPath, await createRichTestDocx());
+
+    const dispatch = await prepareTargetedBlockDispatch({
+      root: tmpWorkspace,
+      relPath: "target.docx",
+      blockId: null,
+      selectedText: "交通系统分析",
+      paragraphText: "本文提出一种用于交通系统分析的新方法。",
+      page: 1,
+      instruction: "把这段改得更平实具体，写明适用道路场景。",
+      targetAgentId: "agent_12345678",
+      targetAgentTitle: "文档润色会话",
+      recordAnnotation: true,
+    });
+
+    expect(dispatch.resolvedBlockId).toBe("p:1");
+    expect(dispatch.annotation?.status).toBe("sent");
+    expect(dispatch.annotation?.targetAgentId).toBe("agent_12345678");
+    expect(dispatch.annotation?.targetAgentTitle).toBe("文档润色会话");
+    expect(dispatch.prompt).toContain("[DarkDoc快改]");
+    expect(dispatch.prompt).toContain("`p:1`");
+    expect(dispatch.prompt).toContain("交通系统分析");
+    expect(dispatch.prompt).toContain("把这段改得更平实具体");
+    expect(dispatch.prompt).toContain(`resolveAnnotationNumber: ${dispatch.annotation!.number}`);
+    expect(dispatch.prompt).toContain("doc_editor_patch_paragraphs");
+
+    // Ask/chat intent: generates [DarkDoc提问], forbids editing .docx, and never records an annotation
+    const askDispatch = await prepareTargetedBlockDispatch({
+      root: tmpWorkspace,
+      relPath: "target.docx",
+      blockId: "p:1",
+      selectedText: "交通系统分析",
+      paragraphText: "本文提出一种用于交通系统分析的新方法。",
+      page: 1,
+      instruction: "这是什么，给我解释一下。",
+      targetAgentId: "agent_12345678",
+      targetAgentTitle: "文档润色会话",
+      recordAnnotation: true,
+      intent: "ask",
+    });
+    expect(askDispatch.resolvedBlockId).toBe("p:1");
+    expect(askDispatch.annotation).toBeNull();
+    expect(askDispatch.prompt).toContain("[DarkDoc提问]");
+    expect(askDispatch.prompt).not.toContain("[DarkDoc快改]");
+    expect(askDispatch.prompt).toContain("不要修改");
+    expect(askDispatch.prompt).toContain("不要调用");
+    expect(askDispatch.prompt).toContain("交通系统分析");
+    expect(askDispatch.prompt).toContain("这是什么，给我解释一下。");
+
+    // Verify agent edit records lastAgentPatch for ONLYOFFICE in-place partial updates
+    const editRes = await editDocumentBlocks({
+      root: tmpWorkspace,
+      relPath: "target.docx",
+      patches: [{ blockId: "p:1", newText: "本文提出一种面向城市路网评估的交通分析新方法。" }],
+      source: "agent",
+      autoBackup: false,
+    });
+    expect(editRes.appliedCount).toBe(1);
+    const verAfterEdit = await getDocumentVersionInfo(tmpWorkspace, "target.docx");
+    expect(verAfterEdit.lastAgentPatch?.version).toBe(editRes.version);
+    expect(verAfterEdit.lastAgentPatch?.patches[0]?.blockId).toBe("p:1");
+    expect(verAfterEdit.lastAgentPatch?.patches[0]?.inPlaceSafe).toBe(true);
+    expect(verAfterEdit.lastAgentPatch?.patches[0]?.after).toContain("城市路网评估");
+
+    // Verify ONLYOFFICE bridge exposes embedded system plugin assets including in-place patching
+    const bridge = new LocalBridgeServer(async () => DEFAULT_SETTINGS);
+    try {
+      await bridge.ensureStarted();
+      const sess = bridge.createOnlyOfficeSession({
+        workspaceRoot: tmpWorkspace,
+        relPath: "target.docx",
+        absPath: docPath,
+        ext: "docx",
+        version: "1:100",
+        darkTheme: true,
+        darkPaper: false,
+      });
+      const editorHtml = await (await fetch(sess.editorUrl)).text();
+      expect(editorHtml).toContain("pluginsData");
+      expect(editorHtml).toContain("asc.{D4E2A910-7B3F-4E88-9C51-DA8C0DE71222}");
+      expect(editorHtml).toContain("patch-result");
+      expect(editorHtml).toContain('"name":"Reviewer"');
+
+      const token = sess.editorPath.split("/").pop()!;
+      const origin = bridge.getLocalOrigin();
+      const cfgRes = await fetch(`${origin}/__dde__/oo-plugin/${token}/config.json`);
+      expect(cfgRes.status).toBe(200);
+      const cfg = (await cfgRes.json()) as {
+        guid: string;
+        variations: Array<{ isSystem: boolean; events: string[] }>;
+      };
+      expect(cfg.guid).toBe("asc.{D4E2A910-7B3F-4E88-9C51-DA8C0DE71222}");
+      expect(cfg.variations[0]!.isSystem).toBe(true);
+      expect(cfg.variations[0]!.events).toContain("onClick");
+      expect(cfg.variations[0]!.events).toContain("onExternalMouseUp");
+
+      const codeRes = await fetch(`${origin}/__dde__/oo-plugin/${token}/code.js`);
+      expect(codeRes.status).toBe(200);
+      const code = await codeRes.text();
+      expect(code).toContain("AddContextMenuItem");
+      expect(code).toContain("SearchNext");
+      expect(code).toContain("GetCurrentParagraph");
+      expect(code).toContain("selection-sync");
+      expect(code).toContain("onExternalMouseUp");
+      expect(code).toContain("apply-patches");
+
+      const compactHtml = await (await fetch(`${sess.editorUrl}?compact=1`)).text();
+      expect(compactHtml).toContain('"type":"desktop"');
+      expect(compactHtml).toContain('"compactToolbar":true');
+      expect(compactHtml).toContain('"hideRulers":true');
+
+      const mobileHtml = await (await fetch(`${sess.editorUrl}?type=mobile`)).text();
+      expect(mobileHtml).toContain('"type":"mobile"');
+      expect(mobileHtml).toContain('"mode":"view"');
+      expect(mobileHtml).toContain("ReactNativeWebView");
+      expect(mobileHtml).toContain("/__dde__/oo/events/");
+
+      const cmdRes = await fetch(`${origin}/__dde__/oo/cmd/${token}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "capture-selection" }),
+      });
+      expect(cmdRes.status).toBe(200);
+      const cmdJson = (await cmdRes.json()) as { ok?: boolean; delivered?: number };
+      expect(cmdJson.ok).toBe(true);
+      expect(cmdJson.delivered).toBe(0);
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it("distinguishes @ai native comments from normal client review notes", () => {
+    expect(isAiNativeComment("@ai 把这段改得更精炼")).toBe(true);
+    expect(isAiNativeComment("@AI: 去掉英文缩写")).toBe(true);
+    expect(isAiNativeComment("  @ai：核对1.25%基准数据")).toBe(true);
+    expect(isAiNativeComment("＠ai改成平实表达")).toBe(true);
+    expect(isAiNativeComment("@ai")).toBe(true);
+
+    expect(isAiNativeComment("请审阅人确认此处项目交付节点")).toBe(false);
+    expect(isAiNativeComment("联系 @alice 或参考 @airbnb 案例")).toBe(false);
+    expect(isAiNativeComment("@air 指标待核")).toBe(false);
+
+    expect(stripAiCommentPrefix("@ai 把这段改短")).toBe("把这段改短");
+    expect(stripAiCommentPrefix("＠AI：精简两句")).toBe("精简两句");
+    expect(stripAiCommentPrefix("普通批注不变")).toBe("普通批注不变");
+  });
+
+  it("keeps Android mobile client free of raw RNCWebView/external browser ONLYOFFICE and lifts inputs above keyboard", async () => {
+    const nativeEditorSrc = await readFile(path.join(process.cwd(), "client/native-editor.tsx"), "utf8");
+    expect(nativeEditorSrc).not.toContain("requireNativeComponent");
+    expect(nativeEditorSrc).not.toContain("native-onlyoffice");
+    expect(nativeEditorSrc).not.toContain('typeof HtmlFrame === "function"');
+    expect(nativeEditorSrc).toContain("isRenderableComponent(HtmlFrame)");
+    expect(nativeEditorSrc).toContain("keyboardInset");
+
+    // Edge-to-edge adjustNothing (Android 15+, RN 0.86): root height unchanged -> lift by full keyboardHeight
+    expect(
+      computeAndroidKeyboardInset({
+        keyboardHeight: 336,
+        keyboardScreenY: 579,
+        screenHeight: 915,
+        restLayoutHeight: 840,
+        currentLayoutHeight: 840,
+        bottomInset: 24,
+      }),
+    ).toBe(336);
+
+    // Classic adjustResize: OS already shrunk root layout by keyboardHeight -> 0 extra padding
+    expect(
+      computeAndroidKeyboardInset({
+        keyboardHeight: 336,
+        keyboardScreenY: 579,
+        screenHeight: 915,
+        restLayoutHeight: 840,
+        currentLayoutHeight: 504,
+        bottomInset: 0,
+      }),
+    ).toBe(0);
+
+    // Edge-to-edge where endCoordinates.height excludes 24dp gesture bar while root overlaps it
+    expect(
+      computeAndroidKeyboardInset({
+        keyboardHeight: 312,
+        keyboardScreenY: 579,
+        screenHeight: 915,
+        restLayoutHeight: 840,
+        currentLayoutHeight: 840,
+        bottomInset: 24,
+      }),
+    ).toBe(336);
+
+    // Closed keyboard -> 0 inset
+    expect(
+      computeAndroidKeyboardInset({
+        keyboardHeight: 0,
+        keyboardScreenY: 915,
+        screenHeight: 915,
+        restLayoutHeight: 840,
+        currentLayoutHeight: 840,
+        bottomInset: 24,
+      }),
+    ).toBe(0);
+  });
+
+  it("supports opt-in userEditIds filtering and clearing unacknowledged manual edit history", async () => {
+    const tmpWorkspace = await mkdtemp(path.join(os.tmpdir(), "dde-edits-optin-"));
+    const docPath = path.join(tmpWorkspace, "optin.docx");
+    await writeFile(docPath, await createRichTestDocx());
+
+    const editRes = await editDocumentBlocks({
+      root: tmpWorkspace,
+      relPath: "optin.docx",
+      patches: [{ blockId: "p:1", newText: "用户自行直接修改的新句子。" }],
+      source: "canvas",
+      autoBackup: false,
+    });
+    expect(editRes.edits).toHaveLength(1);
+    const editId = editRes.edits[0]!.id;
+
+    // Default UI call passes userEditIds: [] / includeUserEdits: false so self-edits don't hijack Agent sends
+    const withoutEdits = await prepareAgentFeedback({
+      root: tmpWorkspace,
+      relPath: "optin.docx",
+      nativeCommentIds: [],
+      userEditIds: [],
+      includeNativeComments: false,
+      includeUserEdits: false,
+      markSent: false,
+    });
+    expect(withoutEdits.counts.userEdits).toBe(0);
+
+    // Explicit opt-in includes only chosen edit IDs
+    const withEdits = await prepareAgentFeedback({
+      root: tmpWorkspace,
+      relPath: "optin.docx",
+      nativeCommentIds: [],
+      userEditIds: [editId],
+      includeNativeComments: false,
+      includeUserEdits: true,
+      markSent: false,
+    });
+    expect(withEdits.counts.userEdits).toBe(1);
+
+    // Clearing by ID or includeAll removes unacknowledged history cleanly
+    await store.clearAcknowledgedEdits(tmpWorkspace, "optin.docx", { ids: [editId] });
+    const afterDel = await store.readDocState(tmpWorkspace, "optin.docx");
+    expect(afterDel.userEdits).toHaveLength(0);
+  });
+
+  it("blocks delayed stale ONLYOFFICE status=2 callbacks from clobbering newer disk edits and quarantines unsaved comments", async () => {
+    const tmpWorkspace = await mkdtemp(path.join(os.tmpdir(), "dde-stale-oo-"));
+    const docPath = path.join(tmpWorkspace, "target.docx");
+    const v1Buf = await createRichTestDocx();
+    await writeFile(docPath, v1Buf);
+    const st1 = await stat(docPath);
+    const v1 = `${st1.size}:${Math.round(st1.mtimeMs)}`;
+
+    // Build a stale payload that has old v1 text PLUS a brand-new user Word comment
+    const staleZip = await JSZip.loadAsync(v1Buf);
+    const oldCommentsXml = await staleZip.file("word/comments.xml")!.async("string");
+    staleZip.file(
+      "word/comments.xml",
+      oldCommentsXml.replace(
+        "</w:comments>",
+        `<w:comment w:id="99" w:author="Reviewer" w:date="2026-12-23T02:47:00Z"><w:p><w:r><w:t>这一句表述不够准确，建议补充数据依据</w:t></w:r></w:p></w:comment></w:comments>`,
+      ),
+    );
+    const stalePayloadBuf = await staleZip.generateAsync({ type: "nodebuffer" });
+
+    // Build an Agent-updated v2 document on disk
+    const { buffer: v2Buf } = await patchDocxBuffer(v1Buf, [
+      { blockId: "p:1", newText: "Agent 刚写盘的最新修改内容，绝不能被旧 ONLYOFFICE 延迟回写顶掉。" },
+    ]);
+    // Build a valid Session 2 forcesave payload based on v2
+    const { buffer: v3Buf } = await patchDocxBuffer(v2Buf, [
+      { blockId: "p:1", newText: "用户在最新会话中保存的正式修改。" },
+    ]);
+
+    let servedPayload: Buffer = stalePayloadBuf;
+    const mockDlServer = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      res.end(servedPayload);
+    });
+    await new Promise<void>((resolve) => mockDlServer.listen(0, "127.0.0.1", () => resolve()));
+    const dlPort = (mockDlServer.address() as { port: number }).port;
+    const mockDlUrl = `http://127.0.0.1:${dlPort}/download.docx`;
+
+    const bridge = new LocalBridgeServer(async () => ({ ...DEFAULT_SETTINGS, autoBackup: false }));
+    try {
+      await bridge.ensureStarted();
+      const origin = bridge.getLocalOrigin();
+
+      // 1. Open Session 1 on v1 and let ONLYOFFICE fetch the file
+      const sess1 = bridge.createOnlyOfficeSession({
+        workspaceRoot: tmpWorkspace,
+        relPath: "target.docx",
+        absPath: docPath,
+        ext: "docx",
+        version: v1,
+        darkTheme: false,
+        darkPaper: false,
+      });
+      const token1 = sess1.editorPath.split("/").pop()!;
+      const f1 = await fetch(`${origin}/__dde__/oo/file/${token1}`);
+      expect(f1.status).toBe(200);
+
+      // 2. Agent modifies target.docx directly on disk -> v2
+      await new Promise<void>((r) => setTimeout(r, 20));
+      await writeFile(docPath, v2Buf);
+      const st2 = await stat(docPath);
+      const v2 = `${st2.size}:${Math.round(st2.mtimeMs)}`;
+
+      // 3. Frontend reloads ONLYOFFICE -> creates Session 2 on v2 (superseding Session 1)
+      const sess2 = bridge.createOnlyOfficeSession({
+        workspaceRoot: tmpWorkspace,
+        relPath: "target.docx",
+        absPath: docPath,
+        ext: "docx",
+        version: v2,
+        darkTheme: false,
+        darkPaper: false,
+      });
+      const token2 = sess2.editorPath.split("/").pop()!;
+      const f2 = await fetch(`${origin}/__dde__/oo/file/${token2}`);
+      expect(f2.status).toBe(200);
+
+      // 4. Delayed status=2 callback arrives for OLD Session 1 (with old text + unsaved user comment)
+      servedPayload = stalePayloadBuf;
+      const cb1 = await fetch(`${origin}/__dde__/oo/callback/${token1}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: 2, url: mockDlUrl }),
+      });
+      expect(cb1.status).toBe(200);
+
+      // Disk file MUST still contain Agent's v2 edit (NOT clobbered!)
+      const diskAfterStale = await parseDocxBuffer(await readFile(docPath));
+      expect(diskAfterStale.blocks.find((b) => b.id === "p:1")?.text).toContain("绝不能被旧 ONLYOFFICE 延迟回写顶掉");
+
+      // Unsaved user comment from stale session MUST be quarantined into conflict snapshot + state notice
+      const verAfterStale = await getDocumentVersionInfo(tmpWorkspace, "target.docx", bridge);
+      expect(verAfterStale.lastStaleConflict).toBeTruthy();
+      expect(verAfterStale.lastStaleConflict!.droppedComments).toContain("这一句表述不够准确，建议补充数据依据");
+      const snapStat = await stat(path.join(tmpWorkspace, verAfterStale.lastStaleConflict!.snapshotPath));
+      expect(snapStat.size).toBe(stalePayloadBuf.length);
+
+      // 5. Valid forcesave (status=6) on CURRENT Session 2 MUST succeed and tag lastOnlyOfficeSessionKey
+      servedPayload = v3Buf;
+      await new Promise<void>((r) => setTimeout(r, 20));
+      const cb2 = await fetch(`${origin}/__dde__/oo/callback/${token2}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: 6, url: mockDlUrl }),
+      });
+      expect(cb2.status).toBe(200);
+
+      const diskAfterFresh = await parseDocxBuffer(await readFile(docPath));
+      expect(diskAfterFresh.blocks.find((b) => b.id === "p:1")?.text).toBe("用户在最新会话中保存的正式修改。");
+      const verAfterFresh = await getDocumentVersionInfo(tmpWorkspace, "target.docx", bridge);
+      expect(verAfterFresh.lastOnlyOfficeSessionKey).toBe(sess2.sessionKey);
+    } finally {
+      await bridge.close();
+      await new Promise<void>((resolve) => mockDlServer.close(() => resolve()));
+    }
+  });
+
+  it("races bridge origins first-wins, aborts blackholed LAN probes, and honors preferred host head-start", async () => {
+    // 1. Reorder puts preferredOrigin/preferredHost ahead of blackholed candidates
+    expect(
+      orderBridgeCandidates(
+        ["http://127.0.0.1:18791", "http://100.64.0.10:18791/", "http://192.0.2.47:18791"],
+        { preferredHost: "100.64.0.10" },
+      ),
+    ).toEqual(["http://100.64.0.10:18791", "http://127.0.0.1:18791", "http://192.0.2.47:18791"]);
+
+    // 2. Cold race: 127.0.0.1 rejects fast, 100.64.0.10 succeeds in 15ms, 192.0.2.47 blackholes (never responds)
+    let blackholeAborted = false;
+    const t0 = Date.now();
+    const winner = await probeFastestBridgeOrigin({
+      candidates: ["http://127.0.0.1:18791", "http://100.64.0.10:18791", "http://192.0.2.47:18791"],
+      expectedBridgeId: "bid-fast",
+      timeoutMs: 3000,
+      fetchFn: (url, init) =>
+        new Promise((resolve, reject) => {
+          if (url.startsWith("http://127.0.0.1:")) {
+            setTimeout(() => reject(new Error("ECONNREFUSED")), 5);
+            return;
+          }
+          if (url.startsWith("http://100.64.0.10:")) {
+            setTimeout(
+              () => resolve({ ok: true, json: async () => ({ ok: true, bridgeId: "bid-fast" }) }),
+              15,
+            );
+            return;
+          }
+          // Simulate blackholed LAN IP that hangs until aborted
+          init?.signal?.addEventListener("abort", () => {
+            blackholeAborted = true;
+            reject(new Error("Aborted"));
+          });
+        }),
+    });
+    const elapsed = Date.now() - t0;
+    expect(winner).toBe("http://100.64.0.10:18791");
+    expect(elapsed).toBeLessThan(350);
+    expect(blackholeAborted).toBe(true);
+
+    // 3. Warm head-start: preferred host succeeds in 10ms -> blackholed LAN IP is NEVER even probed
+    const touchedUrls: string[] = [];
+    const warmWinner = await probeFastestBridgeOrigin({
+      candidates: ["http://127.0.0.1:18791", "http://100.64.0.10:18791", "http://192.0.2.47:18791"],
+      expectedBridgeId: "bid-warm",
+      preferredHost: "100.64.0.10",
+      headStartMs: 200,
+      timeoutMs: 2000,
+      fetchFn: (url) => {
+        touchedUrls.push(url);
+        return new Promise((resolve) => {
+          setTimeout(
+            () => resolve({ ok: true, json: async () => ({ ok: true, bridgeId: "bid-warm" }) }),
+            10,
+          );
+        });
+      },
+    });
+    expect(warmWinner).toBe("http://100.64.0.10:18791");
+    expect(touchedUrls).toEqual(["http://100.64.0.10:18791/__dde__/ping"]);
+  });
+
+  it("binds preferred bridge port when free and falls back to ephemeral port on EADDRINUSE", async () => {
+    const first = new LocalBridgeServer(async () => DEFAULT_SETTINGS, 0);
+    const chosenPort = await first.ensureStarted();
+    const second = new LocalBridgeServer(async () => DEFAULT_SETTINGS, chosenPort);
+    try {
+      const fallbackPort = await second.ensureStarted();
+      expect(fallbackPort).toBeGreaterThan(0);
+      expect(fallbackPort).not.toBe(chosenPort);
+    } finally {
+      await second.close();
+      await first.close();
+    }
+  });
+
+  it("sanitizes uploaded attachment filenames and forwards images + uploaded_file attachments to Paseo agent.send", async () => {
+    expect(sanitizeUploadFileName("../../review notes screenshot.png")).toBe(".._.._review_notes_screenshot.png");
+    expect(sanitizeUploadFileName("   ")).toBe("attachment.bin");
+
+    const calls: Array<{ text: string; opts?: Record<string, unknown> }> = [];
+    const mockPaseo = {
+      agents: {
+        ref: () => ({
+          send: async (text: string, opts?: Record<string, unknown>) => {
+            calls.push({ text, opts });
+            // Simulate older host rejecting activeTurnBehavior: "queue" on first call
+            if (opts && opts.activeTurnBehavior === "queue") {
+              throw new Error("queue unsupported");
+            }
+          },
+        }),
+      },
+    };
+
+    const media = {
+      images: [{ data: "iVBORw0KGgo=", mimeType: "image/png" }],
+      attachments: [
+        {
+          type: "uploaded_file" as const,
+          id: "att1",
+          fileName: "需求.pdf",
+          mimeType: "application/pdf",
+          size: 1024,
+          path: "/tmp/需求.pdf",
+        },
+      ],
+    };
+
+    await sendMessageToAgent(mockPaseo as never, "agent-1", "请看截图和附件", media);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.opts).toEqual({
+      activeTurnBehavior: "queue",
+      images: media.images,
+      attachments: media.attachments,
+    });
+    // Fallback retry without activeTurnBehavior MUST preserve images & attachments!
+    expect(calls[1]?.opts).toEqual({
+      images: media.images,
+      attachments: media.attachments,
+    });
+  });
+
+  it("does not overwrite edited settings draft on same-revision re-renders", () => {
+    // Initial hydration from loading -> ready syncs once
+    expect(shouldSyncSettingsDraft("loading", null, null)).toBe(false);
+    expect(shouldSyncSettingsDraft("ready", "rev-1", null)).toBe(true);
+
+    // Subsequent re-renders while typing (e.g. changing Reviewer -> Alice) keep same revision -> MUST NOT overwrite
+    expect(shouldSyncSettingsDraft("ready", "rev-1", "rev-1")).toBe(false);
+
+    // Saving bumps revision -> syncs cleanly
+    expect(shouldSyncSettingsDraft("ready", "rev-2", "rev-1")).toBe(true);
+
+    // Error / invalid states never clobber user draft
+    expect(shouldSyncSettingsDraft("error", "rev-2", "rev-1")).toBe(false);
+    expect(shouldSyncSettingsDraft("invalid", "rev-2", "rev-1")).toBe(false);
+  });
+
+  it("validates 5-language Paseo translations, placeholder parity, localized prompts, and ONLYOFFICE lang", async () => {
+    // 1. Paseo SDK runtime contract validator (canonical BCP-47 tags, nested keys, placeholder parity)
+    const appBundle = defineTranslations({ resources: PASEO_TRANSLATION_RESOURCES });
+    expect(appBundle.message("app.name")).toBeTruthy();
+    expect(appBundle.message("app.panelTitle")).toBeTruthy();
+    // Validate ALL ~290 keys across every supported locale through Paseo's real defineTranslations()
+    const fullBundle = defineTranslations({ resources: FULL_NESTED_TRANSLATION_RESOURCES });
+    expect(fullBundle.resources.en).toBeTruthy();
+
+    // 2. Every key in enMessages exists and is non-empty across all 5 supported locales
+    const enKeys = Object.keys(enMessages) as Array<keyof typeof enMessages>;
+    expect(enKeys.length).toBeGreaterThan(200);
+    for (const loc of SUPPORTED_LOCALES) {
+      const dict = MESSAGES[loc];
+      expect(Object.keys(dict).length).toBe(enKeys.length);
+      for (const key of enKeys) {
+        expect(typeof dict[key]).toBe("string");
+        expect(dict[key].trim().length).toBeGreaterThan(0);
+      }
+    }
+
+    // 3. Locale normalization, override resolution, ONLYOFFICE mapping, interpolation
+    expect(normalizeUiLocale("en-US")).toBe("en");
+    expect(normalizeUiLocale("zh")).toBe("zh-CN");
+    expect(normalizeUiLocale("zh-Hans-CN")).toBe("zh-CN");
+    expect(normalizeUiLocale("zh-Hant-TW")).toBe("zh-TW");
+    expect(normalizeUiLocale("zh-HK")).toBe("zh-TW");
+    expect(normalizeUiLocale("ja-JP")).toBe("ja");
+    expect(normalizeUiLocale("ko-KR")).toBe("ko");
+    expect(normalizeUiLocale("fr-FR")).toBe("en");
+
+    expect(resolveUiLocale("auto", "ja-JP")).toBe("ja");
+    expect(resolveUiLocale("ko", "zh-CN")).toBe("ko");
+    expect(isChineseLocale("zh-CN")).toBe(true);
+    expect(isChineseLocale("zh-TW")).toBe(true);
+    expect(isChineseLocale("en")).toBe(false);
+    expect(isChineseLocale("ja")).toBe(false);
+
+    expect(toOnlyOfficeLang("en")).toBe("en");
+    expect(toOnlyOfficeLang("zh-CN")).toBe("zh");
+    expect(toOnlyOfficeLang("zh-TW")).toBe("zh-TW");
+    expect(toOnlyOfficeLang("ja")).toBe("ja");
+    expect(toOnlyOfficeLang("ko")).toBe("ko");
+    expect(tr("en", "app.pillLabelPending", { count: 3 })).toBe("Doc Editor (3)");
+    expect(tr("ja", "app.pillLabelPending", { count: 3 })).toContain("3");
+
+    // 4. Localized helpers & mobile reader HTML
+    const now = Date.now();
+    expect(formatRelativeTime(now - 5_000, now, "en")).toBe("Just now");
+    expect(formatRelativeTime(now - 5_000, now, "zh-CN")).toBe("刚刚");
+    expect(
+      formatBlockKindLabel({ kind: "table_cell", tableIndex: 0, rowIndex: 1, colIndex: 2 }, "en"),
+    ).toBe("Table 1 R2C3");
+    expect(
+      formatBlockKindLabel({ kind: "table_cell", tableIndex: 0, rowIndex: 1, colIndex: 2 }, "ja"),
+    ).toContain("1");
+    const recency = groupDocsByRecency(
+      [
+        {
+          relPath: "a.docx",
+          name: "a.docx",
+          folder: "",
+          ext: "docx",
+          size: 100,
+          mtimeMs: now,
+          version: "1:100",
+          openAnnotations: 0,
+          nativeComments: 0,
+          trackedChanges: 0,
+          pendingUserEdits: 0,
+        },
+      ],
+      new Set<string>(),
+      now,
+      "en",
+    );
+    expect(recency[0]?.label).toContain("Today");
+
+    const enMobileHtml = buildMobilePageFrameHtml(
+      {
+        surface0: "#111315",
+        surface1: "#181b1e",
+        surface2: "#22262b",
+        foreground: "#e5e7eb",
+        foregroundMuted: "#9ca3af",
+        border: "#2d333b",
+        accent: "#2e7d32",
+        accentForeground: "#ffffff",
+        statusSuccess: "#22c55e",
+        statusWarning: "#f59e0b",
+        statusDanger: "#ef4444",
+      },
+      "en",
+    );
+    expect(enMobileHtml).toContain('<html lang="en">');
+    expect(enMobileHtml).toContain(tr("en", "mobile.noPreview"));
+    expect(enMobileHtml).not.toContain("点击页面放置标记");
+
+    // 5. Localized agent prompts (English vs Chinese tags)
+    const target = {
+      relPath: "report.docx",
+      absPath: "/tmp/report.docx",
+      blockId: "p:0",
+      paragraphText: "Original paragraph.",
+      instruction: "Make this more concise.",
+      annotationNumber: 1,
+    };
+    const enEdit = buildTargetedEditPrompt({ ...target, locale: "en" });
+    expect(enEdit).toContain("[DarkDocFastEdit]");
+    expect(enEdit).toContain("doc_editor_patch_paragraphs");
+    const zhEdit = buildTargetedEditPrompt({ ...target, locale: "zh-CN" });
+    expect(zhEdit).toContain("[DarkDoc快改]");
+
+    const enAsk = buildTargetedAskPrompt({ ...target, locale: "en" });
+    expect(enAsk).toContain("[DarkDocAsk]");
+    expect(enAsk).toContain("Do NOT modify");
+    const zhAsk = buildTargetedAskPrompt({ ...target, locale: "zh-CN" });
+    expect(zhAsk).toContain("[DarkDoc提问]");
+
+    const enBatch = buildAgentFeedbackPrompt({
+      relPath: "report.docx",
+      annotations: [],
+      nativeComments: [],
+      trackedChanges: [],
+      userEdits: [],
+      extraInstruction: "Check terminology",
+      locale: "en",
+    });
+    expect(enBatch).toContain("Additional Instructions");
+    expect(enBatch).toContain("doc_editor_resolve_notes");
+
+    // 6. ONLYOFFICE bridge HTML honors session locale and ?lang= override
+    const tmpWorkspace = await mkdtemp(path.join(os.tmpdir(), "dde-i18n-"));
+    const docPath = path.join(tmpWorkspace, "lang.docx");
+    await writeFile(docPath, await createRichTestDocx());
+    const bridge = new LocalBridgeServer(async () => ({
+      ...DEFAULT_SETTINGS,
+      uiLanguage: "en",
+    }));
+    try {
+      await bridge.ensureStarted();
+      const sess = bridge.createOnlyOfficeSession({
+        workspaceRoot: tmpWorkspace,
+        relPath: "lang.docx",
+        absPath: docPath,
+        ext: "docx",
+        version: "1:100",
+        darkTheme: true,
+        darkPaper: false,
+        locale: "en",
+      });
+      const enRes = await fetch(sess.editorUrl);
+      expect(enRes.status).toBe(200);
+      expect(await enRes.text()).toContain('"lang":"en"');
+
+      const jaRes = await fetch(`${sess.editorUrl}?lang=ja`);
+      expect(jaRes.status).toBe(200);
+      expect(await jaRes.text()).toContain('"lang":"ja"');
+    } finally {
+      await bridge.close();
+    }
+  });
+});

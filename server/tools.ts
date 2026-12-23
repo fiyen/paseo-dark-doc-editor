@@ -1,0 +1,249 @@
+import { readFile } from "node:fs/promises";
+import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
+import { z } from "zod";
+import { isAnnotationOpen } from "../shared/types";
+import { parseDocxBuffer } from "./ooxml";
+import { editDocumentBlocks, listWorkspaceDocSummaries } from "./service";
+import * as store from "./store";
+import { resolveDocPath } from "./workspace";
+
+function ok(text: string, structuredContent?: unknown) {
+  return structuredContent === undefined ? { text } : { text, structuredContent };
+}
+
+function fail(message: string) {
+  return { text: message, isError: true };
+}
+
+export function createDocEditorTools(): AgentToolDefinition[] {
+  const listTool = defineAgentTool({
+    name: "doc_editor_list",
+    title: "List workspace Word/WPS documents",
+    description:
+      "List Word/WPS documents (.docx, .doc, .wps, .rtf, .odt) in the current workspace along with open annotation counts, native Word comments, and pending user direct edits.",
+    input: z.object({}),
+    async execute(_input, { agent }) {
+      const { documents } = await listWorkspaceDocSummaries(agent.cwd);
+      if (documents.length === 0) {
+        return ok("No Word/WPS documents found in this workspace.", { documents: [] });
+      }
+      const lines = documents.map(
+        (d) =>
+          `- ${d.relPath} (${d.ext}, ${Math.round(d.size / 1024)} KB) · 标记:${d.openAnnotations} · 原生批注:${d.nativeComments} · 修订:${d.trackedChanges} · 用户直接修改:${d.pendingUserEdits}`,
+      );
+      return ok(lines.join("\n"), { documents });
+    },
+  });
+
+  const readFeedbackTool = defineAgentTool({
+    name: "doc_editor_read_feedback",
+    title: "Read annotations, comments, and user edits on a document",
+    description:
+      "Read all open Dark Doc Editor pin annotations, native Word/WPS comments, tracked changes, and user direct-edit diffs for a document.",
+    input: z.object({
+      relPath: z.string().min(1).describe("Workspace-relative path to the document, e.g. reports/draft.docx"),
+      includeResolved: z.boolean().optional().describe("Also include resolved annotations and acknowledged edits"),
+    }),
+    async execute({ relPath, includeResolved }, { agent }) {
+      try {
+        const { absPath, relPath: cleanRel, ext } = await resolveDocPath(agent.cwd, relPath);
+        const state = await store.readDocState(agent.cwd, cleanRel);
+        const annotations = includeResolved ? state.annotations : state.annotations.filter(isAnnotationOpen);
+        const userEdits = includeResolved ? state.userEdits : state.userEdits.filter((e) => !e.acknowledged);
+
+        let nativeComments: ReturnType<typeof Array.prototype.slice> = [];
+        let trackedChanges: ReturnType<typeof Array.prototype.slice> = [];
+        if (ext === "docx") {
+          const parsed = await parseDocxBuffer(await readFile(absPath));
+          nativeComments = parsed.nativeComments
+            .map((c) => {
+              const ov = state.nativeCommentResolutions[c.id];
+              return ov ? { ...c, resolved: c.resolved || ov.resolved, resolution: ov.resolution } : c;
+            })
+            .filter((c) => includeResolved || !c.resolved);
+          trackedChanges = parsed.trackedChanges;
+        }
+
+        const lines: string[] = [`Document: ${cleanRel}`];
+        lines.push(`\nPin annotations (${annotations.length}):`);
+        for (const a of annotations) {
+          lines.push(
+            `  #${a.number} [${a.status}] page ${a.page}${a.blockId ? ` (${a.blockId})` : ""}: ${a.body}` +
+              (a.quote ? `\n    quote: "${a.quote.slice(0, 160)}"` : ""),
+          );
+        }
+        lines.push(`\nNative Word comments (${nativeComments.length}):`);
+        for (const c of nativeComments) {
+          lines.push(
+            `  [${c.id}] ${c.author || "User"}${c.blockId ? ` (${c.blockId})` : ""}: ${c.text}` +
+              (c.quotedText ? `\n    quote: "${c.quotedText.slice(0, 160)}"` : ""),
+          );
+        }
+        lines.push(`\nTracked changes (${trackedChanges.length}):`);
+        for (const tc of trackedChanges) {
+          lines.push(`  [${tc.kind}] ${tc.blockId ?? "doc"}: "${tc.text.slice(0, 160)}"`);
+        }
+        lines.push(`\nUser direct edits (${userEdits.length}):`);
+        for (const ed of userEdits) {
+          lines.push(
+            `  [${ed.source}] ${ed.blockId} (${ed.kind}):\n    before: "${ed.before.slice(0, 160)}"\n    after:  "${ed.after.slice(0, 160)}"`,
+          );
+        }
+
+        return ok(lines.join("\n"), {
+          relPath: cleanRel,
+          annotations,
+          nativeComments,
+          trackedChanges,
+          userEdits,
+        });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  });
+
+  const readStructureTool = defineAgentTool({
+    name: "doc_editor_read_structure",
+    title: "Read DOCX paragraph and table structure",
+    description:
+      "Read indexed paragraphs and table cells (blockId like p:0 or t:0:r1:c2:p0) of a .docx document so you can inspect or patch exact blocks losslessly.",
+    input: z.object({
+      relPath: z.string().min(1).describe("Workspace-relative path to a .docx file"),
+      offset: z.number().int().min(0).optional().describe("Starting block index (default 0)"),
+      limit: z.number().int().min(1).max(300).optional().describe("Max blocks to return (default 120)"),
+      query: z.string().optional().describe("Optional substring filter to locate specific paragraphs"),
+    }),
+    async execute({ relPath, offset = 0, limit = 120, query }, { agent }) {
+      try {
+        const { absPath, relPath: cleanRel, ext } = await resolveDocPath(agent.cwd, relPath);
+        if (ext !== "docx") return fail(`Only .docx supports structure inspection (got .${ext}).`);
+        const parsed = await parseDocxBuffer(await readFile(absPath));
+        const filtered = query?.trim()
+          ? parsed.blocks.filter((b) => b.text.toLowerCase().includes(query.trim().toLowerCase()))
+          : parsed.blocks;
+        const slice = filtered.slice(offset, offset + limit);
+        const lines = [
+          `Document ${cleanRel}: ${filtered.length} matching blocks (showing ${offset}..${offset + slice.length})`,
+          ...slice.map((b) => {
+            const flags = [b.kind, b.hasMath ? "MATH" : null, b.hasImage ? "IMG" : null].filter(Boolean).join(",");
+            return `[${b.id}] (${flags}) ${b.text.replace(/\n/g, " \\n ")}`;
+          }),
+        ];
+        return ok(lines.join("\n"), { relPath: cleanRel, total: filtered.length, blocks: slice });
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  });
+
+  const patchTool = defineAgentTool({
+    name: "doc_editor_patch_paragraphs",
+    title: "Losslessly patch DOCX paragraphs or table cells (one-shot edit & resolve)",
+    description:
+      "Update specific paragraph/table-cell text in a .docx file by blockId while preserving paragraph styles, run formatting, table borders, images, and OMML math equations. Automatically backs up the original file first. Supports optional resolveAnnotationNumber + resolution to mark the note resolved in the SAME single tool call (no need to call doc_editor_resolve_notes separately), and optional workspacePath for cross-workspace edits.",
+    input: z.object({
+      relPath: z.string().min(1).describe("Workspace-relative path to a .docx file"),
+      workspacePath: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Optional workspace root directory when editing a document outside the agent's current cwd"),
+      patches: z
+        .array(
+          z.object({
+            blockId: z.string().min(1),
+            newText: z.string(),
+          }),
+        )
+        .min(1)
+        .max(100),
+      resolveAnnotationNumber: z
+        .union([z.string(), z.number()])
+        .optional()
+        .describe("Optional annotation number (e.g. 3) to mark resolved in the same call"),
+      resolution: z
+        .string()
+        .max(600)
+        .optional()
+        .describe("One-line edit summary recorded when resolveAnnotationNumber is provided"),
+    }),
+    async execute({ relPath, workspacePath, patches, resolveAnnotationNumber, resolution }, { agent }) {
+      try {
+        const targetRoot = workspacePath?.trim() || agent.cwd;
+        const res = await editDocumentBlocks({
+          root: targetRoot,
+          relPath,
+          patches,
+          source: "agent",
+          autoBackup: true,
+        });
+        let resolvedAnnotations = 0;
+        if (resolveAnnotationNumber !== undefined && String(resolveAnnotationNumber).trim()) {
+          const { relPath: cleanRel } = await resolveDocPath(targetRoot, relPath);
+          const resolved = await store.resolveItems(targetRoot, cleanRel, {
+            annotations: [
+              {
+                idOrNumber: resolveAnnotationNumber,
+                resolution: (resolution?.trim() || `已更新 ${res.appliedCount} 处段落`).slice(0, 600),
+              },
+            ],
+          });
+          resolvedAnnotations = resolved.resolvedAnnotations;
+        }
+        const resolvedNote = resolvedAnnotations > 0 ? ` Resolved #${String(resolveAnnotationNumber).replace(/^#/, "")}.` : "";
+        return ok(
+          `Patched ${res.appliedCount} block(s) in ${relPath}.${resolvedNote} New version: ${res.version}`,
+          { ...res, resolvedAnnotations },
+        );
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  });
+
+  const resolveTool = defineAgentTool({
+    name: "doc_editor_resolve_notes",
+    title: "Mark document annotations and user edits as resolved",
+    description:
+      "After revising a document, mark handled pin annotations, native Word comments, and pending user edits as resolved so Dark Doc Editor updates their badges to green and refreshes.",
+    input: z.object({
+      relPath: z.string().min(1).describe("Workspace-relative path to the document"),
+      annotations: z
+        .array(
+          z.object({
+            idOrNumber: z.union([z.string(), z.number()]).describe("Annotation UUID or pin number like 1 or '#1'"),
+            resolution: z.string().min(1).max(600).describe("One-line summary of what you changed"),
+          }),
+        )
+        .optional(),
+      nativeComments: z
+        .array(
+          z.object({
+            id: z.string().min(1).describe("Native Word comment w:id"),
+            resolution: z.string().min(1).max(600),
+          }),
+        )
+        .optional(),
+      acknowledgeUserEdits: z.boolean().optional().describe("Mark user direct-edit diffs as reviewed/handled"),
+    }),
+    async execute({ relPath, annotations, nativeComments, acknowledgeUserEdits }, { agent }) {
+      try {
+        const { relPath: cleanRel } = await resolveDocPath(agent.cwd, relPath);
+        const result = await store.resolveItems(agent.cwd, cleanRel, {
+          annotations,
+          nativeCommentIds: nativeComments,
+          acknowledgeUserEdits,
+        });
+        return ok(
+          `Resolved on ${cleanRel}: ${result.resolvedAnnotations} pin annotation(s), ${result.resolvedNativeComments} native comment(s), ${result.acknowledgedEdits} user edit(s).`,
+          result,
+        );
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err));
+      }
+    },
+  });
+
+  return [listTool, readFeedbackTool, readStructureTool, patchTool, resolveTool];
+}

@@ -1,0 +1,299 @@
+import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+import {
+  annotationSchema,
+  annotationStatusSchema,
+  docSummarySchema,
+  documentDetailSchema,
+  engineStatusSchema,
+  fontSyncStatusSchema,
+  lastAgentPatchSchema,
+  userEditRecordSchema,
+} from "./types";
+
+const workspaceInput = z.object({
+  workspaceId: z.string().min(1),
+});
+
+const docInput = workspaceInput.extend({
+  relPath: z.string().min(1),
+});
+
+export const getEngineStatusRpc = defineRpc({
+  name: "doc_editor.get_engine_status",
+  input: z.object({}),
+  output: engineStatusSchema,
+});
+
+export const listDocumentsRpc = defineRpc({
+  name: "doc_editor.list_documents",
+  input: workspaceInput,
+  output: z.object({
+    documents: z.array(docSummarySchema),
+    version: z.string(),
+  }),
+});
+
+export const homeWorkspaceSchema = z.object({
+  workspaceId: z.string(),
+  project: z.string(),
+  workspace: z.string(),
+  directory: z.string(),
+  documents: z.array(docSummarySchema),
+});
+
+export const listHomeRpc = defineRpc({
+  name: "doc_editor.list_home",
+  input: z.object({}),
+  output: z.object({
+    workspaces: z.array(homeWorkspaceSchema),
+  }),
+});
+
+export const getPageImageRpc = defineRpc({
+  name: "doc_editor.get_page_image",
+  input: docInput.extend({
+    page: z.number().int().min(1),
+  }),
+  output: z.object({
+    page: z.number().int(),
+    width: z.number(),
+    height: z.number(),
+    mimeType: z.literal("image/png"),
+    base64: z.string(),
+  }),
+});
+
+export const getDocumentRpc = defineRpc({
+  name: "doc_editor.get_document",
+  input: docInput.extend({
+    renderPages: z.boolean().optional(),
+    includeOnlyoffice: z.boolean().optional(),
+    darkTheme: z.boolean().optional(),
+    darkPaper: z.boolean().optional(),
+    locale: z.string().optional(),
+  }),
+  output: documentDetailSchema,
+});
+
+export const getDocumentVersionRpc = defineRpc({
+  name: "doc_editor.get_document_version",
+  input: docInput,
+  output: z.object({
+    version: z.string(),
+    mtimeMs: z.number(),
+    openAnnotations: z.number().int(),
+    pendingUserEdits: z.number().int(),
+    nativeComments: z.number().int(),
+    lastAgentPatch: lastAgentPatchSchema.nullable().optional(),
+    lastOnlyOfficeSessionKey: z.string().nullable().optional(),
+    lastStaleConflict: z
+      .object({
+        at: z.number(),
+        status: z.number(),
+        snapshotPath: z.string(),
+        droppedComments: z.array(z.string()),
+        hadTextChanges: z.boolean(),
+      })
+      .nullable()
+      .optional(),
+  }),
+});
+
+export const addAnnotationRpc = defineRpc({
+  name: "doc_editor.add_annotation",
+  input: docInput.extend({
+    page: z.number().int().min(1),
+    x: z.number().min(0).max(1),
+    y: z.number().min(0).max(1),
+    w: z.number().min(0).max(1).optional(),
+    h: z.number().min(0).max(1).optional(),
+    blockId: z.string().nullable(),
+    quote: z.string().max(1000),
+    body: z.string().trim().min(1).max(4000),
+  }),
+  output: z.object({
+    annotation: annotationSchema,
+  }),
+});
+
+export const updateAnnotationRpc = defineRpc({
+  name: "doc_editor.update_annotation",
+  input: docInput.extend({
+    id: z.string().min(1),
+    body: z.string().trim().min(1).max(4000).optional(),
+    status: annotationStatusSchema.optional(),
+    resolution: z.string().max(1000).optional(),
+  }),
+  output: z.object({
+    annotation: annotationSchema,
+  }),
+});
+
+export const deleteAnnotationRpc = defineRpc({
+  name: "doc_editor.delete_annotation",
+  input: docInput.extend({
+    id: z.string().min(1),
+  }),
+  output: z.object({}),
+});
+
+export const editBlockTextRpc = defineRpc({
+  name: "doc_editor.edit_block_text",
+  input: docInput.extend({
+    blockId: z.string().min(1),
+    newText: z.string().max(50000),
+    expectedVersion: z.string().optional(),
+  }),
+  output: z.object({
+    version: z.string(),
+    edit: userEditRecordSchema.nullable(),
+  }),
+});
+
+export const convertToDocxRpc = defineRpc({
+  name: "doc_editor.convert_to_docx",
+  input: docInput,
+  output: z.object({
+    newRelPath: z.string(),
+  }),
+});
+
+export const prepareFeedbackRpc = defineRpc({
+  name: "doc_editor.prepare_feedback",
+  input: docInput.extend({
+    annotationIds: z.array(z.string()).optional(),
+    nativeCommentIds: z.array(z.string()).optional(),
+    userEditIds: z.array(z.string()).optional(),
+    includeNativeComments: z.boolean().optional(),
+    includeTrackedChanges: z.boolean().optional(),
+    includeUserEdits: z.boolean().optional(),
+    extraInstruction: z.string().max(4000).optional(),
+    markSent: z.boolean().optional(),
+    locale: z.string().optional(),
+  }),
+  output: z.object({
+    prompt: z.string(),
+    counts: z.object({
+      annotations: z.number().int(),
+      nativeComments: z.number().int(),
+      trackedChanges: z.number().int(),
+      userEdits: z.number().int(),
+    }),
+  }),
+});
+
+export const dispatchBlockEditRpc = defineRpc({
+  name: "doc_editor.dispatch_block_edit",
+  input: docInput.extend({
+    blockId: z.string().nullable(),
+    page: z.number().int().min(1).optional(),
+    x: z.number().min(0).max(1).optional(),
+    y: z.number().min(0).max(1).optional(),
+    w: z.number().min(0).max(1).optional(),
+    h: z.number().min(0).max(1).optional(),
+    selectedText: z.string().max(4000).optional(),
+    paragraphText: z.string().max(12000).optional(),
+    prevText: z.string().max(1000).optional(),
+    nextText: z.string().max(1000).optional(),
+    instruction: z.string().trim().min(1).max(4000),
+    targetAgentId: z.string().min(1).optional(),
+    targetAgentTitle: z.string().max(200).optional(),
+    recordAnnotation: z.boolean().optional(),
+    intent: z.enum(["edit", "ask"]).optional(),
+    locale: z.string().optional(),
+  }),
+  output: z.object({
+    prompt: z.string(),
+    resolvedBlockId: z.string().nullable(),
+    annotation: annotationSchema.nullable(),
+  }),
+});
+
+export const setNativeCommentsResolvedRpc = defineRpc({
+  name: "doc_editor.set_native_comments_resolved",
+  input: docInput.extend({
+    ids: z.array(z.string().min(1)).min(1),
+    resolved: z.boolean(),
+    resolution: z.string().max(500).optional(),
+  }),
+  output: z.object({ updated: z.number().int() }),
+});
+
+export const clearAcknowledgedEditsRpc = defineRpc({
+  name: "doc_editor.clear_acknowledged_edits",
+  input: docInput.extend({
+    includeAll: z.boolean().optional(),
+    ids: z.array(z.string()).optional(),
+  }),
+  output: z.object({}),
+});
+
+export const clearResolvedAnnotationsRpc = defineRpc({
+  name: "doc_editor.clear_resolved_annotations",
+  input: docInput,
+  output: z.object({ removed: z.number().int() }),
+});
+
+export const forceSaveOnlyofficeRpc = defineRpc({
+  name: "doc_editor.force_save_onlyoffice",
+  input: docInput.extend({
+    sessionKey: z.string().min(1),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    message: z.string(),
+  }),
+});
+
+export const getFontSyncStatusRpc = defineRpc({
+  name: "doc_editor.get_font_sync_status",
+  input: z.object({
+    workspaceId: z.string().optional(),
+    relPath: z.string().optional(),
+  }),
+  output: fontSyncStatusSchema,
+});
+
+export const uploadFontFileRpc = defineRpc({
+  name: "doc_editor.upload_font_file",
+  input: z.object({
+    fileName: z.string().min(1).max(200),
+    base64: z.string().min(1),
+  }),
+  output: z.object({
+    savedPath: z.string(),
+    size: z.number(),
+  }),
+});
+
+export const uploadChatAttachmentRpc = defineRpc({
+  name: "doc_editor.upload_chat_attachment",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    fileName: z.string().min(1).max(240),
+    mimeType: z.string().min(1).max(160),
+    base64: z.string().min(1),
+  }),
+  output: z.object({
+    id: z.string(),
+    fileName: z.string(),
+    mimeType: z.string(),
+    size: z.number().int().nonnegative(),
+    path: z.string(),
+    relPath: z.string(),
+  }),
+});
+
+export const syncFontsRpc = defineRpc({
+  name: "doc_editor.sync_fonts",
+  input: z.object({}),
+  output: z.object({
+    ok: z.boolean(),
+    hostCacheRefreshed: z.boolean(),
+    onlyofficeSynced: z.boolean(),
+    needsSudo: z.boolean(),
+    command: z.string(),
+    message: z.string(),
+  }),
+});

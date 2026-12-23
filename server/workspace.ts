@@ -1,0 +1,181 @@
+import { lstat, readdir, realpath, stat } from "node:fs/promises";
+import path from "node:path";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import { DOC_EXTENSIONS, type DocExt } from "../shared/types";
+
+type PaseoApi = PluginHandlerContext["paseo"];
+
+const ROOT_TTL_MS = 30_000;
+const rootCache = new Map<string, { directory: string; at: number }>();
+
+const SKIP_DIRS = new Set([
+  ".git",
+  ".hg",
+  ".svn",
+  "node_modules",
+  "__pycache__",
+  ".venv",
+  "venv",
+  "dist",
+  "build",
+  "target",
+  ".paseo-doc-editor",
+  ".next",
+  ".nuxt",
+]);
+
+const EXT_SET = new Set<string>(DOC_EXTENSIONS);
+
+export async function workspaceRoot(paseo: PaseoApi, workspaceId: string): Promise<string> {
+  const cached = rootCache.get(workspaceId);
+  if (cached && Date.now() - cached.at < ROOT_TTL_MS) return cached.directory;
+  const handle = paseo.workspaces.ref(workspaceId);
+  await handle.refresh();
+  const directory = handle.directory;
+  if (!directory) throw new Error(`Workspace ${workspaceId} has no directory on this host`);
+  rootCache.set(workspaceId, { directory, at: Date.now() });
+  return directory;
+}
+
+export interface WorkspaceEntry {
+  id: string;
+  directory: string;
+  project: string;
+  name: string;
+}
+
+export async function listWorkspaces(paseo: PaseoApi): Promise<WorkspaceEntry[]> {
+  const out: WorkspaceEntry[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  for (let page = 0; page < 10; page += 1) {
+    const result = await paseo.workspaces.list({
+      sort: [{ key: "activity_at", direction: "desc" }],
+      page: { limit: 200, ...(cursor ? { cursor } : {}) },
+    });
+    for (const ws of result.entries) {
+      if (ws.archivingAt || ws.background) continue;
+      const directory = ws.workspaceDirectory ?? ws.projectRootPath;
+      if (!directory || seen.has(directory)) continue;
+      seen.add(directory);
+      rootCache.set(ws.id, { directory, at: Date.now() });
+      out.push({
+        id: ws.id,
+        directory,
+        project: ws.projectDisplayName,
+        name: ws.name,
+      });
+    }
+    cursor = result.pageInfo.nextCursor ?? undefined;
+    if (!result.pageInfo.hasMore || !cursor) break;
+  }
+  return out;
+}
+
+export function normalizeRelPath(relPath: string): string {
+  const cleaned = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  const normalized = path.posix.normalize(cleaned);
+  if (!normalized || normalized === "." || normalized === ".." || normalized.startsWith("../")) {
+    throw new Error(`Invalid relative document path: ${relPath}`);
+  }
+  return normalized;
+}
+
+export function getDocExt(filePath: string): DocExt | null {
+  const raw = path.extname(filePath).toLowerCase().replace(/^\./, "");
+  return EXT_SET.has(raw) ? (raw as DocExt) : null;
+}
+
+export async function resolveDocPath(root: string, relPath: string): Promise<{ absPath: string; relPath: string; ext: DocExt }> {
+  const cleanRel = normalizeRelPath(relPath);
+  const ext = getDocExt(cleanRel);
+  if (!ext) {
+    throw new Error(`Unsupported document extension: ${cleanRel}`);
+  }
+  const realRoot = await realpath(root);
+  const candidate = path.resolve(realRoot, cleanRel);
+  if (candidate !== realRoot && !candidate.startsWith(realRoot + path.sep)) {
+    throw new Error(`Path escapes workspace: ${relPath}`);
+  }
+  const realCandidate = await realpath(candidate);
+  if (realCandidate !== realRoot && !realCandidate.startsWith(realRoot + path.sep)) {
+    throw new Error(`Symlink escapes workspace: ${relPath}`);
+  }
+  return { absPath: realCandidate, relPath: cleanRel, ext };
+}
+
+export function makeFileVersion(size: number, mtimeMs: number): string {
+  return `${Math.round(mtimeMs)}:${size}`;
+}
+
+export interface ScannedDoc {
+  relPath: string;
+  absPath: string;
+  name: string;
+  folder: string;
+  ext: DocExt;
+  size: number;
+  mtimeMs: number;
+  version: string;
+}
+
+export async function scanWorkspaceDocs(root: string, maxFiles = 300): Promise<ScannedDoc[]> {
+  const results: ScannedDoc[] = [];
+  const realRoot = await realpath(root).catch(() => root);
+
+  async function walk(dir: string, depth: number): Promise<void> {
+    if (depth > 10 || results.length >= maxFiles) return;
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (results.length >= maxFiles) return;
+      if (entry.name.startsWith("~$") || entry.name.startsWith(".~lock")) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (SKIP_DIRS.has(entry.name) || entry.name.startsWith(".")) continue;
+        await walk(full, depth + 1);
+        continue;
+      }
+      if (!entry.isFile()) {
+        // Skip symlinks pointing outside workspace
+        try {
+          const lst = await lstat(full);
+          if (!lst.isSymbolicLink()) continue;
+          const target = await realpath(full);
+          if (!target.startsWith(realRoot + path.sep)) continue;
+          const st = await stat(target);
+          if (!st.isFile()) continue;
+        } catch {
+          continue;
+        }
+      }
+      const ext = getDocExt(entry.name);
+      if (!ext) continue;
+      try {
+        const st = await stat(full);
+        const relPath = path.relative(realRoot, full).split(path.sep).join("/");
+        const folder = path.posix.dirname(relPath);
+        results.push({
+          relPath,
+          absPath: full,
+          name: entry.name,
+          folder: folder === "." ? "" : folder,
+          ext,
+          size: st.size,
+          mtimeMs: st.mtimeMs,
+          version: makeFileVersion(st.size, st.mtimeMs),
+        });
+      } catch {
+        // Ignore unreadable file
+      }
+    }
+  }
+
+  await walk(realRoot, 0);
+  results.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return results;
+}
