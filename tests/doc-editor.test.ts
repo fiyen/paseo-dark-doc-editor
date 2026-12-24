@@ -1769,11 +1769,13 @@ describe("Dark Doc Editor core engine", () => {
     expect(nativeSrc).toContain('display: tab === "pages" ? "flex" : "none"');
 
     const cropSrc = await readFile(path.join(process.cwd(), "client/native-crop-overlay.tsx"), "utf8");
-    expect(cropSrc).toContain("onPanResponderTerminationRequest: () => false");
-    expect(cropSrc).toContain("onShouldBlockNativeResponder: () => true");
+    expect(cropSrc).toContain("onResponderTerminationRequest: () => false");
+    expect(cropSrc).toContain("onResponderMove:");
+    expect(cropSrc).toContain("onResponderEnd:");
+    expect(cropSrc).not.toContain("PanResponder.create");
     expect(cropSrc).toContain('pointerEvents="box-none"');
     expect(cropSrc).toContain("collapsable={false}");
-    expect(cropSrc).toContain("pt.pageX - start.pageX");
+    expect(cropSrc).toContain("px - start.pageX");
 
     const webSrc = await readFile(path.join(process.cwd(), "client/web.ts"), "utf8");
     expect(webSrc).toContain("function pruneResolvedVisualMarkers(");

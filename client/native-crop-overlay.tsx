@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from "react";
-import { PanResponder, Text, View } from "react-native";
+import { type GestureResponderEvent, Text, View } from "react-native";
 
 export interface ViewportCropRect {
   x: number;
@@ -15,7 +15,7 @@ export const DEFAULT_VIEWPORT_CROP_RECT: ViewportCropRect = {
   h: 0.34,
 };
 
-type CropHandleMode = "move" | "nw" | "ne" | "sw" | "se" | "n" | "s" | "w" | "e";
+export type CropHandleMode = "move" | "nw" | "ne" | "sw" | "se" | "n" | "s" | "w" | "e";
 
 interface NativeCropOverlayProps {
   rect: ViewportCropRect;
@@ -31,12 +31,12 @@ interface NativeCropOverlayProps {
 const MIN_W = 0.1;
 const MIN_H = 0.06;
 const EDGE_SAFE_PX = 8;
-const CORNER_HIT = 52;
-const EDGE_HIT = 44;
+const CORNER_HIT = 54;
+const EDGE_HIT = 46;
 const MASK_COLOR = "rgba(15, 23, 42, 0.34)";
 // Non-zero alpha ensures Android RN Fabric never flattens or skips hit-testing on transparent touch targets!
 const HIT_FILL_IDLE = "rgba(37, 99, 235, 0.015)";
-const HIT_FILL_ACTIVE = "rgba(56, 189, 248, 0.18)";
+const HIT_FILL_ACTIVE = "rgba(56, 189, 248, 0.22)";
 
 function safeClamp(v: number, lo: number, hi: number): number {
   const a = Math.min(lo, hi);
@@ -44,7 +44,7 @@ function safeClamp(v: number, lo: number, hi: number): number {
   return Math.max(a, Math.min(b, v));
 }
 
-function computeNextRect(
+export function computeNextCropRect(
   orig: ViewportCropRect,
   mode: CropHandleMode,
   dxNorm: number,
@@ -88,17 +88,17 @@ function computeNextRect(
 /**
  * Pure React Native screen-space adjustable crop window (WeChat / iOS Photos style).
  *
- * Android RN 0.86 Fabric hit-testing guarantees:
- * 1. ALL 9 touch targets (4 corners, 4 full-length edge strips, interior move zone) are direct
- *    children of the full-screen overlay with 100% positive coordinates (ZERO negative offsets
- *    outside a small parent box, which Android clips from hit-testing!).
- * 2. Every touch target sets `collapsable={false}` and a non-zero alpha `backgroundColor` so
- *    RN Fabric never optimizes away or skips transparent touch regions.
- * 3. Uses absolute `pageX`/`pageY` deltas from touch-down so moving handles never jitter/drift.
- * 4. Every handle claims 1-finger touches synchronously via `PanResponder` with
- *    `onPanResponderTerminationRequest: () => false` and `onShouldBlockNativeResponder: () => true`,
- *    preventing Paseo's host sidebar drawer from stealing left/right drags, while everything OUTSIDE
- *    the box passes straight through (`pointerEvents="box-none"`) for smooth scrolling & pinch-zoom.
+ * Uses RAW React Native Responder callbacks directly (no `PanResponder` wrapper and no move-capture
+ * re-negotiation, avoiding RN's `_accountsForMovesUpTo` dropped-move bug).
+ *
+ * Also:
+ * - All 9 touch targets (4 corners, 4 full-length edge strips, interior move zone) are direct
+ *   children of the full-screen overlay with 100% positive coordinates + `collapsable={false}`
+ *   + non-zero alpha `backgroundColor` so Android RN 0.86 Fabric never clips or flattens them.
+ * - `onResponderGrant` returns `true` (`blockNativeResponder`) + `onResponderTerminationRequest: () => false`
+ *   synchronously locks Android touch dispatch so Paseo's host sidebar drawer never steals drags.
+ * - Everything OUTSIDE the box uses `pointerEvents="box-none"` / `"none"` so 1-finger panning
+ *   and 2-finger pinch-zoom pass straight through to `<HtmlFrame>`.
  */
 export function NativeCropOverlay({
   rect,
@@ -130,6 +130,7 @@ export function NativeCropOverlay({
   };
 
   const dragStartRef = useRef<{
+    mode: CropHandleMode;
     orig: ViewportCropRect;
     pageX: number;
     pageY: number;
@@ -137,41 +138,75 @@ export function NativeCropOverlay({
   const currentDraftRef = useRef<ViewportCropRect>(rect);
   currentDraftRef.current = rect;
 
-  const responders = useMemo(() => {
+  const responderMap = useMemo(() => {
+    const finishDrag = () => {
+      setActiveMode(null);
+      if (dragStartRef.current) {
+        dragStartRef.current = null;
+        latestRef.current.onCommit(currentDraftRef.current);
+      }
+    };
+
     const modes: CropHandleMode[] = ["move", "nw", "ne", "sw", "se", "n", "s", "w", "e"];
-    const map = {} as Record<CropHandleMode, ReturnType<typeof PanResponder.create>>;
+    const map = {} as Record<
+      CropHandleMode,
+      {
+        onStartShouldSetResponder: (evt: GestureResponderEvent) => boolean;
+        onStartShouldSetResponderCapture: (evt: GestureResponderEvent) => boolean;
+        onMoveShouldSetResponder: (evt: GestureResponderEvent) => boolean;
+        onResponderTerminationRequest: () => boolean;
+        onResponderGrant: (evt: GestureResponderEvent) => boolean;
+        onResponderMove: (evt: GestureResponderEvent) => void;
+        onResponderRelease: () => void;
+        onResponderTerminate: () => void;
+        onResponderEnd: (evt: GestureResponderEvent) => void;
+        onTouchCancel: () => void;
+      }
+    >;
+
     for (const mode of modes) {
-      map[mode] = PanResponder.create({
-        onStartShouldSetPanResponder: (evt) => evt.nativeEvent.touches.length === 1,
-        onStartShouldSetPanResponderCapture: (evt) => evt.nativeEvent.touches.length === 1,
-        onMoveShouldSetPanResponder: (evt) => evt.nativeEvent.touches.length === 1,
-        onMoveShouldSetPanResponderCapture: (evt) => evt.nativeEvent.touches.length === 1,
-        onPanResponderTerminationRequest: () => false,
-        onShouldBlockNativeResponder: () => true,
-        onPanResponderGrant: (evt) => {
-          const pt = evt.nativeEvent.touches[0] ?? evt.nativeEvent;
+      map[mode] = {
+        onStartShouldSetResponder: (evt) => (evt.nativeEvent.touches?.length ?? 1) <= 1,
+        onStartShouldSetResponderCapture: (evt) => (evt.nativeEvent.touches?.length ?? 1) <= 1,
+        onMoveShouldSetResponder: (evt) => (evt.nativeEvent.touches?.length ?? 1) <= 1,
+        onResponderTerminationRequest: () => false,
+        onResponderGrant: (evt) => {
+          const pt =
+            evt.nativeEvent.touches && evt.nativeEvent.touches.length > 0
+              ? evt.nativeEvent.touches[0]!
+              : evt.nativeEvent;
+          const px = Number.isFinite(pt.pageX) ? pt.pageX : evt.nativeEvent.pageX;
+          const py = Number.isFinite(pt.pageY) ? pt.pageY : evt.nativeEvent.pageY;
           dragStartRef.current = {
+            mode,
             orig: { ...latestRef.current.rect },
-            pageX: pt.pageX,
-            pageY: pt.pageY,
+            pageX: px,
+            pageY: py,
           };
           currentDraftRef.current = { ...latestRef.current.rect };
           setActiveMode(mode);
+          return true;
         },
-        onPanResponderMove: (evt) => {
-          if (evt.nativeEvent.touches.length > 1) return;
+        onResponderMove: (evt) => {
+          if ((evt.nativeEvent.touches?.length ?? 1) > 1) return;
           const start = dragStartRef.current;
-          if (!start) return;
-          const pt = evt.nativeEvent.touches[0] ?? evt.nativeEvent;
+          if (!start || start.mode !== mode) return;
+          const pt =
+            evt.nativeEvent.touches && evt.nativeEvent.touches.length > 0
+              ? evt.nativeEvent.touches[0]!
+              : evt.nativeEvent;
+          const px = Number.isFinite(pt.pageX) ? pt.pageX : evt.nativeEvent.pageX;
+          const py = Number.isFinite(pt.pageY) ? pt.pageY : evt.nativeEvent.pageY;
+          if (!Number.isFinite(px) || !Number.isFinite(py)) return;
           const { containerWidth: cw, containerHeight: ch, bottomReservedPx: br } = latestRef.current;
           if (cw <= 10 || ch <= 10) return;
-          const dxPx = pt.pageX - start.pageX;
-          const dyPx = pt.pageY - start.pageY;
+          const dxPx = px - start.pageX;
+          const dyPx = py - start.pageY;
           const minX = Math.min(0.06, EDGE_SAFE_PX / cw);
           const maxRight = Math.max(minX + MIN_W, 1 - minX);
           const minY = Math.min(0.05, EDGE_SAFE_PX / ch);
           const maxBottom = Math.max(minY + MIN_H + 0.06, Math.min(0.98, (ch - br) / ch));
-          const next = computeNextRect(
+          const next = computeNextCropRect(
             start.orig,
             mode,
             dxPx / cw,
@@ -184,21 +219,15 @@ export function NativeCropOverlay({
           currentDraftRef.current = next;
           latestRef.current.onChange(next);
         },
-        onPanResponderRelease: () => {
-          setActiveMode(null);
-          if (dragStartRef.current) {
-            dragStartRef.current = null;
-            latestRef.current.onCommit(currentDraftRef.current);
+        onResponderRelease: () => finishDrag(),
+        onResponderTerminate: () => finishDrag(),
+        onResponderEnd: (evt) => {
+          if ((evt.nativeEvent.touches?.length ?? 0) === 0) {
+            finishDrag();
           }
         },
-        onPanResponderTerminate: () => {
-          setActiveMode(null);
-          if (dragStartRef.current) {
-            dragStartRef.current = null;
-            latestRef.current.onCommit(currentDraftRef.current);
-          }
-        },
-      });
+        onTouchCancel: () => finishDrag(),
+      };
     }
     return map;
   }, []);
@@ -239,7 +268,7 @@ export function NativeCropOverlay({
   const wLeft = safeClamp(leftPx - halfE, 0, cw - EDGE_HIT);
   const eLeft = safeClamp(rightPx - halfE, 0, cw - EDGE_HIT);
 
-  const moveInset = 22;
+  const moveInset = 24;
   const moveW = Math.max(0, boxW - moveInset * 2);
   const moveH = Math.max(0, boxH - moveInset * 2);
 
@@ -334,27 +363,27 @@ export function NativeCropOverlay({
         <View style={{ position: "absolute", right: -3, top: "50%", marginTop: -15, width: 5, height: 30, borderRadius: 2.5, backgroundColor: frameBorderColor, borderWidth: 0.5, borderColor: "rgba(15,23,42,0.55)" }} />
       </View>
 
-      {/* 3. Interior Move Touch Target (direct child of full-screen overlay, collapsable={false}, non-zero alpha!) */}
+      {/* 3. Interior Move Touch Target (direct child of full-screen overlay, raw RN Responder!) */}
       {moveW > 12 && moveH > 12 ? (
         <View
           collapsable={false}
-          {...responders.move.panHandlers}
+          {...responderMap.move}
           style={{
             position: "absolute",
             left: leftPx + moveInset,
             top: topPx + moveInset,
             width: moveW,
             height: moveH,
-            backgroundColor: activeMode === "move" ? "rgba(56, 189, 248, 0.08)" : HIT_FILL_IDLE,
+            backgroundColor: activeMode === "move" ? "rgba(56, 189, 248, 0.10)" : HIT_FILL_IDLE,
             zIndex: 20,
           }}
         />
       ) : null}
 
-      {/* 4. 4 Full-Length Edge Resize Touch Strips (44dp thick across entire edge!) */}
+      {/* 4. 4 Full-Length Edge Resize Touch Strips (46dp thick across entire edge!) */}
       <View
         collapsable={false}
-        {...responders.n.panHandlers}
+        {...responderMap.n}
         style={{
           position: "absolute",
           left: horizEdgeLeft,
@@ -367,7 +396,7 @@ export function NativeCropOverlay({
       />
       <View
         collapsable={false}
-        {...responders.s.panHandlers}
+        {...responderMap.s}
         style={{
           position: "absolute",
           left: horizEdgeLeft,
@@ -380,7 +409,7 @@ export function NativeCropOverlay({
       />
       <View
         collapsable={false}
-        {...responders.w.panHandlers}
+        {...responderMap.w}
         style={{
           position: "absolute",
           left: wLeft,
@@ -393,7 +422,7 @@ export function NativeCropOverlay({
       />
       <View
         collapsable={false}
-        {...responders.e.panHandlers}
+        {...responderMap.e}
         style={{
           position: "absolute",
           left: eLeft,
@@ -405,10 +434,10 @@ export function NativeCropOverlay({
         }}
       />
 
-      {/* 5. 4 Huge 52x52dp Corner Resize Touch Targets (highest zIndex, 100% inside screen bounds!) */}
+      {/* 5. 4 Huge 54x54dp Corner Resize Touch Targets (highest zIndex, 100% inside screen bounds!) */}
       <View
         collapsable={false}
-        {...responders.nw.panHandlers}
+        {...responderMap.nw}
         style={{
           position: "absolute",
           left: nwLeft,
@@ -422,7 +451,7 @@ export function NativeCropOverlay({
       />
       <View
         collapsable={false}
-        {...responders.ne.panHandlers}
+        {...responderMap.ne}
         style={{
           position: "absolute",
           left: neLeft,
@@ -436,7 +465,7 @@ export function NativeCropOverlay({
       />
       <View
         collapsable={false}
-        {...responders.sw.panHandlers}
+        {...responderMap.sw}
         style={{
           position: "absolute",
           left: swLeft,
@@ -450,7 +479,7 @@ export function NativeCropOverlay({
       />
       <View
         collapsable={false}
-        {...responders.se.panHandlers}
+        {...responderMap.se}
         style={{
           position: "absolute",
           left: seLeft,
