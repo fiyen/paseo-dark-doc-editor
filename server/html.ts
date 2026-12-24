@@ -1,3 +1,5 @@
+import { readFile, realpath } from "node:fs/promises";
+import path from "node:path";
 import type { DocBlock } from "../shared/types";
 import { type BlockPatch, type ParsedDocx, decodeXml, encodeXml } from "./ooxml";
 
@@ -259,4 +261,285 @@ export async function patchHtmlBuffer(
 
   applied.reverse();
   return { buffer: Buffer.from(updated, "utf8"), applied };
+}
+
+const LIVE_HTML_MIME_MAP: Record<string, string> = {
+  woff2: "font/woff2",
+  woff: "font/woff",
+  ttf: "font/ttf",
+  otf: "font/otf",
+  svg: "image/svg+xml",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+  bmp: "image/bmp",
+  ico: "image/x-icon",
+  css: "text/css",
+  js: "application/javascript",
+  mjs: "application/javascript",
+  json: "application/json",
+};
+
+const MAX_LIVE_HTML_TOTAL_BYTES = 3_400_000;
+const MAX_SINGLE_ASSET_BYTES = 1_200_000;
+
+function isExternalOrSpecialRef(ref: string): boolean {
+  const s = ref.trim();
+  return !s || /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(s);
+}
+
+async function resolveSafeLocalAsset(
+  rawRef: string,
+  baseDir: string,
+  realRoot: string,
+): Promise<string | null> {
+  if (isExternalOrSpecialRef(rawRef)) return null;
+  const clean = rawRef.trim().split(/[?#]/, 1)[0] ?? "";
+  if (!clean) return null;
+  let decoded = clean;
+  try {
+    decoded = decodeURIComponent(clean);
+  } catch {
+    decoded = clean;
+  }
+  const candidate = decoded.startsWith("/")
+    ? path.resolve(realRoot, decoded.replace(/^\/+/, ""))
+    : path.resolve(baseDir, decoded);
+  if (candidate !== realRoot && !candidate.startsWith(realRoot + path.sep)) {
+    return null;
+  }
+  try {
+    const realTarget = await realpath(candidate);
+    if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+      return null;
+    }
+    return realTarget;
+  } catch {
+    return null;
+  }
+}
+
+async function replaceAsync(
+  input: string,
+  re: RegExp,
+  replacer: (match: RegExpExecArray) => Promise<string>,
+): Promise<string> {
+  const matches: RegExpExecArray[] = [];
+  const flags = re.flags.includes("g") ? re.flags : `${re.flags}g`;
+  const clone = new RegExp(re.source, flags);
+  let m: RegExpExecArray | null;
+  while ((m = clone.exec(input)) !== null) {
+    matches.push(m);
+    if (m[0].length === 0) clone.lastIndex += 1;
+  }
+  if (matches.length === 0) return input;
+  let out = "";
+  let cursor = 0;
+  for (const hit of matches) {
+    out += input.slice(cursor, hit.index);
+    out += await replacer(hit);
+    cursor = hit.index + hit[0].length;
+  }
+  out += input.slice(cursor);
+  return out;
+}
+
+async function inlineCssUrls(
+  cssText: string,
+  cssDir: string,
+  realRoot: string,
+  budget: { left: number },
+): Promise<string> {
+  // Trim redundant .woff / .ttf / .eot fallbacks inside @font-face blocks when a local .woff2 exists
+  const pruned = await replaceAsync(cssText, /@font-face\s*\{[^}]*\}/gi, async (ffMatch) => {
+    const block = ffMatch[0];
+    const woff2Match = /url\(\s*(['"]?)([^'")\s]+\.woff2(?:[?#][^'")\s]*)?)\1\s*\)/i.exec(block);
+    if (!woff2Match) return block;
+    const resolved = await resolveSafeLocalAsset(woff2Match[2] ?? "", cssDir, realRoot);
+    if (!resolved) return block;
+    return block.replace(
+      /,\s*url\(\s*(['"]?)[^'")\s]+\.(?:woff|ttf|eot)(?:[?#][^'")\s]*)?\1\s*\)(?:\s*format\(\s*['"][^'"]*['"]\s*\))?/gi,
+      "",
+    );
+  });
+
+  return replaceAsync(pruned, /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, async (urlMatch) => {
+    const rawRef = (urlMatch[2] ?? "").trim();
+    const realTarget = await resolveSafeLocalAsset(rawRef, cssDir, realRoot);
+    if (!realTarget) return urlMatch[0];
+    const ext = path.extname(realTarget).toLowerCase().replace(/^\./, "");
+    const mime = LIVE_HTML_MIME_MAP[ext];
+    if (!mime) return urlMatch[0];
+    try {
+      const bytes = await readFile(realTarget);
+      if (bytes.length > MAX_SINGLE_ASSET_BYTES) return urlMatch[0];
+      const b64 = bytes.toString("base64");
+      if (b64.length + 32 > budget.left) return urlMatch[0];
+      budget.left -= b64.length + 32;
+      return `url("data:${mime};base64,${b64}")`;
+    } catch {
+      return urlMatch[0];
+    }
+  });
+}
+
+function parseAttrValue(attrs: string, attrName: string): string | null {
+  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + "`" + `]+))`, "i");
+  const m = re.exec(attrs);
+  if (!m) return null;
+  return (m[1] ?? m[2] ?? m[3] ?? "").trim();
+}
+
+function extractSafeHttpsOrigins(content: string): string[] {
+  const seen = new Set<string>();
+  const re = /https:\/\/([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?::\d{2,5})?)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(content)) !== null) {
+    const hostPort = (m[1] ?? "").toLowerCase();
+    if (!hostPort || hostPort.length > 120) continue;
+    const hostOnly = hostPort.split(":", 1)[0] ?? "";
+    if (hostOnly === "localhost" || /^\d+\.\d+\.\d+\.\d+$/.test(hostOnly)) continue;
+    seen.add(`https://${hostPort}/`);
+    if (seen.size >= 24) break;
+  }
+  if (seen.has("https://fonts.googleapis.com/") && seen.size < 24) {
+    seen.add("https://fonts.gstatic.com/");
+  }
+  return [...seen];
+}
+
+function buildLiveHtmlStorageShim(): string {
+  return `<script data-dde-shim="1">(function(){try{void window.localStorage;}catch(e){var m={};var s={getItem:function(k){return Object.prototype.hasOwnProperty.call(m,k)?m[k]:null;},setItem:function(k,v){m[String(k)]=String(v);},removeItem:function(k){delete m[String(k)];},clear:function(){m={};},key:function(i){return Object.keys(m)[i]||null;},get length(){return Object.keys(m).length;}};try{Object.defineProperty(window,"localStorage",{value:s});}catch(_){}try{Object.defineProperty(window,"sessionStorage",{value:s});}catch(_){}}})();</script>`;
+}
+
+function buildMobileLiveHtmlBridgeScript(): string {
+  // Zero-interference bridge: NEVER captures clicks, taps, drags, or animations in live HTML.
+  // Responds only to explicit parent inspect-region and box-mode pan messages.
+  return `\n<script data-dde-mobile-live="1">(function(){function send(p){try{if(window.parent&&window.parent!==window){window.parent.postMessage(Object.assign({source:"dark-doc-editor-mobile-html"},p),"*");}}catch(e){}}var momRaf=0;function stopMom(){if(momRaf){cancelAnimationFrame(momRaf);momRaf=0;}}function getScroller(){var se=document.scrollingElement||document.documentElement;if(se&&(se.scrollHeight>se.clientHeight+4||se.scrollWidth>se.clientWidth+4))return se;return null;}window.addEventListener("message",function(ev){var d=ev.data;if(!d||d.source!=="dark-doc-editor-paseo")return;if(d.type==="pan-start"){stopMom();return;}if(d.type==="pan-by"){stopMom();var sc=getScroller();if(sc){sc.scrollLeft+=Number(d.dx)||0;sc.scrollTop+=Number(d.dy)||0;}return;}if(d.type==="pan-end"){stopMom();var sc2=getScroller();if(!sc2)return;var vx=Number(d.vx)||0,vy=Number(d.vy)||0;if(Math.hypot(vx,vy)<1.2)return;(function step(){vx*=0.92;vy*=0.92;if(Math.hypot(vx,vy)<0.45){momRaf=0;return;}var pl=sc2.scrollLeft,pt=sc2.scrollTop;sc2.scrollLeft+=vx;sc2.scrollTop+=vy;if(sc2.scrollLeft===pl&&sc2.scrollTop===pt){momRaf=0;return;}momRaf=requestAnimationFrame(step);})();return;}if(d.type==="inspect-region"){try{var vw=Math.max(1,window.innerWidth||document.documentElement.clientWidth||1);var vh=Math.max(1,window.innerHeight||document.documentElement.clientHeight||1);var rx1=Number(d.left||0)*vw,ry1=Number(d.top||0)*vh,rx2=rx1+Number(d.width||0)*vw,ry2=ry1+Number(d.height||0)*vh;var nodes=document.querySelectorAll("h1,h2,h3,h4,h5,h6,p,li,td,th,figcaption,button,a,label,canvas,svg,img,section,article,div,span");var texts=[],sels=[],seenT={},seenS={};for(var i=0;i<nodes.length;i++){var el=nodes[i];if(!el||!el.getBoundingClientRect)continue;var tag=el.tagName?el.tagName.toLowerCase():"";if(tag==="script"||tag==="style"||tag==="noscript")continue;var cs=window.getComputedStyle?window.getComputedStyle(el):null;if(cs&&(cs.display==="none"||cs.visibility==="hidden"||parseFloat(cs.opacity)<0.05))continue;var r=el.getBoundingClientRect();if(r.width<2||r.height<2)continue;var ix=Math.min(r.right,rx2)-Math.max(r.left,rx1);var iy=Math.min(r.bottom,ry2)-Math.max(r.top,ry1);if(ix<=2||iy<=2)continue;var areaRatio=(ix*iy)/Math.max(1,Math.min(r.width*r.height,Math.max(1,(rx2-rx1)*(ry2-ry1))));if(areaRatio<0.15)continue;if(sels.length<6&&(el.id||el.className||tag==="svg"||tag==="canvas"||tag==="img"||/^h[1-6]$/.test(tag))){var cls=typeof el.className==="string"?el.className.trim().split(/\\s+/).filter(Boolean).slice(0,2).join("."):"";var desc=tag+(el.id?"#"+el.id:"")+(cls?"."+cls:"");if(desc&&!seenS[desc]){seenS[desc]=1;sels.push(desc);}}if(el.children.length===0||/^(h[1-6]|p|li|td|th|figcaption|button|a|label)$/.test(tag)){var t=String(el.innerText||el.textContent||"").replace(/\\s+/g," ").trim();if(t&&!seenT[t]&&texts.join(" ").length<600){seenT[t]=1;texts.push(t.slice(0,220));}}}send({type:"region-info",requestId:d.requestId||"",text:texts.join("\\n").slice(0,600),selectorHint:sels.join(", ").slice(0,300)});}catch(e){send({type:"region-info",requestId:d.requestId||"",text:"",selectorHint:""});}}});window.addEventListener("load",function(){send({type:"ready"});});send({type:"ready"});})();</script>\n`;
+}
+
+/**
+ * Bundle a workspace HTML file with its local relative CSS/fonts/scripts/images into a
+ * self-contained HTML string ready to run live and interactively inside Paseo's `<HtmlFrame>`.
+ */
+export async function prepareLiveHtmlForFrame(
+  absPath: string,
+  workspaceRoot: string,
+): Promise<{ html: string; resourceDomains: string[]; connectDomains: string[] }> {
+  const realRoot = await realpath(workspaceRoot);
+  const realHtml = await realpath(absPath);
+  if (realHtml !== realRoot && !realHtml.startsWith(realRoot + path.sep)) {
+    throw new Error("HTML file is outside workspace root.");
+  }
+  const htmlDir = path.dirname(realHtml);
+  let html = await readFile(realHtml, "utf8");
+  const budget = { left: Math.max(0, MAX_LIVE_HTML_TOTAL_BYTES - html.length) };
+
+  // 1. Inline relative local <link rel="stylesheet" href="..."> (including relative fonts/images in CSS)
+  html = await replaceAsync(html, /<link\b[^>]*>/gi, async (m) => {
+    const tag = m[0];
+    const rel = (parseAttrValue(tag, "rel") ?? "").toLowerCase();
+    if (!rel.split(/\s+/).includes("stylesheet")) return tag;
+    const href = parseAttrValue(tag, "href");
+    if (!href) return tag;
+    const realCss = await resolveSafeLocalAsset(href, htmlDir, realRoot);
+    if (!realCss) return tag;
+    try {
+      const cssRaw = await readFile(realCss, "utf8");
+      if (cssRaw.length > budget.left) return tag;
+      budget.left -= cssRaw.length;
+      const inlinedCss = await inlineCssUrls(cssRaw, path.dirname(realCss), realRoot, budget);
+      const safeCss = inlinedCss.replace(/<\/style/gi, "<\\/style");
+      return `<style data-inlined-href="${encodeXml(href)}">${safeCss}</style>`;
+    } catch {
+      return tag;
+    }
+  });
+
+  // 2. Inline relative url(...) inside existing <style>...</style> blocks
+  html = await replaceAsync(html, /(<style\b[^>]*>)([\s\S]*?)(<\/style\s*>)/gi, async (m) => {
+    const open = m[1] ?? "<style>";
+    const body = m[2] ?? "";
+    const close = m[3] ?? "</style>";
+    if (!/url\(/i.test(body)) return m[0];
+    const inlined = await inlineCssUrls(body, htmlDir, realRoot, budget);
+    return `${open}${inlined}${close}`;
+  });
+
+  // 3. Inline relative local <script src="..."></script>
+  html = await replaceAsync(html, /<script\b([^>]*)>\s*<\/script\s*>/gi, async (m) => {
+    const attrs = m[1] ?? "";
+    const src = parseAttrValue(attrs, "src");
+    if (!src) return m[0];
+    const realJs = await resolveSafeLocalAsset(src, htmlDir, realRoot);
+    if (!realJs) return m[0];
+    try {
+      const jsRaw = await readFile(realJs, "utf8");
+      if (jsRaw.length > budget.left) return m[0];
+      budget.left -= jsRaw.length;
+      const scriptType = parseAttrValue(attrs, "type");
+      const typeAttr = scriptType ? ` type="${encodeXml(scriptType)}"` : "";
+      const safeJs = jsRaw.replace(/<\/script/gi, "<\\/script");
+      return `<script${typeAttr} data-inlined-src="${encodeXml(src)}">${safeJs}</script>`;
+    } catch {
+      return m[0];
+    }
+  });
+
+  // 4. Inline relative local <img ... src="...">
+  html = await replaceAsync(html, /<img\b[^>]*>/gi, async (m) => {
+    const tag = m[0];
+    const src = parseAttrValue(tag, "src");
+    if (!src) return tag;
+    const realImg = await resolveSafeLocalAsset(src, htmlDir, realRoot);
+    if (!realImg) return tag;
+    const ext = path.extname(realImg).toLowerCase().replace(/^\./, "");
+    const mime = LIVE_HTML_MIME_MAP[ext];
+    if (!mime) return tag;
+    try {
+      const bytes = await readFile(realImg);
+      if (bytes.length > MAX_SINGLE_ASSET_BYTES) return tag;
+      const b64 = bytes.toString("base64");
+      if (b64.length + 32 > budget.left) return tag;
+      budget.left -= b64.length + 32;
+      const dataUri = `data:${mime};base64,${b64}`;
+      return tag.replace(/\bsrc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/i, `src="${dataUri}"`);
+    } catch {
+      return tag;
+    }
+  });
+
+  // 5. Extract allowed external HTTPS origins for Paseo HtmlFrame CSP
+  const origins = extractSafeHttpsOrigins(html);
+
+  // 6. Inject sandbox storage shim near start of <head> and mobile live bridge before </body>
+  const shim = buildLiveHtmlStorageShim();
+  const headMatch = /<head\b[^>]*>/i.exec(html);
+  if (headMatch) {
+    const idx = headMatch.index + headMatch[0].length;
+    html = html.slice(0, idx) + shim + html.slice(idx);
+  } else {
+    html = shim + html;
+  }
+
+  const bridgeScript = buildMobileLiveHtmlBridgeScript();
+  const bodyClose = html.search(/<\/body\s*>/i);
+  if (bodyClose >= 0) {
+    html = html.slice(0, bodyClose) + bridgeScript + html.slice(bodyClose);
+  } else {
+    const htmlClose = html.search(/<\/html\s*>/i);
+    if (htmlClose >= 0) {
+      html = html.slice(0, htmlClose) + bridgeScript + html.slice(htmlClose);
+    } else {
+      html += bridgeScript;
+    }
+  }
+
+  return {
+    html,
+    resourceDomains: origins,
+    connectDomains: origins,
+  };
 }

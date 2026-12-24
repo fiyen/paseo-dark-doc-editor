@@ -15,6 +15,7 @@ import {
   getDocumentVersionRpc,
   getEngineStatusRpc,
   getFontSyncStatusRpc,
+  getHtmlSourceRpc,
   getPageImageRpc,
   listDocumentsRpc,
   listHomeRpc,
@@ -28,6 +29,7 @@ import {
 import {
   getImageMimeType,
   isEditableBlocksExt,
+  isHtmlExt,
   isImageExt,
   sanitizeUploadFileName,
 } from "../shared/types";
@@ -38,6 +40,7 @@ import {
   type LocalBridgeServer,
 } from "./bridge";
 import { inspectFontSyncStatus, runFontSync, saveUploadedFontFile } from "./fonts";
+import { prepareLiveHtmlForFrame } from "./html";
 import { readImageDimensions } from "./image-meta";
 import { parseOoxmlBuffer } from "./ooxml";
 import { detectLibreOffice, renderDocumentPages } from "./renderer";
@@ -150,6 +153,21 @@ export function registerHandlers(
       height: target.height,
       mimeType: "image/png",
       base64: bytes.toString("base64"),
+    };
+  });
+
+  server.handle(getHtmlSourceRpc, async ({ workspaceId, relPath }, { paseo }) => {
+    const root = await workspaceRoot(paseo, workspaceId);
+    const { absPath, ext } = await resolveDocPath(root, relPath);
+    if (!isHtmlExt(ext)) {
+      throw new Error(`Not an HTML document: ${relPath}`);
+    }
+    const [st, bundled] = await Promise.all([stat(absPath), prepareLiveHtmlForFrame(absPath, root)]);
+    return {
+      html: bundled.html,
+      version: makeFileVersion(st.size, st.mtimeMs),
+      resourceDomains: bundled.resourceDomains,
+      connectDomains: bundled.connectDomains,
     };
   });
 

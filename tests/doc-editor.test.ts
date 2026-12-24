@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -1800,5 +1800,61 @@ describe("Dark Doc Editor core engine", () => {
 
     const webSrc = await readFile(path.join(process.cwd(), "client/web.ts"), "utf8");
     expect(webSrc).toContain("function pruneResolvedVisualMarkers(");
+
+    const rendererSrc = await readFile(path.join(process.cwd(), "server/renderer.ts"), "utf8");
+    expect(rendererSrc).toContain("--no-pdf-header-footer");
+
+    expect(nativeSrc).toContain("getHtmlSourceRpc");
+    expect(nativeSrc).toContain("dark-doc-mobile-live-html-frame");
+  });
+
+  it("20. prepareLiveHtmlForFrame bundles local CSS/woff2/JS/images, strips woff/ttf fallbacks, blocks traversal, and extracts CSP domains", async () => {
+    const { prepareLiveHtmlForFrame } = await import("../server/html");
+    const ws = await mkdtemp(path.join(os.tmpdir(), "dde-live-html-"));
+    try {
+      await mkdir(path.join(ws, "vendor", "fonts"), { recursive: true });
+      await writeFile(path.join(ws, "vendor", "fonts", "demo.woff2"), Buffer.from("wOF2demo"));
+      await writeFile(path.join(ws, "vendor", "fonts", "demo.ttf"), Buffer.from("TTF-heavy-unused"));
+      await writeFile(
+        path.join(ws, "vendor", "style.css"),
+        `@font-face{font-family:Demo;src:url(fonts/demo.woff2) format("woff2"),url(fonts/demo.ttf) format("truetype")}.title{color:#111}`,
+      );
+      await writeFile(path.join(ws, "vendor", "app.js"), `window.__LIVE_OK__ = "</script>";`);
+      await writeFile(
+        path.join(ws, "pic.png"),
+        Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2d8AAAAASUVORK5CYII=",
+          "base64",
+        ),
+      );
+      const htmlPath = path.join(ws, "deck.html");
+      await writeFile(
+        htmlPath,
+        `<!doctype html><html><head>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter">
+<link rel="stylesheet" href="vendor/style.css">
+<script src="../../../etc/passwd"></script>
+</head><body>
+<h1 class="title">Interactive Slide</h1>
+<img src="pic.png" />
+<script src="vendor/app.js"></script>
+</body></html>`,
+      );
+
+      const res = await prepareLiveHtmlForFrame(htmlPath, ws);
+      expect(res.html).toContain('data-inlined-href="vendor/style.css"');
+      expect(res.html).toContain("data:font/woff2;base64,");
+      expect(res.html).not.toContain("demo.ttf");
+      expect(res.html).toContain('data-inlined-src="vendor/app.js"');
+      expect(res.html).toContain("<\\/script>");
+      expect(res.html).toContain("data:image/png;base64,");
+      expect(res.html).toContain('src="../../../etc/passwd"');
+      expect(res.html).toContain('data-dde-shim="1"');
+      expect(res.html).toContain('data-dde-mobile-live="1"');
+      expect(res.resourceDomains).toContain("https://fonts.googleapis.com/");
+      expect(res.resourceDomains).toContain("https://fonts.gstatic.com/");
+    } finally {
+      await rm(ws, { recursive: true, force: true });
+    }
   });
 });

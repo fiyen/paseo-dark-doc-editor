@@ -64,6 +64,17 @@ export const getPageImageRpc = defineRpc({
   }),
 });
 
+export const getHtmlSourceRpc = defineRpc({
+  name: "doc_editor.get_html_source",
+  input: docInput,
+  output: z.object({
+    html: z.string(),
+    version: z.string(),
+    resourceDomains: z.array(z.string()),
+    connectDomains: z.array(z.string()),
+  }),
+});
+
 export const getDocumentRpc = defineRpc({
   name: "doc_editor.get_document",
   input: docInput.extend({

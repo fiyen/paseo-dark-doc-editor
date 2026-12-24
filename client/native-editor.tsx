@@ -50,6 +50,7 @@ import {
   dispatchBlockEditRpc,
   editBlockTextRpc,
   getDocumentRpc,
+  getHtmlSourceRpc,
   getPageImageRpc,
   listDocumentsRpc,
   prepareFeedbackRpc,
@@ -64,6 +65,7 @@ import {
   type PageBox,
   isAiNativeComment,
   isAnnotationOpen,
+  isHtmlExt,
   isImageExt,
   isVisualMediaExt,
 } from "../shared/types";
@@ -138,6 +140,7 @@ export function NativeDocEditor({
 
   const callListDocs = useRpc(listDocumentsRpc);
   const callGetDoc = useRpc(getDocumentRpc);
+  const callGetHtmlSource = useRpc(getHtmlSourceRpc);
   const callGetPageImage = useRpc(getPageImageRpc);
   const callAddAnn = useRpc(addAnnotationRpc);
   const callUpdateAnn = useRpc(updateAnnotationRpc);
@@ -150,6 +153,14 @@ export function NativeDocEditor({
   const [docs, setDocs] = useState<DocSummary[]>([]);
   const [selectedPath, setSelectedPath] = useState<string | null>(initialRelPath);
   const [detail, setDetail] = useState<DocumentDetail | null>(null);
+  const [liveHtmlDoc, setLiveHtmlDoc] = useState<{
+    relPath: string;
+    version: string;
+    html: string;
+    resourceDomains: string[];
+    connectDomains: string[];
+  } | null>(null);
+  const [liveHtmlReloadSeq, setLiveHtmlReloadSeq] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -175,6 +186,8 @@ export function NativeDocEditor({
   const viewportCropRectRef = useRef<ViewportCropRect>(DEFAULT_VIEWPORT_CROP_RECT);
   viewportCropRectRef.current = viewportCropRect;
   const [viewerSize, setViewerSize] = useState({ width: 0, height: 0 });
+  const liveHtmlFrameRef = useRef<HtmlFrameHandle | null>(null);
+  const liveHtmlReqSeqRef = useRef(0);
   const pageCacheRef = useRef<Map<string, string>>(new Map());
   const inflightPageLoadsRef = useRef<Set<string>>(new Set());
   const initializedDocKeyRef = useRef<string>("");
@@ -416,7 +429,7 @@ export function NativeDocEditor({
   }, [refreshDocsOnly]);
 
   const loadListAndDoc = useCallback(
-    async (targetPath: string | null) => {
+    async (targetPath: string | null, forceReloadHtml = false) => {
       setLoading(true);
       setError(null);
       try {
@@ -434,15 +447,48 @@ export function NativeDocEditor({
         setSelectedPath(chosen);
         if (!chosen) {
           setDetail(null);
+          setLiveHtmlDoc(null);
           return;
         }
-        const docDetail = await callGetDoc({
-          workspaceId,
-          relPath: chosen,
-          renderPages: true,
-          includeOnlyoffice: false,
-          locale,
-        });
+        const chosenExt = chosen.split(".").pop()?.toLowerCase() ?? "";
+        const chosenIsHtml = isHtmlExt(chosenExt);
+        const [rawDocDetail, htmlSrc] = await Promise.all([
+          callGetDoc({
+            workspaceId,
+            relPath: chosen,
+            renderPages: !chosenIsHtml,
+            includeOnlyoffice: false,
+            locale,
+          }),
+          chosenIsHtml
+            ? callGetHtmlSource({ workspaceId, relPath: chosen }).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+
+        let docDetail = rawDocDetail;
+        if (chosenIsHtml && htmlSrc) {
+          setLiveHtmlDoc({
+            relPath: chosen,
+            version: htmlSrc.version,
+            html: htmlSrc.html,
+            resourceDomains: htmlSrc.resourceDomains,
+            connectDomains: htmlSrc.connectDomains,
+          });
+          if (forceReloadHtml) {
+            setLiveHtmlReloadSeq((s) => s + 1);
+          }
+        } else {
+          setLiveHtmlDoc(null);
+          if (chosenIsHtml && docDetail.pages.length === 0) {
+            docDetail = await callGetDoc({
+              workspaceId,
+              relPath: chosen,
+              renderPages: true,
+              includeOnlyoffice: false,
+              locale,
+            });
+          }
+        }
         setDetail(docDetail);
         setSelectedNativeIds(
           docDetail.nativeComments
@@ -459,7 +505,7 @@ export function NativeDocEditor({
         setLoading(false);
       }
     },
-    [callListDocs, callGetDoc, paseo, workspaceId, agentId],
+    [callListDocs, callGetDoc, callGetHtmlSource, paseo, workspaceId, agentId, locale],
   );
 
   const loadListAndDocRef = useRef(loadListAndDoc);
@@ -1071,8 +1117,104 @@ export function NativeDocEditor({
     handlePageFrameMessageRef.current(raw);
   }, []);
 
+  const isLiveHtmlActive = Boolean(
+    detail && isHtmlExt(detail.ext) && canUseHtmlFrame && liveHtmlDoc && liveHtmlDoc.relPath === detail.relPath,
+  );
+  const isLiveHtmlActiveRef = useRef(false);
+  isLiveHtmlActiveRef.current = isLiveHtmlActive;
+
+  useEffect(() => {
+    if (isLiveHtmlActive) {
+      pageFrameReadyRef.current = false;
+      initializedDocKeyRef.current = "";
+    }
+  }, [isLiveHtmlActive]);
+
+  const liveHtmlCsp = useMemo(() => {
+    if (!liveHtmlDoc) return undefined;
+    const rd = liveHtmlDoc.resourceDomains;
+    const cd = liveHtmlDoc.connectDomains;
+    if (rd.length === 0 && cd.length === 0) return undefined;
+    return {
+      ...(rd.length > 0 ? { resourceDomains: rd } : {}),
+      ...(cd.length > 0 ? { connectDomains: cd } : {}),
+    };
+  }, [liveHtmlDoc]);
+
+  const postToLiveHtml = useCallback((msg: Record<string, unknown>) => {
+    try {
+      liveHtmlFrameRef.current?.postMessage({ source: "dark-doc-editor-paseo", ...msg });
+    } catch {
+      // ignore postMessage before WebView mounts
+    }
+  }, []);
+
+  const handleLiveHtmlMessage = useCallback((raw: unknown) => {
+    if (!raw || typeof raw !== "object") return;
+    const ev = raw as Record<string, unknown>;
+    if (ev.source !== "dark-doc-editor-mobile-html") return;
+    if (ev.type === "region-info") {
+      const reqId = typeof ev.requestId === "string" ? ev.requestId : "";
+      if (reqId && reqId !== String(liveHtmlReqSeqRef.current)) return;
+      const text = typeof ev.text === "string" ? ev.text.trim() : "";
+      const selectorHint = typeof ev.selectorHint === "string" ? ev.selectorHint.trim() : "";
+      const quote = selectorHint ? (text ? `${text}\n[${selectorHint}]` : `[${selectorHint}]`) : text;
+      setPageSelection((prev) => {
+        if (!prev || !prev.isRegion) return prev;
+        return {
+          ...prev,
+          selectedText: text || prev.selectedText,
+          quote: quote || prev.quote,
+        };
+      });
+    }
+  }, []);
+
+  const handleLiveHtmlMessageRef = useRef(handleLiveHtmlMessage);
+  handleLiveHtmlMessageRef.current = handleLiveHtmlMessage;
+  const stableOnLiveHtmlMessage = useCallback((raw: unknown) => {
+    handleLiveHtmlMessageRef.current(raw);
+  }, []);
+
+  const handleLiveHtmlFrameError = useCallback((_ev: HtmlFrameErrorEvent) => {
+    // Do NOT kill live interactive HTML on optional external CSP / script notices!
+  }, []);
+
   const resolveViewportCropToPage = useCallback(
     (rect: ViewportCropRect) => {
+      if (isLiveHtmlActiveRef.current) {
+        const reqId = String(++liveHtmlReqSeqRef.current);
+        const regionBox: PageBox = {
+          x: rect.x,
+          y: rect.y,
+          w: rect.w,
+          h: rect.h,
+          text: "",
+          blockId: null,
+        };
+        setPageSelection({
+          page: 1,
+          x: rect.x,
+          y: rect.y,
+          w: rect.w,
+          h: rect.h,
+          blockIds: [],
+          boxes: [regionBox],
+          quote: "",
+          selectedText: "",
+          isFree: false,
+          isRegion: true,
+        });
+        postToLiveHtml({
+          type: "inspect-region",
+          requestId: reqId,
+          left: rect.x,
+          top: rect.y,
+          width: rect.w,
+          height: rect.h,
+        });
+        return;
+      }
       if (canUseHtmlFrame && pageFrameReadyRef.current) {
         postToPageFrame({
           type: "resolve-viewport-box",
@@ -1104,7 +1246,7 @@ export function NativeDocEditor({
         isRegion: true,
       });
     },
-    [canUseHtmlFrame, postToPageFrame],
+    [canUseHtmlFrame, postToPageFrame, postToLiveHtml],
   );
 
   const toggleBoxMode = useCallback(() => {
@@ -1114,6 +1256,12 @@ export function NativeDocEditor({
       setPinMode(false);
       setInlineDocCompose(null);
       setRecentSentBanner(null);
+      if (isLiveHtmlActiveRef.current) {
+        hasCropBoxRef.current = false;
+        setHasCropBox(false);
+        setPageSelection(null);
+        return;
+      }
       if (canUseHtmlFrame && pageFrameReadyRef.current) {
         hasCropBoxRef.current = false;
         setHasCropBox(false);
@@ -1129,9 +1277,10 @@ export function NativeDocEditor({
     } else {
       hasCropBoxRef.current = false;
       setHasCropBox(false);
+      setRedrawHintVisible(false);
       setInlineDocCompose(null);
       setPageSelection((prev) => (prev?.isRegion ? null : prev));
-      if (canUseHtmlFrame && pageFrameReadyRef.current) {
+      if (!isLiveHtmlActiveRef.current && canUseHtmlFrame && pageFrameReadyRef.current) {
         postToPageFrame({ type: "set-box-mode", boxMode: false });
       }
     }
@@ -1626,7 +1775,7 @@ export function NativeDocEditor({
 
             {isVisualMediaExt(detail.ext) ? (
               <>
-                {croppedActive ? (
+                {!isLiveHtmlActive && croppedActive ? (
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={t("mobile.cropDisable")}
@@ -1651,10 +1800,10 @@ export function NativeDocEditor({
                   </Pressable>
                 ) : null}
 
-                {hasCropBox || !canUseHtmlFrame ? (
+                {isLiveHtmlActive || hasCropBox || !canUseHtmlFrame ? (
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={hasCropBox ? t("mobile.boxModeActiveBtn") : t("mobile.boxModeBtn")}
+                    accessibilityLabel={boxMode || hasCropBox ? t("mobile.boxModeActiveBtn") : t("mobile.boxModeBtn")}
                     hitSlop={HIT_SLOP}
                     onPress={toggleBoxMode}
                     style={{
@@ -1664,24 +1813,24 @@ export function NativeDocEditor({
                       flexDirection: "row",
                       alignItems: "center",
                       gap: 4,
-                      backgroundColor: hasCropBox ? colors.accent : colors.surface1,
+                      backgroundColor: boxMode || hasCropBox ? colors.accent : colors.surface1,
                       borderWidth: 1,
-                      borderColor: hasCropBox ? colors.accent : colors.border,
+                      borderColor: boxMode || hasCropBox ? colors.accent : colors.border,
                     }}
                   >
                     <Icon
                       name="Square"
                       size={12}
-                      color={hasCropBox ? colors.accentForeground : colors.foreground}
+                      color={boxMode || hasCropBox ? colors.accentForeground : colors.foreground}
                     />
                     <Text
                       style={{
                         fontSize: 11.5,
                         fontWeight: "700",
-                        color: hasCropBox ? colors.accentForeground : colors.foreground,
+                        color: boxMode || hasCropBox ? colors.accentForeground : colors.foreground,
                       }}
                     >
-                      {hasCropBox ? t("mobile.boxModeActiveBtn") : t("mobile.boxModeBtn")}
+                      {boxMode || hasCropBox ? t("mobile.boxModeActiveBtn") : t("mobile.boxModeBtn")}
                     </Text>
                   </Pressable>
                 ) : null}
@@ -1727,7 +1876,7 @@ export function NativeDocEditor({
               accessibilityRole="button"
               accessibilityLabel={t("common.refresh")}
               hitSlop={HIT_SLOP}
-              onPress={() => void loadListAndDoc(selectedPath)}
+              onPress={() => void loadListAndDoc(selectedPath, true)}
               style={[iconBtnStyle(), { width: 30, height: 32 }]}
             >
               {loading ? (
@@ -2081,7 +2230,21 @@ export function NativeDocEditor({
             }}
             style={{ flex: 1, position: "relative", display: tab === "pages" ? "flex" : "none" }}
           >
-            {canUseHtmlFrame ? (
+            {isLiveHtmlActive && liveHtmlDoc ? (
+              <View style={{ flex: 1, minHeight: 0 }}>
+                <HtmlFrame
+                  key={`${liveHtmlDoc.relPath}:${liveHtmlDoc.version}:${liveHtmlReloadSeq}`}
+                  ref={liveHtmlFrameRef}
+                  html={liveHtmlDoc.html}
+                  csp={liveHtmlCsp}
+                  fill
+                  scrollEnabled
+                  onMessage={stableOnLiveHtmlMessage}
+                  onError={handleLiveHtmlFrameError}
+                  testID="dark-doc-mobile-live-html-frame"
+                />
+              </View>
+            ) : canUseHtmlFrame ? (
               <View style={{ flex: 1, minHeight: 0 }}>
                 <HtmlFrame
                   ref={pageFrameRef}
@@ -2247,11 +2410,10 @@ export function NativeDocEditor({
               </View>
             )}
 
-            {/* Direct Native React Native Long-Press Draw & Adjustable Crop Layers on Visual Media:
-                - Ready immediately without clicking any "Box Select" mode button first!
-                - Long-press (~220ms) anywhere to anchor start point & drag out a box (zero sidebar conflict),
-                  quick swipe pans smoothly with momentum, 2-finger pinch zooms around focal point.
-                - Release immediately hands off to NativeCropOverlay for edge-only-highlight fine tuning! */}
+            {/* Native React Native Long-Press Draw & Adjustable Crop Layers on Visual Media:
+                - Images & PPT: NativeDrawOverlay is ALWAYS ready without clicking any Box button first!
+                - Live HTML: zero overlay during normal browsing so animations, clicks & widgets work 100% live;
+                  tapping top-bar "Box Select" mounts NativeDrawOverlay over the exact current live state! */}
             {isVisualMediaExt(detail.ext) ? (
               hasCropBox ? (
                 <NativeCropOverlay
@@ -2275,11 +2437,11 @@ export function NativeDocEditor({
                     resolveViewportCropToPage(finalRect);
                   }}
                 />
-              ) : canUseHtmlFrame ? (
+              ) : canUseHtmlFrame && (!isLiveHtmlActive || boxMode) ? (
                 <NativeDrawOverlay
                   containerWidth={viewerSize.width}
                   containerHeight={viewerSize.height}
-                  bottomReservedPx={14}
+                  bottomReservedPx={isLiveHtmlActive ? 54 : 14}
                   anchorReadyLabel={t("mobile.anchorReadyHint")}
                   onDrawComplete={(drawnRect) => {
                     viewportCropRectRef.current = drawnRect;
@@ -2291,43 +2453,49 @@ export function NativeDocEditor({
                     setRedrawHintVisible(false);
                     setInlineDocCompose(null);
                     setRecentSentBanner(null);
-                    if (canUseHtmlFrame && pageFrameReadyRef.current) {
+                    if (!isLiveHtmlActive && canUseHtmlFrame && pageFrameReadyRef.current) {
                       postToPageFrame({ type: "set-box-mode", boxMode: true });
                     }
                     resolveViewportCropToPage(drawnRect);
                   }}
                   onPanStart={() => {
-                    if (canUseHtmlFrame && pageFrameReadyRef.current) {
+                    if (isLiveHtmlActive) {
+                      postToLiveHtml({ type: "pan-start" });
+                    } else if (canUseHtmlFrame && pageFrameReadyRef.current) {
                       postToPageFrame({ type: "pan-start" });
                     }
                   }}
                   onPanBy={(dx, dy) => {
-                    if (canUseHtmlFrame && pageFrameReadyRef.current) {
+                    if (isLiveHtmlActive) {
+                      postToLiveHtml({ type: "pan-by", dx, dy });
+                    } else if (canUseHtmlFrame && pageFrameReadyRef.current) {
                       postToPageFrame({ type: "pan-by", dx, dy });
                     }
                   }}
                   onPanEnd={(vx, vy) => {
-                    if (canUseHtmlFrame && pageFrameReadyRef.current) {
+                    if (isLiveHtmlActive) {
+                      postToLiveHtml({ type: "pan-end", vx, vy });
+                    } else if (canUseHtmlFrame && pageFrameReadyRef.current) {
                       postToPageFrame({ type: "pan-end", vx, vy });
                     }
                   }}
                   onQuickTap={(rx, ry) => {
-                    if (canUseHtmlFrame && pageFrameReadyRef.current) {
+                    if (!isLiveHtmlActive && canUseHtmlFrame && pageFrameReadyRef.current) {
                       postToPageFrame({ type: "tap-at", rx, ry });
                     }
                   }}
                   onPinchStart={(rx, ry) => {
-                    if (canUseHtmlFrame && pageFrameReadyRef.current) {
+                    if (!isLiveHtmlActive && canUseHtmlFrame && pageFrameReadyRef.current) {
                       postToPageFrame({ type: "pinch-start", rx, ry });
                     }
                   }}
                   onPinchMove={(rx, ry, ratio) => {
-                    if (canUseHtmlFrame && pageFrameReadyRef.current) {
+                    if (!isLiveHtmlActive && canUseHtmlFrame && pageFrameReadyRef.current) {
                       postToPageFrame({ type: "pinch-move", rx, ry, ratio });
                     }
                   }}
                   onPinchEnd={() => {
-                    if (canUseHtmlFrame && pageFrameReadyRef.current) {
+                    if (!isLiveHtmlActive && canUseHtmlFrame && pageFrameReadyRef.current) {
                       postToPageFrame({ type: "pinch-end" });
                     }
                   }}
@@ -2403,14 +2571,16 @@ export function NativeDocEditor({
                       accessibilityRole="button"
                       accessibilityLabel={t("mobile.redrawBoxBtn")}
                       onPress={() => {
-                        boxModeRef.current = false;
-                        setBoxMode(false);
+                        if (!isLiveHtmlActive) {
+                          boxModeRef.current = false;
+                          setBoxMode(false);
+                        }
                         hasCropBoxRef.current = false;
                         setHasCropBox(false);
                         setInlineDocCompose(null);
                         setPageSelection(null);
                         setRedrawHintVisible(true);
-                        if (canUseHtmlFrame && pageFrameReadyRef.current) {
+                        if (!isLiveHtmlActive && canUseHtmlFrame && pageFrameReadyRef.current) {
                           postToPageFrame({ type: "set-box-mode", boxMode: false });
                         }
                       }}
@@ -2800,7 +2970,7 @@ export function NativeDocEditor({
                   <Icon name="X" size={14} color={colors.foregroundMuted} />
                 </Pressable>
               </View>
-            ) : redrawHintVisible && !hasCropBox && isVisualMediaExt(detail.ext) ? (
+            ) : ((isLiveHtmlActive && boxMode) || redrawHintVisible) && !hasCropBox && isVisualMediaExt(detail.ext) ? (
               <View
                 style={{
                   position: "absolute",
@@ -2824,7 +2994,14 @@ export function NativeDocEditor({
                 <Text numberOfLines={1} style={{ flex: 1, color: colors.foreground, fontSize: 12, fontWeight: "600" }}>
                   {t("mobile.longPressDrawHint")}
                 </Text>
-                <Pressable hitSlop={8} onPress={() => setRedrawHintVisible(false)} style={{ padding: 2 }}>
+                <Pressable
+                  hitSlop={8}
+                  onPress={() => {
+                    setRedrawHintVisible(false);
+                    if (isLiveHtmlActive && boxMode) toggleBoxMode();
+                  }}
+                  style={{ padding: 2 }}
+                >
                   <Icon name="X" size={15} color={colors.foregroundMuted} />
                 </Pressable>
               </View>
