@@ -253,6 +253,11 @@ export function NativeDocEditor({
   const [agents, setAgents] = useState<AgentOption[]>([]);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(agentId ?? null);
   const [composerMode, setComposerMode] = useState<MobileComposerMode>("edit");
+  const [inlineDocCompose, setInlineDocCompose] = useState<MobileComposerMode | null>(null);
+  const [recentSentBanner, setRecentSentBanner] = useState<{
+    agentTitle: string;
+    mode: MobileComposerMode;
+  } | null>(null);
   const [selectedNativeIds, setSelectedNativeIds] = useState<string[]>([]);
   const [selectedEditIds, setSelectedEditIds] = useState<string[]>([]);
   const [extraInstructionDraft, setExtraInstructionDraft] = useState({ text: "", seq: 0 });
@@ -274,56 +279,81 @@ export function NativeDocEditor({
   const mobileNativeComposersRef = useRef(mobileNativeComposers);
   mobileNativeComposersRef.current = mobileNativeComposers;
 
-  const insertTargetToNativeMobileComposer = useCallback(() => {
-    if (!selectedTarget) return;
-    const composer = mobileNativeComposersRef.current[0];
-    if (!composer) {
-      notify(t("mobile.switchToNativeFirst"), "info");
-      setSelectedTarget(null);
-      return;
-    }
-    const quote = (selectedTarget.selectedText || selectedTarget.quote || "").trim();
-    const zh = isChineseLocale(locale);
-    const hasBox = Boolean(selectedTarget.w && selectedTarget.w > 0.005 && selectedTarget.h && selectedTarget.h > 0.005);
-    const tag =
-      composerMode === "ask"
-        ? zh
-          ? "[DarkDoc提问]"
-          : "[DarkDocAsk]"
-        : hasBox
+  const insertTargetToNativeMobileComposer = useCallback(
+    (override?: {
+      target: {
+        blockId: string | null;
+        page?: number;
+        x?: number;
+        y?: number;
+        w?: number;
+        h?: number;
+        selectedText?: string;
+        quote: string;
+      };
+      mode: MobileComposerMode;
+    }) => {
+      const activeTarget = override?.target ?? selectedTarget;
+      const activeMode = override?.mode ?? composerMode;
+      if (!activeTarget) return;
+      const composer = mobileNativeComposersRef.current[0];
+      if (!composer) {
+        if (override) {
+          setSelectedTarget(activeTarget);
+          setComposerMode(activeMode);
+          setInlineDocCompose(null);
+          setTab("chat");
+        }
+        notify(t("mobile.switchToNativeFirst"), "info");
+        if (!override) setSelectedTarget(null);
+        return;
+      }
+      const quote = (activeTarget.selectedText || activeTarget.quote || "").trim();
+      const zh = isChineseLocale(locale);
+      const hasBox = Boolean(activeTarget.w && activeTarget.w > 0.005 && activeTarget.h && activeTarget.h > 0.005);
+      const tag =
+        activeMode === "ask"
           ? zh
-            ? "[DarkDoc框选修改]"
-            : "[DarkDocRegionEdit]"
-          : zh
-            ? "[DarkDoc快改]"
-            : "[DarkDocFastEdit]";
-    const locBits: string[] = [];
-    if (selectedTarget.blockId) locBits.push(selectedTarget.blockId);
-    if (hasBox) {
-      const xPct = Math.round((selectedTarget.x ?? 0) * 100);
-      const yPct = Math.round((selectedTarget.y ?? 0) * 100);
-      const wPct = Math.round((selectedTarget.w ?? 0) * 100);
-      const hPct = Math.round((selectedTarget.h ?? 0) * 100);
-      locBits.push(
-        zh
-          ? `第 ${selectedTarget.page ?? 1} 页 框选 (${xPct}%, ${yPct}%) ${wPct}%×${hPct}%`
-          : `Page ${selectedTarget.page ?? 1} box (${xPct}%, ${yPct}%) ${wPct}%×${hPct}%`,
-      );
-    }
-    const locSuffix = locBits.length > 0 ? (zh ? `（${locBits.join(" · ")}）` : ` (${locBits.join(" · ")})`) : "";
-    const citation = zh
-      ? `${tag} 文件 \`${selectedPath ?? ""}\`${locSuffix}${quote ? `：\n> ${quote.slice(0, 500)}\n` : "\n"}`
-      : `${tag} File \`${selectedPath ?? ""}\`${locSuffix}${quote ? `:\n> ${quote.slice(0, 500)}\n` : "\n"}`;
-    try {
-      const existing = composer.prompt?.trim() ?? "";
-      composer.insertText(existing ? `\n\n${citation}\n` : `${citation}\n`);
-      setSelectedTarget(null);
-      void composer.focus().catch(() => {});
-      notify(t("mobile.insertedToNative"), "success");
-    } catch {
-      setSelectedTarget(null);
-    }
-  }, [selectedTarget, composerMode, selectedPath, locale, t]);
+            ? "[DarkDoc提问]"
+            : "[DarkDocAsk]"
+          : hasBox
+            ? zh
+              ? "[DarkDoc框选修改]"
+              : "[DarkDocRegionEdit]"
+            : zh
+              ? "[DarkDoc快改]"
+              : "[DarkDocFastEdit]";
+      const locBits: string[] = [];
+      if (activeTarget.blockId) locBits.push(activeTarget.blockId);
+      if (hasBox) {
+        const xPct = Math.round((activeTarget.x ?? 0) * 100);
+        const yPct = Math.round((activeTarget.y ?? 0) * 100);
+        const wPct = Math.round((activeTarget.w ?? 0) * 100);
+        const hPct = Math.round((activeTarget.h ?? 0) * 100);
+        locBits.push(
+          zh
+            ? `第 ${activeTarget.page ?? 1} 页 框选 (${xPct}%, ${yPct}%) ${wPct}%×${hPct}%`
+            : `Page ${activeTarget.page ?? 1} box (${xPct}%, ${yPct}%) ${wPct}%×${hPct}%`,
+        );
+      }
+      const locSuffix = locBits.length > 0 ? (zh ? `（${locBits.join(" · ")}）` : ` (${locBits.join(" · ")})`) : "";
+      const citation = zh
+        ? `${tag} 文件 \`${selectedPath ?? ""}\`${locSuffix}${quote ? `：\n> ${quote.slice(0, 500)}\n` : "\n"}`
+        : `${tag} File \`${selectedPath ?? ""}\`${locSuffix}${quote ? `:\n> ${quote.slice(0, 500)}\n` : "\n"}`;
+      try {
+        const existing = composer.prompt?.trim() ?? "";
+        composer.insertText(existing ? `\n\n${citation}\n` : `${citation}\n`);
+        setSelectedTarget(null);
+        setInlineDocCompose(null);
+        if (override) setTab("chat");
+        void composer.focus().catch(() => {});
+        notify(t("mobile.insertedToNative"), "success");
+      } catch {
+        setSelectedTarget(null);
+      }
+    },
+    [selectedTarget, composerMode, selectedPath, locale, t],
+  );
 
   const toastRef = useRef(toast);
   toastRef.current = toast;
@@ -428,21 +458,26 @@ export function NativeDocEditor({
 
   useEffect(() => {
     setPageSelection(null);
+    setInlineDocCompose(null);
+    setRecentSentBanner(null);
     setBoxMode(false);
     setPinMode(false);
     setZoom(1);
   }, [selectedPath]);
 
   useEffect(() => {
-    if (!canUseHtmlFrame) setPageSelection(null);
-  }, [canUseHtmlFrame, currentPage]);
+    if (!pageSelection) setInlineDocCompose(null);
+  }, [pageSelection]);
 
   useEffect(() => {
-    if (tab !== "pages") {
-      pageFrameReadyRef.current = false;
-      initializedDocKeyRef.current = "";
-    }
-  }, [tab]);
+    if (!recentSentBanner) return;
+    const timer = setTimeout(() => setRecentSentBanner(null), 8000);
+    return () => clearTimeout(timer);
+  }, [recentSentBanner]);
+
+  useEffect(() => {
+    if (!canUseHtmlFrame) setPageSelection(null);
+  }, [canUseHtmlFrame, currentPage]);
 
   // Load current page PNG for legacy non-HtmlFrame RN fallback (HtmlFrame uses continuous on-demand loading)
   useEffect(() => {
@@ -809,15 +844,20 @@ export function NativeDocEditor({
       if (openPagesTab) {
         setTab("pages");
       }
-      if (tab === "pages" && canUseHtmlFrame && pageFrameReadyRef.current) {
-        postToPageFrame({ type: "scroll-to-page", page: clamped });
+      if (canUseHtmlFrame && pageFrameReadyRef.current) {
+        const doScroll = () => postToPageFrame({ type: "scroll-to-page", page: clamped });
+        if (openPagesTab && typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(doScroll);
+        } else {
+          doScroll();
+        }
       }
     },
-    [detail?.pages.length, tab, canUseHtmlFrame, postToPageFrame],
+    [detail?.pages.length, canUseHtmlFrame, postToPageFrame],
   );
 
   useEffect(() => {
-    if (tab !== "pages" || !canUseHtmlFrame || !pageFrameReadyRef.current || !detail || !selectedPath) {
+    if (!canUseHtmlFrame || !pageFrameReadyRef.current || !detail || !selectedPath) {
       return;
     }
     const docKey = `${selectedPath}:${detail.version}`;
@@ -832,7 +872,7 @@ export function NativeDocEditor({
       pinMode,
       visualMode,
     });
-  }, [tab, canUseHtmlFrame, detail, selectedPath, pageSummaries, pinMode, postToPageFrame]);
+  }, [canUseHtmlFrame, detail, selectedPath, pageSummaries, pinMode, postToPageFrame]);
 
   const handlePageFrameMessage = useCallback(
     (raw: unknown) => {
@@ -1215,6 +1255,64 @@ export function NativeDocEditor({
     }
   };
 
+  // Send directly from the in-place Document tab composer WITHOUT forcing the user off the Doc tab!
+  const handleSendInlineSelection = async () => {
+    if (sending || !pageSelection || !inlineDocCompose || !selectedPath || !detail) return;
+    const cleanInst = extraInstructionRef.current.trim();
+    const isAsk = inlineDocCompose === "ask";
+    if (!cleanInst) {
+      notify(isAsk ? t("mobile.needAskInput") : t("mobile.needEditInput"), "info");
+      return;
+    }
+    const targetAgentId = selectedAgentId ?? agentId ?? agents[0]?.id ?? null;
+    if (!targetAgentId) {
+      notify(t("common.noActiveAgentError"), "error");
+      return;
+    }
+    const chosen = agents.find((a) => a.id === targetAgentId);
+    const agentTitle = chosen?.title ?? targetAgentId.slice(0, 8);
+    setSending(true);
+    try {
+      const primaryBlockId = pageSelection.blockIds[0] ?? null;
+      const loc = primaryBlockId ? blockPageMap.get(primaryBlockId) : null;
+      const res = await callDispatchBlock({
+        workspaceId,
+        relPath: selectedPath,
+        blockId: primaryBlockId,
+        page: pageSelection.page ?? loc?.page ?? 1,
+        x: pageSelection.x ?? loc?.centerX ?? 0.5,
+        y: pageSelection.y ?? loc?.centerY ?? 0.5,
+        w: pageSelection.w ?? loc?.rect.w,
+        h: pageSelection.h ?? loc?.rect.h,
+        selectedText: pageSelection.selectedText,
+        paragraphText: pageSelection.quote,
+        instruction: cleanInst,
+        targetAgentId,
+        targetAgentTitle: chosen?.title,
+        recordAnnotation: !isAsk,
+        intent: inlineDocCompose,
+        locale,
+      });
+      await sendMessageToAgent(paseo, targetAgentId, res.prompt);
+      if (!isAsk && res.annotation) {
+        setDetail((prev) => (prev ? { ...prev, annotations: [...prev.annotations, res.annotation!] } : prev));
+      }
+      resetExtraInstruction("");
+      setInlineDocCompose(null);
+      setPageSelection(null);
+      setBoxMode(false);
+      if (canUseHtmlFrame) {
+        postToPageFrame({ type: "set-box-mode", boxMode: false });
+        postToPageFrame({ type: "clear-selection" });
+      }
+      setRecentSentBanner({ agentTitle, mode: inlineDocCompose });
+    } catch (err) {
+      notify(t("web.sendFailToast", { error: err instanceof Error ? err.message : String(err) }), "error");
+    } finally {
+      setSending(false);
+    }
+  };
+
   const attachTargetAndGoChat = (
     target: {
       blockId: string | null;
@@ -1229,21 +1327,37 @@ export function NativeDocEditor({
     mode: MobileComposerMode,
     prefill?: string,
   ) => {
-    setSelectedTarget(target);
     setComposerMode(mode);
     if (prefill) resetExtraInstruction(prefill);
     setActionBlock(null);
     setInlineEditing(false);
     setDraftPin(null);
     resetDraftPinBody("");
-    setPageSelection(null);
-    setBoxMode(false);
     setInspectComments(null);
     setQuoteTrimOpen(false);
-    if (canUseHtmlFrame) {
-      postToPageFrame({ type: "set-box-mode", boxMode: false });
-      postToPageFrame({ type: "clear-selection" });
+    // Keep the user right on the Document tab with the in-place composer so they can see the doc/image while typing!
+    if (tab === "pages" && detail) {
+      const hasBox = Boolean(target.w && target.h && target.w > 0.005 && target.h > 0.005);
+      setPageSelection({
+        page: target.page ?? currentPage,
+        x: target.x ?? 0.5,
+        y: target.y ?? 0.5,
+        w: target.w,
+        h: target.h,
+        blockIds: target.blockId ? [target.blockId] : [],
+        boxes: hasBox
+          ? [{ x: target.x ?? 0, y: target.y ?? 0, w: target.w!, h: target.h!, text: target.selectedText ?? "", blockId: target.blockId }]
+          : [],
+        selectedText: target.selectedText,
+        quote: target.quote,
+        isFree: false,
+        isRegion: hasBox,
+      });
+      setInlineDocCompose(mode);
+      setRecentSentBanner(null);
+      return;
     }
+    setSelectedTarget(target);
     setTab("chat");
   };
 
@@ -1710,7 +1824,7 @@ export function NativeDocEditor({
                   </Text>
                   <Pressable
                     hitSlop={6}
-                    onPress={insertTargetToNativeMobileComposer}
+                    onPress={() => insertTargetToNativeMobileComposer()}
                     style={{
                       paddingHorizontal: 7,
                       paddingVertical: 3,
@@ -1839,23 +1953,26 @@ export function NativeDocEditor({
               </View>
             ) : null}
           </KeyboardAvoidingView>
-        ) : !detail && loading ? (
+        ) : null}
+
+        {tab !== "chat" && !detail && loading ? (
           <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 10 }}>
             <ActivityIndicator color={colors.accent} />
             <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>{t("mobile.loadingDoc")}</Text>
           </View>
-        ) : !detail ? (
+        ) : tab !== "chat" && !detail ? (
           <View style={{ flex: 1, padding: 24, alignItems: "center", justifyContent: "center", gap: 8 }}>
             <Icon name="FileX" size={24} color={colors.foregroundMuted} />
             <Text style={{ color: colors.foregroundMuted, fontSize: 13, textAlign: "center" }}>
               {t("mobile.noDocsHint")}
             </Text>
           </View>
-        ) : tab === "pages" ? (
-          /* Continuous Edge-to-edge Zoomable, Pinchable, Long-Press Free-Selectable / Region-Box Viewer.
-             NEVER mount flex siblings above/below HtmlFrame — keep its bounding box 100% fixed so
-             entering Box Mode or adjusting selection NEVER causes WebView reflow or scroll jumps! */
-          <View style={{ flex: 1, position: "relative" }}>
+        ) : null}
+
+        {/* Keep Document pages view ALWAYS mounted once detail loads (hidden via display:none on Chat/Notes tabs)
+            so switching Doc <-> Chat <-> Notes preserves scroll position, zoom, text selection, AND crop box! */}
+        {detail ? (
+          <View style={{ flex: 1, position: "relative", display: tab === "pages" ? "flex" : "none" }}>
             {canUseHtmlFrame ? (
               <View style={{ flex: 1, minHeight: 0 }}>
                 <HtmlFrame
@@ -2119,10 +2236,22 @@ export function NativeDocEditor({
                       </Text>
                     </Pressable>
                   ) : null}
+                  {inlineDocCompose ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={t("mobile.collapseComposer")}
+                      hitSlop={6}
+                      onPress={() => setInlineDocCompose(null)}
+                      style={{ padding: 2 }}
+                    >
+                      <Icon name="ChevronDown" size={16} color={colors.foregroundMuted} />
+                    </Pressable>
+                  ) : null}
                   <Pressable
                     hitSlop={6}
                     onPress={() => {
                       const wasRegion = Boolean(pageSelection.isRegion);
+                      setInlineDocCompose(null);
                       setPageSelection(null);
                       if (wasRegion) setBoxMode(false);
                       if (canUseHtmlFrame) {
@@ -2136,98 +2265,259 @@ export function NativeDocEditor({
                   </Pressable>
                 </View>
 
-                <View style={{ flexDirection: "row", gap: 6 }}>
-                  <Pressable
-                    onPress={() =>
-                      attachTargetAndGoChat(
-                        {
-                          blockId: pageSelection.blockIds[0] ?? null,
-                          page: pageSelection.page,
-                          x: pageSelection.x,
-                          y: pageSelection.y,
-                          w: pageSelection.w,
-                          h: pageSelection.h,
-                          selectedText: pageSelection.selectedText,
-                          quote: pageSelection.quote,
-                        },
-                        "ask",
-                      )
-                    }
-                    style={{
-                      flex: 1.2,
-                      paddingVertical: 9,
-                      borderRadius: 8,
-                      backgroundColor: ASK_BLUE,
-                      alignItems: "center",
-                    }}
-                  >
-                    <Text style={{ color: "#ffffff", fontWeight: "700", fontSize: 12.5 }}>
-                      {t("web.askSelectionBtn")}
-                    </Text>
-                  </Pressable>
-                  <Pressable
-                    onPress={() =>
-                      attachTargetAndGoChat(
-                        {
-                          blockId: pageSelection.blockIds[0] ?? null,
-                          page: pageSelection.page,
-                          x: pageSelection.x,
-                          y: pageSelection.y,
-                          w: pageSelection.w,
-                          h: pageSelection.h,
-                          selectedText: pageSelection.selectedText,
-                          quote: pageSelection.quote,
-                        },
-                        "edit",
-                      )
-                    }
-                    style={{
-                      flex: 1.2,
-                      paddingVertical: 9,
-                      borderRadius: 8,
-                      backgroundColor: colors.accent,
-                      alignItems: "center",
-                    }}
-                  >
-                    <Text style={{ color: colors.accentForeground, fontWeight: "700", fontSize: 12.5 }}>
-                      {t("web.editSelectionBtn")}
-                    </Text>
-                  </Pressable>
-                  {(() => {
-                    const matchedComments = detail.nativeComments.filter(
-                      (c) => !c.resolved && c.blockId && pageSelection.blockIds.includes(c.blockId),
-                    );
-                    if (matchedComments.length > 0) {
+                {inlineDocCompose ? (
+                  /* In-place inline prompt composer right on the Document tab — write while seeing the doc/image/crop box! */
+                  <View style={{ gap: 6 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                      {(["edit", "ask"] as const).map((m) => {
+                        const active = inlineDocCompose === m;
+                        const activeBg = m === "ask" ? ASK_BLUE : colors.accent;
+                        return (
+                          <Pressable
+                            key={m}
+                            onPress={() => {
+                              setComposerMode(m);
+                              setInlineDocCompose(m);
+                            }}
+                            style={{
+                              paddingHorizontal: 8,
+                              paddingVertical: 3.5,
+                              borderRadius: 10,
+                              backgroundColor: active ? activeBg : colors.surface0,
+                              borderWidth: 1,
+                              borderColor: active ? activeBg : colors.border,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                color: active ? (m === "ask" ? "#ffffff" : colors.accentForeground) : colors.foregroundMuted,
+                                fontSize: 11,
+                                fontWeight: "700",
+                              }}
+                            >
+                              {m === "ask" ? t("mobile.askShort") : t("mobile.editShort")}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                      <Pressable
+                        onPress={() => setAgentPickerOpen(true)}
+                        style={{
+                          flex: 1,
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 3,
+                          paddingHorizontal: 7,
+                          paddingVertical: 3.5,
+                          borderRadius: 8,
+                          backgroundColor: colors.surface0,
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                        }}
+                      >
+                        <Text numberOfLines={1} style={{ flex: 1, color: colors.foreground, fontSize: 11 }}>
+                          {activeAgent ? activeAgent.title : t("mobile.chooseSession")}
+                        </Text>
+                        <Icon name="ChevronDown" size={11} color={colors.foregroundMuted} />
+                      </Pressable>
+                      <Pressable
+                        hitSlop={4}
+                        onPress={() =>
+                          insertTargetToNativeMobileComposer({
+                            target: {
+                              blockId: pageSelection.blockIds[0] ?? null,
+                              page: pageSelection.page,
+                              x: pageSelection.x,
+                              y: pageSelection.y,
+                              w: pageSelection.w,
+                              h: pageSelection.h,
+                              selectedText: pageSelection.selectedText,
+                              quote: pageSelection.quote,
+                            },
+                            mode: inlineDocCompose,
+                          })
+                        }
+                        style={{
+                          paddingHorizontal: 7,
+                          paddingVertical: 3.5,
+                          borderRadius: 8,
+                          backgroundColor: colors.surface0,
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                        }}
+                      >
+                        <Text style={{ color: colors.accent, fontSize: 10.5, fontWeight: "600" }}>
+                          {t("mobile.nativeComposerBtn")}
+                        </Text>
+                      </Pressable>
+                    </View>
+
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "flex-end",
+                        gap: 6,
+                        backgroundColor: colors.surface0,
+                        borderColor: inlineDocCompose === "ask" ? ASK_BLUE : colors.accent,
+                        borderWidth: 1,
+                        borderRadius: 12,
+                        paddingLeft: 10,
+                        paddingRight: 6,
+                        paddingVertical: 5,
+                      }}
+                    >
+                      <ImeSafeTextInput
+                        multiline
+                        autoFocus
+                        initialValue={extraInstructionDraft.text}
+                        resetKey={extraInstructionDraft.seq}
+                        valueRef={extraInstructionRef}
+                        onNonEmptyChange={setExtraInstructionHasText}
+                        placeholder={
+                          inlineDocCompose === "ask"
+                            ? t("mobile.askSelectedPlaceholder")
+                            : t("mobile.editSelectedPlaceholder")
+                        }
+                        placeholderTextColor={colors.foregroundMuted}
+                        style={{
+                          flex: 1,
+                          minHeight: 34,
+                          maxHeight: 92,
+                          color: colors.foreground,
+                          paddingHorizontal: 0,
+                          paddingVertical: 4,
+                          fontSize: 13.5,
+                          lineHeight: 19,
+                          textAlignVertical: "top",
+                        }}
+                      />
+                      <Pressable
+                        disabled={sending || !extraInstructionHasText}
+                        onPress={() => void handleSendInlineSelection()}
+                        style={{
+                          height: 32,
+                          paddingHorizontal: 12,
+                          borderRadius: 10,
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 4,
+                          backgroundColor: inlineDocCompose === "ask" ? ASK_BLUE : colors.accent,
+                          opacity: sending || !extraInstructionHasText ? 0.4 : 1,
+                        }}
+                      >
+                        <Icon
+                          name="Send"
+                          size={12}
+                          color={inlineDocCompose === "ask" ? "#ffffff" : colors.accentForeground}
+                        />
+                        <Text
+                          style={{
+                            color: inlineDocCompose === "ask" ? "#ffffff" : colors.accentForeground,
+                            fontWeight: "700",
+                            fontSize: 12,
+                          }}
+                        >
+                          {sending ? "..." : inlineDocCompose === "ask" ? t("mobile.askShort") : t("mobile.editShort")}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ) : (
+                  <View style={{ flexDirection: "row", gap: 6 }}>
+                    <Pressable
+                      onPress={() => {
+                        setComposerMode("ask");
+                        setInlineDocCompose("ask");
+                        setRecentSentBanner(null);
+                      }}
+                      style={{
+                        flex: 1.2,
+                        paddingVertical: 9,
+                        borderRadius: 8,
+                        backgroundColor: ASK_BLUE,
+                        alignItems: "center",
+                      }}
+                    >
+                      <Text style={{ color: "#ffffff", fontWeight: "700", fontSize: 12.5 }}>
+                        {t("web.askSelectionBtn")}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => {
+                        setComposerMode("edit");
+                        setInlineDocCompose("edit");
+                        setRecentSentBanner(null);
+                      }}
+                      style={{
+                        flex: 1.2,
+                        paddingVertical: 9,
+                        borderRadius: 8,
+                        backgroundColor: colors.accent,
+                        alignItems: "center",
+                      }}
+                    >
+                      <Text style={{ color: colors.accentForeground, fontWeight: "700", fontSize: 12.5 }}>
+                        {t("web.editSelectionBtn")}
+                      </Text>
+                    </Pressable>
+                    {(() => {
+                      const matchedComments = detail.nativeComments.filter(
+                        (c) => !c.resolved && c.blockId && pageSelection.blockIds.includes(c.blockId),
+                      );
+                      if (matchedComments.length > 0) {
+                        return (
+                          <Pressable
+                            onPress={() => setInspectComments(matchedComments)}
+                            style={{
+                              flex: 1,
+                              paddingVertical: 9,
+                              borderRadius: 8,
+                              backgroundColor: "#d97706",
+                              alignItems: "center",
+                            }}
+                          >
+                            <Text style={{ color: "#ffffff", fontWeight: "700", fontSize: 12.5 }}>
+                              {t("mobile.viewCommentsBtn", { count: matchedComments.length })}
+                            </Text>
+                          </Pressable>
+                        );
+                      }
                       return (
                         <Pressable
-                          onPress={() => setInspectComments(matchedComments)}
+                          onPress={() => {
+                            setDraftPin({
+                              page: pageSelection.page,
+                              x: pageSelection.x,
+                              y: pageSelection.y,
+                              w: pageSelection.w,
+                              h: pageSelection.h,
+                              blockId: pageSelection.blockIds[0] ?? null,
+                              quote: pageSelection.selectedText || pageSelection.quote,
+                            });
+                            resetDraftPinBody("");
+                          }}
                           style={{
-                            flex: 1,
+                            flex: 0.9,
                             paddingVertical: 9,
                             borderRadius: 8,
-                            backgroundColor: "#d97706",
+                            backgroundColor: colors.surface2,
                             alignItems: "center",
                           }}
                         >
-                          <Text style={{ color: "#ffffff", fontWeight: "700", fontSize: 12.5 }}>
-                            {t("mobile.viewCommentsBtn", { count: matchedComments.length })}
+                          <Text style={{ color: colors.foreground, fontWeight: "600", fontSize: 12.5 }}>
+                            {t("mobile.pinShort")}
                           </Text>
                         </Pressable>
                       );
-                    }
-                    return (
+                    })()}
+                    {!pageSelection.isRegion && detail.canDirectEditBlocks && pageSelection.blockIds.length === 1 ? (
                       <Pressable
                         onPress={() => {
-                          setDraftPin({
-                            page: pageSelection.page,
-                            x: pageSelection.x,
-                            y: pageSelection.y,
-                            w: pageSelection.w,
-                            h: pageSelection.h,
-                            blockId: pageSelection.blockIds[0] ?? null,
-                            quote: pageSelection.selectedText || pageSelection.quote,
-                          });
-                          resetDraftPinBody("");
+                          const blk = detail.blocks.find((b) => b.id === pageSelection.blockIds[0]);
+                          if (!blk) return;
+                          setActionBlock(blk);
+                          resetEditingBlock(blk.text);
+                          setInlineEditing(true);
                         }}
                         style={{
                           flex: 0.9,
@@ -2238,38 +2528,72 @@ export function NativeDocEditor({
                         }}
                       >
                         <Text style={{ color: colors.foreground, fontWeight: "600", fontSize: 12.5 }}>
-                          {t("mobile.pinShort")}
+                          {t("mobile.editTextShort")}
                         </Text>
                       </Pressable>
-                    );
-                  })()}
-                  {!pageSelection.isRegion && detail.canDirectEditBlocks && pageSelection.blockIds.length === 1 ? (
-                    <Pressable
-                      onPress={() => {
-                        const blk = detail.blocks.find((b) => b.id === pageSelection.blockIds[0]);
-                        if (!blk) return;
-                        setActionBlock(blk);
-                        resetEditingBlock(blk.text);
-                        setInlineEditing(true);
-                      }}
-                      style={{
-                        flex: 0.9,
-                        paddingVertical: 9,
-                        borderRadius: 8,
-                        backgroundColor: colors.surface2,
-                        alignItems: "center",
-                      }}
-                    >
-                      <Text style={{ color: colors.foreground, fontWeight: "600", fontSize: 12.5 }}>
-                        {t("mobile.editTextShort")}
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                </View>
+                    ) : null}
+                  </View>
+                )}
+              </View>
+            ) : recentSentBanner ? (
+              <View
+                style={{
+                  position: "absolute",
+                  left: 10,
+                  right: 10,
+                  bottom: 10,
+                  zIndex: 20,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 8,
+                  paddingHorizontal: 11,
+                  paddingVertical: 8,
+                  borderRadius: 12,
+                  backgroundColor: colors.surface1,
+                  borderWidth: 1,
+                  borderColor: recentSentBanner.mode === "ask" ? ASK_BLUE : colors.statusSuccess,
+                  elevation: 6,
+                }}
+              >
+                <Icon
+                  name="CheckCircle2"
+                  size={15}
+                  color={recentSentBanner.mode === "ask" ? ASK_BLUE : colors.statusSuccess}
+                />
+                <Text numberOfLines={1} style={{ flex: 1, color: colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                  {t("mobile.sentStayToast", { title: recentSentBanner.agentTitle })}
+                </Text>
+                <Pressable
+                  onPress={() => {
+                    setRecentSentBanner(null);
+                    setTab("chat");
+                  }}
+                  style={{
+                    paddingHorizontal: 9,
+                    paddingVertical: 4,
+                    borderRadius: 8,
+                    backgroundColor: recentSentBanner.mode === "ask" ? ASK_BLUE : colors.accent,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: recentSentBanner.mode === "ask" ? "#ffffff" : colors.accentForeground,
+                      fontSize: 11.5,
+                      fontWeight: "700",
+                    }}
+                  >
+                    {t("mobile.viewChatReplyBtn")}
+                  </Text>
+                </Pressable>
+                <Pressable hitSlop={6} onPress={() => setRecentSentBanner(null)} style={{ padding: 2 }}>
+                  <Icon name="X" size={14} color={colors.foregroundMuted} />
+                </Pressable>
               </View>
             ) : null}
           </View>
-        ) : (
+        ) : null}
+
+        {tab === "feedback" && detail ? (
           /* Feedback & Batch-Send Center */
           <View style={{ flex: 1 }}>
             <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12, gap: 10, paddingBottom: 20 }}>
@@ -2565,7 +2889,7 @@ export function NativeDocEditor({
               </Pressable>
             </View>
           </View>
-        )}
+        ) : null}
       </View>
 
       {/* Native Android-style Bottom Navigation Bar (hidden while soft keyboard is open) */}

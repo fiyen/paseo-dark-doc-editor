@@ -1118,7 +1118,7 @@ describe("Dark Doc Editor core engine", () => {
     // 2. Verify native-editor.tsx uses ImeSafeTextInput for all multiline editors and search input, never controlled value=
     const nativeSrc = await readFile(path.resolve("client/native-editor.tsx"), "utf8");
     const imeMatches = nativeSrc.match(/<ImeSafeTextInput\b/g) ?? [];
-    expect(imeMatches.length).toBe(5);
+    expect(imeMatches.length).toBe(6);
     expect(nativeSrc).not.toMatch(/<TextInput[^>]*\bmultiline\b[^>]*\bvalue=/s);
 
     // 3. Verify ImeSafeTextInput itself never passes controlled value= to HostTextInput
@@ -1762,5 +1762,10 @@ describe("Dark Doc Editor core engine", () => {
     expect(nativeSrc).toContain("renderDocSwitcherPill(true)");
     expect(nativeSrc).toContain("stableOnPageFrameMessage");
     expect(nativeSrc).toContain('type: "center-crop-box"');
+    expect(nativeSrc).toContain("handleSendInlineSelection");
+    expect(nativeSrc).toContain('display: tab === "pages" ? "flex" : "none"');
+
+    const webSrc = await readFile(path.join(process.cwd(), "client/web.ts"), "utf8");
+    expect(webSrc).toContain("function pruneResolvedVisualMarkers(");
   });
 });

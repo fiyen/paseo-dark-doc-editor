@@ -3779,6 +3779,45 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     }
   }
 
+  /** Clear resolved highlight/block/region boxes so finished Agent edits never leave stale boxes on screen. */
+  function pruneResolvedVisualMarkers(prevAnnotations?: Annotation[] | null, fileUpdated = false): void {
+    if (!detail) return;
+    const prevById = new Map((prevAnnotations ?? []).map((a) => [a.id, a]));
+    const newlyResolved = detail.annotations.filter(
+      (a) => a.status === "resolved" && prevById.get(a.id)?.status !== "resolved",
+    );
+
+    if (highlightedAnnId && !showResolvedPins) {
+      const hAnn = detail.annotations.find((a) => a.id === highlightedAnnId);
+      if (!hAnn || hAnn.status === "resolved") {
+        highlightedAnnId = null;
+      }
+    }
+
+    if (newlyResolved.length > 0 || fileUpdated) {
+      if (
+        locatedBlockId &&
+        (fileUpdated || newlyResolved.some((a) => !a.blockId || a.blockId === locatedBlockId))
+      ) {
+        locatedBlockId = null;
+      }
+      if (iframeBoxRectEl) {
+        iframeBoxRectEl.remove();
+        iframeBoxRectEl = null;
+      }
+      if (selectedTarget && newlyResolved.length > 0) {
+        const selMatchesResolved = newlyResolved.some(
+          (a) =>
+            (a.blockId && a.blockId === selectedTarget!.blockId) ||
+            (Boolean(a.w && a.h) && Boolean(selectedTarget!.w && selectedTarget!.h)),
+        );
+        if (selMatchesResolved) {
+          clearSelectedTarget({ clearLocated: true });
+        }
+      }
+    }
+  }
+
   /** Lightweight incremental refresh: updates pins, side panel, toolbar badge, and status bar without touching page <img> elements or scroll position. */
   function refreshAnnotationUi(): void {
     for (const pageNum of pageNodes.keys()) {
@@ -6025,7 +6064,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         const nextStatus: AnnotationStatus = ann.status === "resolved" ? "open" : "resolved";
         const updated = await options.api.updateAnnotation(selectedRelPath, ann.id, { status: nextStatus });
         if (detail) {
+          const prevAnns = detail.annotations;
           detail.annotations = detail.annotations.map((a) => (a.id === updated.id ? updated : a));
+          pruneResolvedVisualMarkers(prevAnns, false);
           refreshAnnotationUi();
           void options.api
             .getDocumentVersion(selectedRelPath)
@@ -6833,6 +6874,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       const targetId = selectedAgentId ?? agents[0]?.id;
       const targetAgent = agents.find((a) => a.id === targetId);
       await options.api.sendToAgent(prepared.prompt, targetId, media);
+      clearSelectedTarget({ clearLocated: false });
+      fastPollUntil = Date.now() + 45_000;
       extraInstruction = "";
       pendingAttachments = [];
       renderAttachmentStrip();
@@ -6873,6 +6916,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
 
   async function refreshSideData(relPath: string): Promise<void> {
     if (destroyed) return;
+    const prevAnns = detail?.annotations;
     const next = await options.api.getDocument(relPath, {
       renderPages: false,
       includeOnlyoffice: false,
@@ -6895,6 +6939,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     }
     rebuildBlockPageMap();
     syncNativeSelection(detail, false);
+    pruneResolvedVisualMarkers(prevAnns, false);
     const verInfo = await options.api.getDocumentVersion(relPath).catch(() => null);
     if (verInfo) lastKnownVersion = verInfo.version;
     refreshAnnotationUi();
@@ -6911,6 +6956,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       return;
     }
     try {
+      const prevAnns = detail?.annotations;
       const next = await options.api.getDocument(relPath, {
         renderPages: false,
         includeOnlyoffice: true,
@@ -6924,6 +6970,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       };
       rebuildBlockPageMap();
       syncNativeSelection(detail, false);
+      pruneResolvedVisualMarkers(prevAnns, true);
       const verInfo = await options.api.getDocumentVersion(relPath).catch(() => null);
       lastKnownVersion = verInfo?.version ?? next.version;
       if (ooAutoFlushTimer !== null) {
@@ -6978,6 +7025,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     const prevScrollTop = stage.scrollTop;
     const prevBlocks = new Map((detail?.blocks ?? []).map((b) => [b.id, b.text]));
     const prevPageCount = detail?.pages.length ?? 0;
+    const prevAnns = detail?.annotations;
     try {
       const next = await options.api.getDocument(relPath, {
         renderPages: true,
@@ -6996,6 +7044,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       };
       rebuildBlockPageMap();
       syncNativeSelection(detail, false);
+      pruneResolvedVisualMarkers(prevAnns, true);
       const verInfo = await options.api.getDocumentVersion(relPath).catch(() => null);
       lastKnownVersion = verInfo?.version ?? next.version;
 
@@ -7082,16 +7131,22 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       });
       if (destroyed || selectedRelPath !== relPath) return;
       const isNewDoc = detail?.relPath !== next.relPath;
+      const prevAnns = isNewDoc ? null : detail?.annotations;
+      const fileVersionChanged = !isNewDoc && detail?.version !== next.version;
       detail = next;
       if (isNewDoc) {
         locatedBlockId = null;
         selectedTarget = null;
+        highlightedAnnId = null;
         pendingDraftHighlight = null;
         lastDispatchedBlockId = null;
         lastCursorParagraphText = "";
       }
       rebuildBlockPageMap();
       syncNativeSelection(detail, isNewDoc);
+      if (!isNewDoc) {
+        pruneResolvedVisualMarkers(prevAnns, fileVersionChanged);
+      }
       const verInfo = await options.api.getDocumentVersion(relPath).catch(() => null);
       lastKnownVersion = verInfo?.version ?? next.version;
       lastSeenConflictAt = Math.max(lastSeenConflictAt, verInfo?.lastStaleConflict?.at ?? 0);
