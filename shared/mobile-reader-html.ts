@@ -96,6 +96,10 @@ export type MobilePageHostMessage =
   | { type: "set-box-mode"; boxMode: boolean }
   | { type: "center-crop-box" }
   | { type: "resolve-viewport-box"; left: number; top: number; width: number; height: number }
+  | { type: "pan-by"; dx: number; dy: number }
+  | { type: "pinch-start"; rx: number; ry: number }
+  | { type: "pinch-move"; rx: number; ry: number; ratio: number }
+  | { type: "pinch-end" }
   | { type: "set-highlight"; page?: number; blockIds: string[]; boxes?: PageBox[] }
   | { type: "clear-selection" };
 
@@ -1533,6 +1537,69 @@ export function buildMobilePageFrameHtml(
       placeCropBoxInViewport();
     } else if (msg.type === "resolve-viewport-box") {
       resolveViewportBox(msg);
+    } else if (msg.type === "pan-by") {
+      var pdx = Number(msg.dx) || 0;
+      var pdy = Number(msg.dy) || 0;
+      if (pdx !== 0) {
+        var maxSL = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
+        scroller.scrollLeft = Math.max(0, Math.min(maxSL, scroller.scrollLeft + pdx));
+      }
+      if (pdy !== 0) {
+        var maxST = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        scroller.scrollTop = Math.max(0, Math.min(maxST, scroller.scrollTop + pdy));
+      }
+    } else if (msg.type === "pinch-start") {
+      var psRect = scroller.getBoundingClientRect();
+      var psRx = Math.max(0.05, Math.min(0.95, Number(msg.rx) || 0.5));
+      var psRy = Math.max(0.05, Math.min(0.95, Number(msg.ry) || 0.5));
+      var psMidX = psRx * psRect.width;
+      var psMidY = psRy * psRect.height;
+      pinch = {
+        startDist: 100,
+        startZoom: state.zoom,
+        pendingZoom: state.zoom,
+        curMidX: psMidX,
+        curMidY: psMidY,
+        localX: scroller.scrollLeft + psMidX - pagesCol.offsetLeft,
+        localY: scroller.scrollTop + psMidY - pagesCol.offsetTop,
+        anchor: findAnchorUnderPoint(psRect.left + psMidX, psRect.top + psMidY),
+      };
+    } else if (msg.type === "pinch-move") {
+      if (pinch) {
+        var pmRect = scroller.getBoundingClientRect();
+        var pmMidX = Math.max(0.05, Math.min(0.95, Number(msg.rx) || 0.5)) * pmRect.width;
+        var pmMidY = Math.max(0.05, Math.min(0.95, Number(msg.ry) || 0.5)) * pmRect.height;
+        var pmRatio = Math.max(0.25, Math.min(4, Number(msg.ratio) || 1));
+        var pmNextZ = Math.max(1, Math.min(4, Math.round(pinch.startZoom * pmRatio * 100) / 100));
+        var pmScale = pmNextZ / state.zoom;
+        var pmTx = pmMidX + scroller.scrollLeft - pagesCol.offsetLeft - pinch.localX * pmScale;
+        var pmTy = pmMidY + scroller.scrollTop - pagesCol.offsetTop - pinch.localY * pmScale;
+        pinch.curMidX = pmMidX;
+        pinch.curMidY = pmMidY;
+        pinch.pendingZoom = pmNextZ;
+        pagesCol.style.transform = "translate3d(" + pmTx.toFixed(1) + "px," + pmTy.toFixed(1) + "px,0) scale(" + pmScale.toFixed(4) + ")";
+      }
+    } else if (msg.type === "pinch-end") {
+      if (pinch) {
+        var pe = pinch;
+        pinch = null;
+        lastPinchEndAt = Date.now();
+        pagesCol.style.transform = "";
+        if (isFinite(pe.pendingZoom) && Math.abs(pe.pendingZoom - state.zoom) > 0.02) {
+          state.zoom = pe.pendingZoom;
+          applyLayout(false, false);
+          if (pe.anchor) {
+            var peEntry = state.pageMap[pe.anchor.page];
+            if (peEntry) {
+              var peLeft = peEntry.cardEl.offsetLeft + pe.anchor.normX * peEntry.cardEl.offsetWidth - pe.curMidX;
+              var peTop = peEntry.cardEl.offsetTop + pe.anchor.normY * peEntry.cardEl.offsetHeight - pe.curMidY;
+              scroller.scrollLeft = state.zoom <= 1.02 ? 0 : Math.max(0, Math.min(Math.max(0, scroller.scrollWidth - scroller.clientWidth), Math.round(peLeft)));
+              scroller.scrollTop = Math.max(0, Math.min(Math.max(0, scroller.scrollHeight - scroller.clientHeight), Math.round(peTop)));
+            }
+          }
+          post({ type: "zoom-change", zoom: state.zoom });
+        }
+      }
     } else if (msg.type === "set-highlight") {
       state.highlightPage = Number(msg.page || state.currentPage);
       state.highlightBlockIds = Array.isArray(msg.blockIds) ? msg.blockIds : [];

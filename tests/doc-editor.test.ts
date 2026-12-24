@@ -1754,6 +1754,10 @@ describe("Dark Doc Editor core engine", () => {
     expect(mobileHtml).toContain("placeCropBoxInViewport");
     expect(mobileHtml).toContain("resolve-viewport-box");
     expect(mobileHtml).toContain("viewport-changed");
+    expect(mobileHtml).toContain("pan-by");
+    expect(mobileHtml).toContain("pinch-start");
+    expect(mobileHtml).toContain("pinch-move");
+    expect(mobileHtml).toContain("pinch-end");
     expect(mobileHtml).toContain("overscroll-behavior: contain");
     expect(mobileHtml).toContain("findAnchorUnderPoint");
     expect(mobileHtml).toContain("translate3d(");
@@ -1765,6 +1769,8 @@ describe("Dark Doc Editor core engine", () => {
     expect(nativeSrc).toContain("renderDocSwitcherPill(true)");
     expect(nativeSrc).toContain("stableOnPageFrameMessage");
     expect(nativeSrc).toContain("NativeCropOverlay");
+    expect(nativeSrc).toContain("NativeDrawOverlay");
+    expect(nativeSrc).toContain("hasCropBox");
     expect(nativeSrc).toContain("handleSendInlineSelection");
     expect(nativeSrc).toContain('display: tab === "pages" ? "flex" : "none"');
 
@@ -1781,6 +1787,11 @@ describe("Dark Doc Editor core engine", () => {
     expect(cropSrc).toContain('pointerEvents="box-none"');
     expect(cropSrc).toContain("collapsable={false}");
     expect(cropSrc).toContain("px - start.pageX");
+    expect(cropSrc).toContain("HIT_SURFACE_TRANSPARENT");
+    expect(cropSrc).toContain("ACTIVE_EDGE_COLOR");
+    expect(cropSrc).not.toContain("HIT_FILL_ACTIVE");
+    expect(cropSrc).toContain("export function NativeDrawOverlay");
+    expect(cropSrc).toContain("LONG_PRESS_MS");
 
     const webSrc = await readFile(path.join(process.cwd(), "client/web.ts"), "utf8");
     expect(webSrc).toContain("function pruneResolvedVisualMarkers(");

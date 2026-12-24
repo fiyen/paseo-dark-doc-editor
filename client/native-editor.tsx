@@ -83,6 +83,7 @@ import { usePluginI18n } from "./i18n";
 import {
   DEFAULT_VIEWPORT_CROP_RECT,
   NativeCropOverlay,
+  NativeDrawOverlay,
   type ViewportCropRect,
 } from "./native-crop-overlay";
 import { useMobileInsets } from "./native-insets";
@@ -166,6 +167,9 @@ export function NativeDocEditor({
   const [boxMode, setBoxMode] = useState(false);
   const boxModeRef = useRef(false);
   boxModeRef.current = boxMode;
+  const [hasCropBox, setHasCropBox] = useState(false);
+  const hasCropBoxRef = useRef(false);
+  hasCropBoxRef.current = hasCropBox;
   const [viewportCropRect, setViewportCropRect] = useState<ViewportCropRect>(DEFAULT_VIEWPORT_CROP_RECT);
   const viewportCropRectRef = useRef<ViewportCropRect>(DEFAULT_VIEWPORT_CROP_RECT);
   viewportCropRectRef.current = viewportCropRect;
@@ -472,6 +476,7 @@ export function NativeDocEditor({
     setInlineDocCompose(null);
     setRecentSentBanner(null);
     setBoxMode(false);
+    setHasCropBox(false);
     setPinMode(false);
     setZoom(1);
   }, [selectedPath]);
@@ -913,7 +918,7 @@ export function NativeDocEditor({
         return;
       }
       if (ev.type === "viewport-changed") {
-        if (boxModeRef.current && canUseHtmlFrame && pageFrameReadyRef.current) {
+        if (boxModeRef.current && hasCropBoxRef.current && canUseHtmlFrame && pageFrameReadyRef.current) {
           const r = viewportCropRectRef.current;
           postToPageFrame({
             type: "resolve-viewport-box",
@@ -1099,13 +1104,24 @@ export function NativeDocEditor({
     setBoxMode(next);
     if (next) {
       setPinMode(false);
-      setViewportCropRect(DEFAULT_VIEWPORT_CROP_RECT);
-      viewportCropRectRef.current = DEFAULT_VIEWPORT_CROP_RECT;
+      setInlineDocCompose(null);
+      setRecentSentBanner(null);
       if (canUseHtmlFrame && pageFrameReadyRef.current) {
+        hasCropBoxRef.current = false;
+        setHasCropBox(false);
+        setPageSelection(null);
         postToPageFrame({ type: "set-box-mode", boxMode: true });
+      } else {
+        hasCropBoxRef.current = true;
+        setHasCropBox(true);
+        setViewportCropRect(DEFAULT_VIEWPORT_CROP_RECT);
+        viewportCropRectRef.current = DEFAULT_VIEWPORT_CROP_RECT;
+        resolveViewportCropToPage(DEFAULT_VIEWPORT_CROP_RECT);
       }
-      resolveViewportCropToPage(DEFAULT_VIEWPORT_CROP_RECT);
     } else {
+      hasCropBoxRef.current = false;
+      setHasCropBox(false);
+      setInlineDocCompose(null);
       setPageSelection((prev) => (prev?.isRegion ? null : prev));
       if (canUseHtmlFrame && pageFrameReadyRef.current) {
         postToPageFrame({ type: "set-box-mode", boxMode: false });
@@ -1178,6 +1194,7 @@ export function NativeDocEditor({
       resetDraftPinBody("");
       setPinMode(false);
       setBoxMode(false);
+      setHasCropBox(false);
       setPageSelection(null);
       if (canUseHtmlFrame) {
         postToPageFrame({ type: "set-box-mode", boxMode: false });
@@ -1369,6 +1386,7 @@ export function NativeDocEditor({
       setInlineDocCompose(null);
       setPageSelection(null);
       setBoxMode(false);
+      setHasCropBox(false);
       if (canUseHtmlFrame) {
         postToPageFrame({ type: "set-box-mode", boxMode: false });
         postToPageFrame({ type: "clear-selection" });
@@ -2219,30 +2237,71 @@ export function NativeDocEditor({
               </View>
             )}
 
-            {/* Native React Native Crop Window: locks 1-finger drags synchronously via PanResponder so Paseo's
-                host sidebar drawer NEVER pops out when dragging handles left/right, while outside passes straight through! */}
+            {/* Native React Native Crop & Long-Press Draw Layers:
+                - Before box exists: NativeDrawOverlay lets user long-press to anchor start point & drag out a box
+                  (with zero sidebar conflict!), while quick 1-finger swipes pan & 2-finger pinches zoom.
+                - After box forms: NativeCropOverlay lets user fine-tune edges/corners/interior with edge-only highlight
+                  while outside passes straight through natively to HtmlFrame! */}
             {boxMode && isVisualMediaExt(detail.ext) ? (
-              <NativeCropOverlay
-                rect={viewportCropRect}
-                containerWidth={viewerSize.width}
-                containerHeight={viewerSize.height}
-                bottomReservedPx={inlineDocCompose ? 168 : 114}
-                accentColor={ASK_BLUE}
-                sizeLabel={
-                  pageSelection?.isRegion && pageSelection.w && pageSelection.h
-                    ? `${Math.round(pageSelection.w * 100)}% × ${Math.round(pageSelection.h * 100)}%`
-                    : undefined
-                }
-                onChange={(next) => {
-                  viewportCropRectRef.current = next;
-                  setViewportCropRect(next);
-                }}
-                onCommit={(finalRect) => {
-                  viewportCropRectRef.current = finalRect;
-                  setViewportCropRect(finalRect);
-                  resolveViewportCropToPage(finalRect);
-                }}
-              />
+              hasCropBox ? (
+                <NativeCropOverlay
+                  rect={viewportCropRect}
+                  containerWidth={viewerSize.width}
+                  containerHeight={viewerSize.height}
+                  bottomReservedPx={inlineDocCompose ? 168 : 114}
+                  accentColor={ASK_BLUE}
+                  sizeLabel={
+                    pageSelection?.isRegion && pageSelection.w && pageSelection.h
+                      ? `${Math.round(pageSelection.w * 100)}% × ${Math.round(pageSelection.h * 100)}%`
+                      : undefined
+                  }
+                  onChange={(next) => {
+                    viewportCropRectRef.current = next;
+                    setViewportCropRect(next);
+                  }}
+                  onCommit={(finalRect) => {
+                    viewportCropRectRef.current = finalRect;
+                    setViewportCropRect(finalRect);
+                    resolveViewportCropToPage(finalRect);
+                  }}
+                />
+              ) : (
+                <NativeDrawOverlay
+                  containerWidth={viewerSize.width}
+                  containerHeight={viewerSize.height}
+                  bottomReservedPx={56}
+                  anchorReadyLabel={t("mobile.anchorReadyHint")}
+                  onDrawComplete={(drawnRect) => {
+                    viewportCropRectRef.current = drawnRect;
+                    setViewportCropRect(drawnRect);
+                    hasCropBoxRef.current = true;
+                    setHasCropBox(true);
+                    setInlineDocCompose(null);
+                    setRecentSentBanner(null);
+                    resolveViewportCropToPage(drawnRect);
+                  }}
+                  onPanBy={(dx, dy) => {
+                    if (canUseHtmlFrame && pageFrameReadyRef.current) {
+                      postToPageFrame({ type: "pan-by", dx, dy });
+                    }
+                  }}
+                  onPinchStart={(rx, ry) => {
+                    if (canUseHtmlFrame && pageFrameReadyRef.current) {
+                      postToPageFrame({ type: "pinch-start", rx, ry });
+                    }
+                  }}
+                  onPinchMove={(rx, ry, ratio) => {
+                    if (canUseHtmlFrame && pageFrameReadyRef.current) {
+                      postToPageFrame({ type: "pinch-move", rx, ry, ratio });
+                    }
+                  }}
+                  onPinchEnd={() => {
+                    if (canUseHtmlFrame && pageFrameReadyRef.current) {
+                      postToPageFrame({ type: "pinch-end" });
+                    }
+                  }}
+                />
+              )
             ) : null}
 
             {/* Floating bottom selection action card (position: absolute -> ZERO WebView height shift or scroll jump!) */}
@@ -2311,11 +2370,12 @@ export function NativeDocEditor({
                   {pageSelection.isRegion ? (
                     <Pressable
                       accessibilityRole="button"
-                      accessibilityLabel={t("mobile.centerBoxBtn")}
+                      accessibilityLabel={t("mobile.redrawBoxBtn")}
                       onPress={() => {
-                        setViewportCropRect(DEFAULT_VIEWPORT_CROP_RECT);
-                        viewportCropRectRef.current = DEFAULT_VIEWPORT_CROP_RECT;
-                        resolveViewportCropToPage(DEFAULT_VIEWPORT_CROP_RECT);
+                        hasCropBoxRef.current = false;
+                        setHasCropBox(false);
+                        setInlineDocCompose(null);
+                        setPageSelection(null);
                       }}
                       style={{
                         paddingHorizontal: 8,
@@ -2327,7 +2387,7 @@ export function NativeDocEditor({
                       }}
                     >
                       <Text style={{ color: colors.foreground, fontSize: 11, fontWeight: "600" }}>
-                        {t("mobile.centerBoxBtn")}
+                        {t("mobile.redrawBoxBtn")}
                       </Text>
                     </Pressable>
                   ) : null}
@@ -2363,7 +2423,11 @@ export function NativeDocEditor({
                       const wasRegion = Boolean(pageSelection.isRegion);
                       setInlineDocCompose(null);
                       setPageSelection(null);
-                      if (wasRegion) setBoxMode(false);
+                      if (wasRegion) {
+                        setBoxMode(false);
+                        hasCropBoxRef.current = false;
+                        setHasCropBox(false);
+                      }
                       if (canUseHtmlFrame) {
                         if (wasRegion) postToPageFrame({ type: "set-box-mode", boxMode: false });
                         postToPageFrame({ type: "clear-selection" });
@@ -2697,6 +2761,34 @@ export function NativeDocEditor({
                 </Pressable>
                 <Pressable hitSlop={6} onPress={() => setRecentSentBanner(null)} style={{ padding: 2 }}>
                   <Icon name="X" size={14} color={colors.foregroundMuted} />
+                </Pressable>
+              </View>
+            ) : boxMode && !hasCropBox && isVisualMediaExt(detail.ext) ? (
+              <View
+                style={{
+                  position: "absolute",
+                  left: 12,
+                  right: 12,
+                  bottom: 10,
+                  zIndex: 20,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 8,
+                  paddingHorizontal: 12,
+                  paddingVertical: 8,
+                  borderRadius: 999,
+                  backgroundColor: colors.surface1,
+                  borderWidth: 1,
+                  borderColor: ASK_BLUE,
+                  elevation: 6,
+                }}
+              >
+                <Icon name="Square" size={14} color={ASK_BLUE} />
+                <Text numberOfLines={1} style={{ flex: 1, color: colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                  {t("mobile.longPressDrawHint")}
+                </Text>
+                <Pressable hitSlop={8} onPress={toggleBoxMode} style={{ padding: 2 }}>
+                  <Icon name="X" size={15} color={colors.foregroundMuted} />
                 </Pressable>
               </View>
             ) : null}
