@@ -1773,6 +1773,11 @@ describe("Dark Doc Editor core engine", () => {
     expect(cropSrc).toContain("onResponderMove:");
     expect(cropSrc).toContain("onResponderEnd:");
     expect(cropSrc).not.toContain("PanResponder.create");
+    expect(cropSrc).not.toMatch(/\bfor\s*\(\s*(const|let|var)\s+mode\b/);
+    expect(cropSrc).toContain('buildHandle("n")');
+    expect(cropSrc).toContain('buildHandle("s")');
+    expect(cropSrc).toContain('buildHandle("w")');
+    expect(cropSrc).toContain('buildHandle("e")');
     expect(cropSrc).toContain('pointerEvents="box-none"');
     expect(cropSrc).toContain("collapsable={false}");
     expect(cropSrc).toContain("px - start.pageX");

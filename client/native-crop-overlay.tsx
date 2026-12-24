@@ -147,89 +147,92 @@ export function NativeCropOverlay({
       }
     };
 
-    const modes: CropHandleMode[] = ["move", "nw", "ne", "sw", "se", "n", "s", "w", "e"];
-    const map = {} as Record<
-      CropHandleMode,
-      {
-        onStartShouldSetResponder: (evt: GestureResponderEvent) => boolean;
-        onStartShouldSetResponderCapture: (evt: GestureResponderEvent) => boolean;
-        onMoveShouldSetResponder: (evt: GestureResponderEvent) => boolean;
-        onResponderTerminationRequest: () => boolean;
-        onResponderGrant: (evt: GestureResponderEvent) => boolean;
-        onResponderMove: (evt: GestureResponderEvent) => void;
-        onResponderRelease: () => void;
-        onResponderTerminate: () => void;
-        onResponderEnd: (evt: GestureResponderEvent) => void;
-        onTouchCancel: () => void;
-      }
-    >;
+    // Use a dedicated factory function invoked once per handle instead of a loop closure,
+    // because Hermes / RN transpilers that lower for-of loops to a shared `var` cause all 9
+    // handle closures to alias the last array element ("e")!
+    const buildHandle = (mode: CropHandleMode) => ({
+      onStartShouldSetResponder: (evt: GestureResponderEvent) =>
+        (evt.nativeEvent.touches?.length ?? 1) <= 1,
+      onStartShouldSetResponderCapture: (evt: GestureResponderEvent) =>
+        (evt.nativeEvent.touches?.length ?? 1) <= 1,
+      onMoveShouldSetResponder: (evt: GestureResponderEvent) =>
+        (evt.nativeEvent.touches?.length ?? 1) <= 1,
+      onResponderTerminationRequest: () => false,
+      onResponderGrant: (evt: GestureResponderEvent) => {
+        const pt =
+          evt.nativeEvent.touches && evt.nativeEvent.touches.length > 0
+            ? evt.nativeEvent.touches[0]!
+            : evt.nativeEvent;
+        const px = Number.isFinite(pt.pageX) ? pt.pageX : evt.nativeEvent.pageX;
+        const py = Number.isFinite(pt.pageY) ? pt.pageY : evt.nativeEvent.pageY;
+        dragStartRef.current = {
+          mode,
+          orig: { ...latestRef.current.rect },
+          pageX: px,
+          pageY: py,
+        };
+        currentDraftRef.current = { ...latestRef.current.rect };
+        setActiveMode(mode);
+        return true;
+      },
+      onResponderMove: (evt: GestureResponderEvent) => {
+        if ((evt.nativeEvent.touches?.length ?? 1) > 1) return;
+        const start = dragStartRef.current;
+        if (!start || start.mode !== mode) return;
+        const pt =
+          evt.nativeEvent.touches && evt.nativeEvent.touches.length > 0
+            ? evt.nativeEvent.touches[0]!
+            : evt.nativeEvent;
+        const px = Number.isFinite(pt.pageX) ? pt.pageX : evt.nativeEvent.pageX;
+        const py = Number.isFinite(pt.pageY) ? pt.pageY : evt.nativeEvent.pageY;
+        if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+        const { containerWidth: cw, containerHeight: ch, bottomReservedPx: br } = latestRef.current;
+        if (cw <= 10 || ch <= 10) return;
+        const dxPx = px - start.pageX;
+        const dyPx = py - start.pageY;
+        const minX = Math.min(0.06, EDGE_SAFE_PX / cw);
+        const maxRight = Math.max(minX + MIN_W, 1 - minX);
+        const minY = Math.min(0.05, EDGE_SAFE_PX / ch);
+        const maxBottom = Math.max(minY + MIN_H + 0.06, Math.min(0.98, (ch - br) / ch));
+        const next = computeNextCropRect(
+          start.orig,
+          mode,
+          dxPx / cw,
+          dyPx / ch,
+          minX,
+          maxRight,
+          minY,
+          maxBottom,
+        );
+        currentDraftRef.current = next;
+        latestRef.current.onChange(next);
+      },
+      onResponderRelease: () => finishDrag(),
+      onResponderTerminate: () => finishDrag(),
+      onResponderEnd: (evt: GestureResponderEvent) => {
+        if ((evt.nativeEvent.touches?.length ?? 0) <= 1) {
+          finishDrag();
+        }
+      },
+      onTouchEnd: (evt: GestureResponderEvent) => {
+        if ((evt.nativeEvent.touches?.length ?? 0) === 0) {
+          finishDrag();
+        }
+      },
+      onTouchCancel: () => finishDrag(),
+    });
 
-    for (const mode of modes) {
-      map[mode] = {
-        onStartShouldSetResponder: (evt) => (evt.nativeEvent.touches?.length ?? 1) <= 1,
-        onStartShouldSetResponderCapture: (evt) => (evt.nativeEvent.touches?.length ?? 1) <= 1,
-        onMoveShouldSetResponder: (evt) => (evt.nativeEvent.touches?.length ?? 1) <= 1,
-        onResponderTerminationRequest: () => false,
-        onResponderGrant: (evt) => {
-          const pt =
-            evt.nativeEvent.touches && evt.nativeEvent.touches.length > 0
-              ? evt.nativeEvent.touches[0]!
-              : evt.nativeEvent;
-          const px = Number.isFinite(pt.pageX) ? pt.pageX : evt.nativeEvent.pageX;
-          const py = Number.isFinite(pt.pageY) ? pt.pageY : evt.nativeEvent.pageY;
-          dragStartRef.current = {
-            mode,
-            orig: { ...latestRef.current.rect },
-            pageX: px,
-            pageY: py,
-          };
-          currentDraftRef.current = { ...latestRef.current.rect };
-          setActiveMode(mode);
-          return true;
-        },
-        onResponderMove: (evt) => {
-          if ((evt.nativeEvent.touches?.length ?? 1) > 1) return;
-          const start = dragStartRef.current;
-          if (!start || start.mode !== mode) return;
-          const pt =
-            evt.nativeEvent.touches && evt.nativeEvent.touches.length > 0
-              ? evt.nativeEvent.touches[0]!
-              : evt.nativeEvent;
-          const px = Number.isFinite(pt.pageX) ? pt.pageX : evt.nativeEvent.pageX;
-          const py = Number.isFinite(pt.pageY) ? pt.pageY : evt.nativeEvent.pageY;
-          if (!Number.isFinite(px) || !Number.isFinite(py)) return;
-          const { containerWidth: cw, containerHeight: ch, bottomReservedPx: br } = latestRef.current;
-          if (cw <= 10 || ch <= 10) return;
-          const dxPx = px - start.pageX;
-          const dyPx = py - start.pageY;
-          const minX = Math.min(0.06, EDGE_SAFE_PX / cw);
-          const maxRight = Math.max(minX + MIN_W, 1 - minX);
-          const minY = Math.min(0.05, EDGE_SAFE_PX / ch);
-          const maxBottom = Math.max(minY + MIN_H + 0.06, Math.min(0.98, (ch - br) / ch));
-          const next = computeNextCropRect(
-            start.orig,
-            mode,
-            dxPx / cw,
-            dyPx / ch,
-            minX,
-            maxRight,
-            minY,
-            maxBottom,
-          );
-          currentDraftRef.current = next;
-          latestRef.current.onChange(next);
-        },
-        onResponderRelease: () => finishDrag(),
-        onResponderTerminate: () => finishDrag(),
-        onResponderEnd: (evt) => {
-          if ((evt.nativeEvent.touches?.length ?? 0) === 0) {
-            finishDrag();
-          }
-        },
-        onTouchCancel: () => finishDrag(),
-      };
-    }
-    return map;
+    return {
+      move: buildHandle("move"),
+      nw: buildHandle("nw"),
+      ne: buildHandle("ne"),
+      sw: buildHandle("sw"),
+      se: buildHandle("se"),
+      n: buildHandle("n"),
+      s: buildHandle("s"),
+      w: buildHandle("w"),
+      e: buildHandle("e"),
+    };
   }, []);
 
   if (containerWidth <= 10 || containerHeight <= 10) return null;
