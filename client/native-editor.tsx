@@ -70,12 +70,21 @@ import {
   isAnnotationOpen,
   isHtmlExt,
   isImageExt,
+  isSlideExt,
   isVisualMediaExt,
   matchRegionToNativeElements,
   projectAnnotationOnPage,
   resolveAnnotationPage,
   sortAnnotationsForDisplay,
 } from "../shared/types";
+import {
+  clampSlidePage,
+  classifySlideshowSwipe,
+  classifySlideshowTapZone,
+  collectSlideSpeakerNotes,
+  computePrefetchSlidePages,
+  computeSlideFitRect,
+} from "../shared/slideshow";
 import {
   buildMobilePageFrameHtml,
   type MobileFrameTheme,
@@ -208,6 +217,16 @@ export function NativeDocEditor({
   hasCropBoxRef.current = hasCropBox;
   const [redrawHintVisible, setRedrawHintVisible] = useState(false);
   const [landscapeMode, setLandscapeMode] = useState(false);
+  const [slideshowMode, setSlideshowMode] = useState(false);
+  const slideshowModeRef = useRef(false);
+  slideshowModeRef.current = slideshowMode;
+  const [slideshowHudVisible, setSlideshowHudVisible] = useState(true);
+  const [slideshowNotesOpen, setSlideshowNotesOpen] = useState(false);
+  const [slideshowImgCache, setSlideshowImgCache] = useState<Record<string, string>>({});
+  const slideshowImgCacheRef = useRef<Record<string, string>>({});
+  const slideshowFetchingRef = useRef<Set<string>>(new Set());
+  const slideshowSwipeStartRef = useRef<{ pageX: number; pageY: number; locX: number; at: number } | null>(null);
+  const slideshowRailWidthRef = useRef(0);
   const [landscapeComposeSide, setLandscapeComposeSide] = useState<"right" | "left">("right");
   const [viewportCropRect, setViewportCropRect] = useState<ViewportCropRect>(DEFAULT_VIEWPORT_CROP_RECT);
   const viewportCropRectRef = useRef<ViewportCropRect>(DEFAULT_VIEWPORT_CROP_RECT);
@@ -951,9 +970,49 @@ export function NativeDocEditor({
     setPinMode(false);
     setDraftPin(null);
     setEditingAnnotation(null);
+    setSlideshowMode(false);
+    setSlideshowNotesOpen(false);
+    setSlideshowHudVisible(true);
     const cachedCompose = mobileComposeDraftCache.get(`${workspaceId}::${selectedPath ?? ""}`) ?? "";
     resetExtraInstruction(cachedCompose, { preserveCache: true });
   }, [workspaceId, selectedPath, resetExtraInstruction]);
+
+  // Prefetch current + adjacent slides whenever PPT Slideshow Mode is active for 0ms slide turns
+  useEffect(() => {
+    if (!slideshowMode || !detail || !selectedPath || !isSlideExt(detail.ext) || detail.pages.length === 0) {
+      return;
+    }
+    let cancelled = false;
+    const pagesToFetch = computePrefetchSlidePages(currentPage, detail.pages.length);
+    for (const pg of pagesToFetch) {
+      const cacheKey = `${selectedPath}:${detail.version}:${pg}`;
+      if (slideshowImgCacheRef.current[cacheKey]) continue;
+      const fromPageCache = pageCacheRef.current.get(cacheKey);
+      if (fromPageCache) {
+        slideshowImgCacheRef.current[cacheKey] = fromPageCache;
+        setSlideshowImgCache((prev) => (prev[cacheKey] ? prev : { ...prev, [cacheKey]: fromPageCache }));
+        continue;
+      }
+      if (slideshowFetchingRef.current.has(cacheKey)) continue;
+      slideshowFetchingRef.current.add(cacheKey);
+      void callGetPageImage({ workspaceId, relPath: selectedPath, page: pg })
+        .then((res) => {
+          const uri = `data:${res.mimeType};base64,${res.base64}`;
+          pageCacheRef.current.set(cacheKey, uri);
+          slideshowImgCacheRef.current[cacheKey] = uri;
+          if (!cancelled) {
+            setSlideshowImgCache((prev) => ({ ...prev, [cacheKey]: uri }));
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          slideshowFetchingRef.current.delete(cacheKey);
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [slideshowMode, detail, selectedPath, currentPage, workspaceId, callGetPageImage]);
 
   useEffect(() => {
     if (!redrawHintVisible) return;
@@ -1831,6 +1890,54 @@ export function NativeDocEditor({
 
   const resolveViewportCropToPage = useCallback(
     (rect: ViewportCropRect) => {
+      if (slideshowModeRef.current && detailRef.current) {
+        const pg = currentPageRef.current;
+        const pageMeta = detailRef.current.pages.find((p) => p.page === pg) ?? null;
+        const matched = pageMeta ? matchRegionToNativeElements(pageMeta.boxes, rect) : null;
+        const quoteParts = pageMeta
+          ? pageMeta.boxes
+              .filter((b) => {
+                const ix = Math.min(rect.x + rect.w, b.x + b.w) - Math.max(rect.x, b.x);
+                const iy = Math.min(rect.y + rect.h, b.y + b.h) - Math.max(rect.y, b.y);
+                return ix > 0 && iy > 0 && b.text.trim().length > 0;
+              })
+              .map((b) => b.text.trim())
+              .slice(0, 6)
+          : [];
+        const quoteText = matched?.anchorText || quoteParts.join(" ").slice(0, 220);
+        const regionBox: PageBox = {
+          x: rect.x,
+          y: rect.y,
+          w: rect.w,
+          h: rect.h,
+          text: quoteText,
+          blockId: matched?.blockId ?? null,
+        };
+        setPageSelection({
+          page: pg,
+          x: rect.x,
+          y: rect.y,
+          w: rect.w,
+          h: rect.h,
+          saveX: matched?.normRect ? matched.normRect.x : rect.x,
+          saveY: matched?.normRect ? matched.normRect.y : rect.y,
+          saveW: matched?.normRect ? matched.normRect.w : rect.w,
+          saveH: matched?.normRect ? matched.normRect.h : rect.h,
+          coordSpace: matched?.coordSpace,
+          anchorSelector: matched?.anchorSelector,
+          anchorTargets: matched?.anchorTargets,
+          anchorText: matched?.anchorText,
+          timingStep: matched?.timingStep,
+          selectorHint: matched?.selectorHint,
+          blockIds: matched?.blockId ? [matched.blockId] : [],
+          boxes: [regionBox],
+          quote: quoteText,
+          selectedText: quoteText,
+          isFree: false,
+          isRegion: true,
+        });
+        return;
+      }
       if (isLiveHtmlActiveRef.current) {
         const reqId = String(++liveHtmlReqSeqRef.current);
         const regionBox: PageBox = {
@@ -1905,7 +2012,7 @@ export function NativeDocEditor({
       setPinMode(false);
       setInlineDocCompose(null);
       setRecentSentBanner(null);
-      if (isLiveHtmlActiveRef.current) {
+      if (slideshowModeRef.current || isLiveHtmlActiveRef.current) {
         hasCropBoxRef.current = false;
         setHasCropBox(false);
         setPageSelection(null);
@@ -1929,7 +2036,7 @@ export function NativeDocEditor({
       setRedrawHintVisible(false);
       setInlineDocCompose(null);
       setPageSelection((prev) => (prev?.isRegion ? null : prev));
-      if (!isLiveHtmlActiveRef.current && canUseHtmlFrame && pageFrameReadyRef.current) {
+      if (!slideshowModeRef.current && !isLiveHtmlActiveRef.current && canUseHtmlFrame && pageFrameReadyRef.current) {
         postToPageFrame({ type: "set-box-mode", boxMode: false });
       }
     }
@@ -2462,7 +2569,11 @@ export function NativeDocEditor({
       windowDims.height >= windowDims.width,
   );
   const isWideSideLayout = isLandscapeRotated || isTrueLandscape;
-  const isFullscreenChromeHidden = isLandscapeRotated || (landscapeMode && isTrueLandscape);
+  const isSlideshowActive = Boolean(
+    slideshowMode && tab === "pages" && detail && isSlideExt(detail.ext) && detail.pages.length > 0,
+  );
+  const isFullscreenChromeHidden =
+    tab === "pages" && (isSlideshowActive || isLandscapeRotated || (landscapeMode && isTrueLandscape));
   const activeViewerWidth = isLandscapeRotated ? viewerSize.height : viewerSize.width;
   const activeViewerHeight = isLandscapeRotated ? viewerSize.width : viewerSize.height;
 
@@ -2589,6 +2700,38 @@ export function NativeDocEditor({
                     <Icon name="Minimize2" size={13} color={colors.accent} />
                     <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "700" }}>
                       {t("mobile.cropShortFit")}
+                    </Text>
+                  </Pressable>
+                ) : null}
+
+                {isSlideExt(detail.ext) && detail.pages.length > 0 ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={t("slide.playBtn")}
+                    hitSlop={HIT_SLOP}
+                    onPress={() => {
+                      setPinMode(false);
+                      setBoxMode(false);
+                      hasCropBoxRef.current = false;
+                      setHasCropBox(false);
+                      setPageSelection(null);
+                      setInlineDocCompose(null);
+                      setSlideshowHudVisible(true);
+                      setSlideshowMode(true);
+                    }}
+                    style={{
+                      height: 32,
+                      paddingHorizontal: 9,
+                      borderRadius: 8,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 4,
+                      backgroundColor: colors.accent,
+                    }}
+                  >
+                    <Icon name="Play" size={12} color={colors.accentForeground} />
+                    <Text style={{ fontSize: 11.5, fontWeight: "700", color: colors.accentForeground }}>
+                      {t("slide.playBtn")}
                     </Text>
                   </Pressable>
                 ) : null}
@@ -3232,11 +3375,498 @@ export function NativeDocEditor({
               </View>
             )}
 
+            {/* PPT Slideshow Cinema Stage (supports seamless portrait <-> 90° landscape toggle, swipe/tap navigation, speaker notes, and live box-select!) */}
+            {isSlideshowActive && selectedPath && currentPageMeta ? (() => {
+              const stageW = activeViewerWidth > 0 ? activeViewerWidth : windowDims.width;
+              const stageH = activeViewerHeight > 0 ? activeViewerHeight : windowDims.height;
+              const fit = computeSlideFitRect(stageW, stageH, currentPageMeta.width, currentPageMeta.height, 0, 0);
+              const slideKey = `${selectedPath}:${detail.version}:${currentPage}`;
+              const slideUri = slideshowImgCache[slideKey] ?? pageCacheRef.current.get(slideKey) ?? null;
+              const slideNotes = collectSlideSpeakerNotes(detail.blocks, currentPage);
+              const slidePins = detail.annotations.filter(
+                (a) => a.status !== "resolved" && (resolveAnnotationPage(a, detail.pages) ?? a.page) === currentPage,
+              );
+              const goSlide = (target: number) => {
+                const next = clampSlidePage(target, pageCount);
+                if (next === currentPageRef.current) return;
+                setBoxMode(false);
+                hasCropBoxRef.current = false;
+                setHasCropBox(false);
+                setPageSelection(null);
+                setInlineDocCompose(null);
+                jumpToPage(next);
+              };
+              const interactiveNavEnabled = !boxMode && !hasCropBox && !pageSelection;
+
+              return (
+                <View
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    zIndex: 18,
+                    backgroundColor: "#060911",
+                  }}
+                >
+                  {/* Full-stage touch surface for swipe left/right & edge tap navigation */}
+                  <View
+                    onStartShouldSetResponder={() => interactiveNavEnabled}
+                    onMoveShouldSetResponder={() => interactiveNavEnabled}
+                    onResponderGrant={(evt) => {
+                      const pt =
+                        evt.nativeEvent.touches && evt.nativeEvent.touches.length > 0
+                          ? evt.nativeEvent.touches[0]!
+                          : evt.nativeEvent;
+                      slideshowSwipeStartRef.current = {
+                        pageX: Number.isFinite(pt.pageX) ? pt.pageX : evt.nativeEvent.pageX,
+                        pageY: Number.isFinite(pt.pageY) ? pt.pageY : evt.nativeEvent.pageY,
+                        locX: Number.isFinite(evt.nativeEvent.locationX) ? evt.nativeEvent.locationX : stageW / 2,
+                        at: Date.now(),
+                      };
+                    }}
+                    onResponderRelease={(evt) => {
+                      const st = slideshowSwipeStartRef.current;
+                      slideshowSwipeStartRef.current = null;
+                      if (!st || !interactiveNavEnabled) return;
+                      const pt =
+                        evt.nativeEvent.changedTouches && evt.nativeEvent.changedTouches.length > 0
+                          ? evt.nativeEvent.changedTouches[0]!
+                          : evt.nativeEvent;
+                      const endX = Number.isFinite(pt.pageX) ? pt.pageX : evt.nativeEvent.pageX;
+                      const endY = Number.isFinite(pt.pageY) ? pt.pageY : evt.nativeEvent.pageY;
+                      const rawDx = endX - st.pageX;
+                      const rawDy = endY - st.pageY;
+                      const swipe = classifySlideshowSwipe(rawDx, rawDy, isLandscapeRotated, 40);
+                      if (swipe === "next") {
+                        goSlide(currentPageRef.current + 1);
+                        return;
+                      }
+                      if (swipe === "prev") {
+                        goSlide(currentPageRef.current - 1);
+                        return;
+                      }
+                      if (Math.hypot(rawDx, rawDy) < 18 && Date.now() - st.at < 450) {
+                        const zone = classifySlideshowTapZone(stageW > 0 ? st.locX / stageW : 0.5);
+                        if (zone === "next") {
+                          goSlide(currentPageRef.current + 1);
+                        } else if (zone === "prev") {
+                          goSlide(currentPageRef.current - 1);
+                        } else {
+                          setSlideshowHudVisible((v) => !v);
+                        }
+                      }
+                    }}
+                    onResponderTerminate={() => {
+                      slideshowSwipeStartRef.current = null;
+                    }}
+                    style={{
+                      flex: 1,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <View
+                      style={{
+                        width: fit.width,
+                        height: fit.height,
+                        backgroundColor: "#ffffff",
+                        borderRadius: isLandscapeRotated || isTrueLandscape ? 2 : 6,
+                        overflow: "hidden",
+                        position: "relative",
+                      }}
+                    >
+                      {slideUri ? (
+                        <Image
+                          source={{ uri: slideUri }}
+                          style={{ width: fit.width, height: fit.height }}
+                          resizeMode="contain"
+                        />
+                      ) : (
+                        <View style={{ flex: 1, backgroundColor: "#111827", alignItems: "center", justifyContent: "center", gap: 8 }}>
+                          <ActivityIndicator color={colors.accent} />
+                          <Text style={{ color: "#94a3b8", fontSize: 12 }}>
+                            {t("mobile.loadingPage", { page: currentPage })}
+                          </Text>
+                        </View>
+                      )}
+
+                      {/* Unresolved #N pins projected onto the live slide (tap to edit!) */}
+                      {slidePins.map((ann) => {
+                        const proj = projectAnnotationOnPage(ann, currentPageMeta.boxes);
+                        if (!proj) return null;
+                        const hasBox = Boolean(proj.w && proj.h && proj.w > 0.008 && proj.h > 0.008);
+                        const pinColor = ann.status === "sent" ? ASK_BLUE : "#d97706";
+                        return (
+                          <View key={ann.id} pointerEvents="box-none" style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}>
+                            {hasBox ? (
+                              <View
+                                pointerEvents="none"
+                                style={{
+                                  position: "absolute",
+                                  left: Math.max(0, proj.x * fit.width),
+                                  top: Math.max(0, proj.y * fit.height),
+                                  width: Math.max(12, proj.w! * fit.width),
+                                  height: Math.max(12, proj.h! * fit.height),
+                                  borderWidth: 2,
+                                  borderStyle: "dashed",
+                                  borderColor: pinColor,
+                                  borderRadius: 4,
+                                  backgroundColor: ann.status === "sent" ? "rgba(37, 99, 235, 0.12)" : "rgba(217, 119, 6, 0.14)",
+                                }}
+                              />
+                            ) : null}
+                            <Pressable
+                              hitSlop={6}
+                              onPress={() => openEditAnnotation(ann)}
+                              style={{
+                                position: "absolute",
+                                left: Math.max(2, Math.min(fit.width - 26, proj.x * fit.width - (hasBox ? 4 : 11))),
+                                top: Math.max(2, Math.min(fit.height - 22, proj.y * fit.height - (hasBox ? 10 : 11))),
+                                minWidth: 22,
+                                height: 20,
+                                paddingHorizontal: 5,
+                                borderRadius: 10,
+                                backgroundColor: pinColor,
+                                borderWidth: 1.5,
+                                borderColor: "#ffffff",
+                                alignItems: "center",
+                                justifyContent: "center",
+                              }}
+                            >
+                              <Text style={{ color: "#ffffff", fontSize: 10, fontWeight: "700" }}>#{ann.number}</Text>
+                            </Pressable>
+                          </View>
+                        );
+                      })}
+
+                      {/* Exact slide-space Box-Select & Crop Overlays when user toggles Box Select during playback */}
+                      {hasCropBox ? (
+                        <NativeCropOverlay
+                          rect={viewportCropRect}
+                          containerWidth={fit.width}
+                          containerHeight={fit.height}
+                          bottomReservedPx={4}
+                          rotated90={isLandscapeRotated}
+                          accentColor={ASK_BLUE}
+                          sizeLabel={
+                            pageSelection?.isRegion && pageSelection.w && pageSelection.h
+                              ? `${Math.round(pageSelection.w * 100)}% × ${Math.round(pageSelection.h * 100)}%`
+                              : undefined
+                          }
+                          onChange={(next) => {
+                            viewportCropRectRef.current = next;
+                            setViewportCropRect(next);
+                          }}
+                          onCommit={(finalRect) => {
+                            viewportCropRectRef.current = finalRect;
+                            setViewportCropRect(finalRect);
+                            resolveViewportCropToPage(finalRect);
+                          }}
+                        />
+                      ) : boxMode ? (
+                        <NativeDrawOverlay
+                          containerWidth={fit.width}
+                          containerHeight={fit.height}
+                          bottomReservedPx={4}
+                          rotated90={isLandscapeRotated}
+                          anchorReadyLabel={t("mobile.anchorReadyHint")}
+                          onDrawComplete={(drawnRect) => {
+                            viewportCropRectRef.current = drawnRect;
+                            setViewportCropRect(drawnRect);
+                            boxModeRef.current = true;
+                            setBoxMode(true);
+                            hasCropBoxRef.current = true;
+                            setHasCropBox(true);
+                            setInlineDocCompose(null);
+                            setRecentSentBanner(null);
+                            resolveViewportCropToPage(drawnRect);
+                          }}
+                        />
+                      ) : null}
+                    </View>
+                  </View>
+
+                  {/* Top Slideshow HUD (Exit, Page Counter, Notes, Box Select, Portrait <-> Landscape Rotation) */}
+                  {slideshowHudVisible || boxMode || hasCropBox ? (
+                    <View
+                      style={{
+                        position: "absolute",
+                        top: 8,
+                        left: 10,
+                        right: 10,
+                        zIndex: 22,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 6,
+                      }}
+                    >
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={t("slide.exitBtn")}
+                        hitSlop={HIT_SLOP}
+                        onPress={() => {
+                          setSlideshowMode(false);
+                          setSlideshowNotesOpen(false);
+                          setBoxMode(false);
+                          hasCropBoxRef.current = false;
+                          setHasCropBox(false);
+                          setPageSelection(null);
+                          setInlineDocCompose(null);
+                          if (canUseHtmlFrame && pageFrameReadyRef.current) {
+                            postToPageFrame({ type: "scroll-to-page", page: currentPageRef.current });
+                          }
+                        }}
+                        style={{
+                          height: 32,
+                          paddingHorizontal: 10,
+                          borderRadius: 999,
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 4,
+                          backgroundColor: "rgba(15, 23, 42, 0.80)",
+                          borderWidth: 1,
+                          borderColor: "rgba(255, 255, 255, 0.22)",
+                        }}
+                      >
+                        <Icon name="ArrowLeft" size={13} color="#ffffff" />
+                        <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "700" }}>
+                          {t("slide.exitBtn")}
+                        </Text>
+                      </Pressable>
+
+                      <View
+                        style={{
+                          paddingHorizontal: 10,
+                          paddingVertical: 5,
+                          borderRadius: 999,
+                          backgroundColor: "rgba(15, 23, 42, 0.78)",
+                          borderWidth: 1,
+                          borderColor: "rgba(255, 255, 255, 0.16)",
+                        }}
+                      >
+                        <Text style={{ color: "#f8fafc", fontSize: 12, fontWeight: "700" }}>
+                          {currentPage} / {pageCount}
+                        </Text>
+                      </View>
+
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        {slideNotes.length > 0 ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={t("slide.notesBtn")}
+                            hitSlop={HIT_SLOP}
+                            onPress={() => setSlideshowNotesOpen((v) => !v)}
+                            style={{
+                              height: 32,
+                              paddingHorizontal: 9,
+                              borderRadius: 999,
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 4,
+                              backgroundColor: slideshowNotesOpen ? colors.accent : "rgba(15, 23, 42, 0.80)",
+                              borderWidth: 1,
+                              borderColor: slideshowNotesOpen ? colors.accent : "rgba(255, 255, 255, 0.22)",
+                            }}
+                          >
+                            <Icon name="FileText" size={12} color="#ffffff" />
+                            <Text style={{ color: "#ffffff", fontSize: 11.5, fontWeight: "700" }}>
+                              {t("slide.notesBtn")}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={boxMode || hasCropBox ? t("mobile.boxModeActiveBtn") : t("mobile.boxModeBtn")}
+                          hitSlop={HIT_SLOP}
+                          onPress={toggleBoxMode}
+                          style={{
+                            height: 32,
+                            paddingHorizontal: 9,
+                            borderRadius: 999,
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 4,
+                            backgroundColor: boxMode || hasCropBox ? colors.accent : "rgba(15, 23, 42, 0.80)",
+                            borderWidth: 1,
+                            borderColor: boxMode || hasCropBox ? colors.accent : "rgba(255, 255, 255, 0.22)",
+                          }}
+                        >
+                          <Icon name="Square" size={12} color="#ffffff" />
+                          <Text style={{ color: "#ffffff", fontSize: 11.5, fontWeight: "700" }}>
+                            {boxMode || hasCropBox ? t("mobile.boxModeActiveBtn") : t("mobile.boxModeBtn")}
+                          </Text>
+                        </Pressable>
+
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={landscapeMode ? t("slide.rotatePortrait") : t("slide.rotateLandscape")}
+                          hitSlop={HIT_SLOP}
+                          onPress={() => setLandscapeMode((prev) => !prev)}
+                          style={{
+                            height: 32,
+                            paddingHorizontal: 10,
+                            borderRadius: 999,
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 4,
+                            backgroundColor: landscapeMode ? colors.accent : "rgba(15, 23, 42, 0.82)",
+                            borderWidth: 1,
+                            borderColor: landscapeMode ? colors.accent : "rgba(255, 255, 255, 0.26)",
+                          }}
+                        >
+                          <Icon name={landscapeMode ? "RotateCcw" : "RotateCw"} size={13} color="#ffffff" />
+                          <Text style={{ color: "#ffffff", fontSize: 11.5, fontWeight: "700" }}>
+                            {landscapeMode ? t("slide.rotatePortrait") : t("slide.rotateLandscape")}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  ) : null}
+
+                  {/* Speaker Notes Drawer (when open) */}
+                  {slideshowNotesOpen && slideNotes.length > 0 && !pageSelection ? (
+                    <View
+                      style={{
+                        position: "absolute",
+                        left: 12,
+                        right: 12,
+                        bottom: slideshowHudVisible ? 68 : 14,
+                        zIndex: 21,
+                        maxHeight: isWideSideLayout ? 110 : 160,
+                        borderRadius: 12,
+                        backgroundColor: "rgba(15, 23, 42, 0.90)",
+                        borderWidth: 1,
+                        borderColor: "rgba(255, 255, 255, 0.18)",
+                        padding: 10,
+                      }}
+                    >
+                      <ScrollView showsVerticalScrollIndicator>
+                        <Text style={{ color: "#e2e8f0", fontSize: 12.5, lineHeight: 19 }}>
+                          {slideNotes.join("\n\n")}
+                        </Text>
+                      </ScrollView>
+                    </View>
+                  ) : null}
+
+                  {/* Bottom Slideshow Controls: Prev / Tap-to-Seek Progress Rail / Next */}
+                  {slideshowHudVisible && !pageSelection && !boxMode && !hasCropBox ? (
+                    <View
+                      style={{
+                        position: "absolute",
+                        left: 12,
+                        right: 12,
+                        bottom: Math.max(10, isLandscapeRotated ? 10 : bottomInset + 6),
+                        zIndex: 22,
+                        gap: 6,
+                      }}
+                    >
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 10,
+                          paddingHorizontal: 10,
+                          paddingVertical: 7,
+                          borderRadius: 999,
+                          backgroundColor: "rgba(15, 23, 42, 0.82)",
+                          borderWidth: 1,
+                          borderColor: "rgba(255, 255, 255, 0.18)",
+                        }}
+                      >
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={t("slide.prevBtn")}
+                          disabled={currentPage <= 1}
+                          hitSlop={8}
+                          onPress={() => goSlide(currentPage - 1)}
+                          style={{
+                            width: 32,
+                            height: 30,
+                            borderRadius: 15,
+                            alignItems: "center",
+                            justifyContent: "center",
+                            backgroundColor: "rgba(255, 255, 255, 0.10)",
+                            opacity: currentPage <= 1 ? 0.32 : 1,
+                          }}
+                        >
+                          <Icon name="ChevronLeft" size={16} color="#ffffff" />
+                        </Pressable>
+
+                        <Pressable
+                          onLayout={(e) => {
+                            slideshowRailWidthRef.current = e.nativeEvent.layout.width;
+                          }}
+                          onPress={(e) => {
+                            const rw = slideshowRailWidthRef.current;
+                            if (rw <= 10 || pageCount <= 1) return;
+                            const ratio = Math.max(0, Math.min(1, e.nativeEvent.locationX / rw));
+                            const target = clampSlidePage(Math.floor(ratio * pageCount) + 1, pageCount);
+                            goSlide(target);
+                          }}
+                          style={{
+                            flex: 1,
+                            height: 22,
+                            justifyContent: "center",
+                          }}
+                        >
+                          <View
+                            style={{
+                              height: 5,
+                              borderRadius: 3,
+                              backgroundColor: "rgba(255, 255, 255, 0.22)",
+                              overflow: "hidden",
+                            }}
+                          >
+                            <View
+                              style={{
+                                width: `${Math.max(4, Math.round((currentPage / Math.max(1, pageCount)) * 100))}%`,
+                                height: "100%",
+                                borderRadius: 3,
+                                backgroundColor: colors.accent,
+                              }}
+                            />
+                          </View>
+                        </Pressable>
+
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={t("slide.nextBtn")}
+                          disabled={currentPage >= pageCount}
+                          hitSlop={8}
+                          onPress={() => goSlide(currentPage + 1)}
+                          style={{
+                            width: 32,
+                            height: 30,
+                            borderRadius: 15,
+                            alignItems: "center",
+                            justifyContent: "center",
+                            backgroundColor: "rgba(255, 255, 255, 0.10)",
+                            opacity: currentPage >= pageCount ? 0.32 : 1,
+                          }}
+                        >
+                          <Icon name="ChevronRight" size={16} color="#ffffff" />
+                        </Pressable>
+                      </View>
+                      {!isWideSideLayout ? (
+                        <Text style={{ color: "rgba(226, 232, 240, 0.65)", fontSize: 11, textAlign: "center" }}>
+                          {t("slide.swipeHint")}
+                        </Text>
+                      ) : null}
+                    </View>
+                  ) : null}
+                </View>
+              );
+            })() : null}
+
             {/* Native React Native Long-Press Draw & Adjustable Crop Layers on Visual Media:
-                - Images & PPT: NativeDrawOverlay is ALWAYS ready without clicking any Box button first!
+                - Images & PPT (non-slideshow): NativeDrawOverlay is ALWAYS ready without clicking any Box button first!
                 - Live HTML: zero overlay during normal browsing so animations, clicks & widgets work 100% live;
                   tapping top-bar "Box Select" mounts NativeDrawOverlay over the exact current live state! */}
-            {isVisualMediaExt(detail.ext) ? (
+            {isVisualMediaExt(detail.ext) && !isSlideshowActive ? (
               hasCropBox ? (
                 <NativeCropOverlay
                   rect={viewportCropRect}
@@ -4209,8 +4839,8 @@ export function NativeDocEditor({
               </View>
             ) : null}
 
-            {/* Floating ultra-compact Landscape mini-toolbar (top-right corner, 98% unobstructed view!) */}
-            {isFullscreenChromeHidden ? (
+            {/* Floating ultra-compact Landscape mini-toolbar (non-slideshow fullscreen only) */}
+            {isFullscreenChromeHidden && !isSlideshowActive ? (
               <View
                 style={{
                   position: "absolute",
@@ -4222,6 +4852,36 @@ export function NativeDocEditor({
                   gap: 6,
                 }}
               >
+                {isSlideExt(detail.ext) && detail.pages.length > 0 ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={t("slide.playBtn")}
+                    hitSlop={HIT_SLOP}
+                    onPress={() => {
+                      setBoxMode(false);
+                      hasCropBoxRef.current = false;
+                      setHasCropBox(false);
+                      setPageSelection(null);
+                      setInlineDocCompose(null);
+                      setSlideshowHudVisible(true);
+                      setSlideshowMode(true);
+                    }}
+                    style={{
+                      height: 30,
+                      paddingHorizontal: 10,
+                      borderRadius: 999,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 4,
+                      backgroundColor: colors.accent,
+                    }}
+                  >
+                    <Icon name="Play" size={12} color={colors.accentForeground} />
+                    <Text style={{ color: colors.accentForeground, fontSize: 11.5, fontWeight: "700" }}>
+                      {t("slide.playBtn")}
+                    </Text>
+                  </Pressable>
+                ) : null}
                 {isLiveHtmlActive || hasCropBox || !canUseHtmlFrame ? (
                   <Pressable
                     accessibilityRole="button"

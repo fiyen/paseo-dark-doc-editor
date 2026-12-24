@@ -2583,4 +2583,75 @@ describe("Dark Doc Editor core engine", () => {
     expect(webSrc).toContain("sortAnnotationsForDisplay(annotations)");
     expect(webSrc).toContain("popoverDraftCache");
   });
+
+  it("26. supports PPT slideshow playback with portrait/landscape rotation, swipe math, prefetching, speaker notes, and live box-select on mobile & desktop", async () => {
+    const {
+      clampSlidePage,
+      classifySlideshowSwipe,
+      classifySlideshowTapZone,
+      collectSlideSpeakerNotes,
+      computePrefetchSlidePages,
+      computeSlideFitRect,
+    } = await import("../shared/slideshow");
+
+    // 1. Page clamping & prefetch window
+    expect(clampSlidePage(0, 10)).toBe(1);
+    expect(clampSlidePage(15, 10)).toBe(10);
+    expect(clampSlidePage(4, 10)).toBe(4);
+    expect(computePrefetchSlidePages(1, 5)).toEqual([1, 2, 3]);
+    expect(computePrefetchSlidePages(3, 5)).toEqual([3, 4, 2, 5]);
+    expect(computePrefetchSlidePages(5, 5)).toEqual([5, 4]);
+
+    // 2. Aspect-fit layout for both portrait phone (390x844) and rotated landscape (844x390)
+    const portraitFit = computeSlideFitRect(390, 844, 1920, 1080);
+    expect(portraitFit.width).toBe(390);
+    expect(portraitFit.height).toBe(219);
+    expect(portraitFit.offsetX).toBe(0);
+    expect(portraitFit.offsetY).toBeGreaterThan(250);
+
+    const landscapeFit = computeSlideFitRect(844, 390, 1920, 1080);
+    expect(landscapeFit.height).toBe(390);
+    expect(landscapeFit.width).toBe(693);
+    expect(landscapeFit.offsetY).toBe(0);
+    expect(landscapeFit.offsetX).toBeGreaterThan(60);
+
+    // 3. Swipe classification in both normal portrait and 90°-rotated landscape
+    expect(classifySlideshowSwipe(-80, 10, false)).toBe("next");
+    expect(classifySlideshowSwipe(80, -10, false)).toBe("prev");
+    expect(classifySlideshowSwipe(10, -80, false)).toBeNull();
+    // In 90° clockwise software landscape, physical dy maps to visual dx
+    expect(classifySlideshowSwipe(10, -80, true)).toBe("next");
+    expect(classifySlideshowSwipe(-10, 80, true)).toBe("prev");
+    expect(classifySlideshowSwipe(-80, 10, true)).toBeNull();
+
+    // 4. Tap zones & speaker notes extraction
+    expect(classifySlideshowTapZone(0.1)).toBe("prev");
+    expect(classifySlideshowTapZone(0.5)).toBe("toggle-hud");
+    expect(classifySlideshowTapZone(0.9)).toBe("next");
+    expect(
+      collectSlideSpeakerNotes(
+        [
+          { kind: "heading", slideNumber: 2, text: "Title" },
+          { kind: "slide_note", slideNumber: 1, text: "Intro note" },
+          { kind: "slide_note", slideNumber: 2, text: "Key takeaway A" },
+          { kind: "slide_note", slideNumber: 2, text: "   " },
+          { kind: "slide_note", slideNumber: 2, text: "Key takeaway B" },
+        ],
+        2,
+      ),
+    ).toEqual(["Key takeaway A", "Key takeaway B"]);
+
+    // 5. Mobile & Desktop both wire up slideshow playback + portrait/landscape orientation switch
+    const nativeSrc = await readFile(path.join(process.cwd(), "client/native-editor.tsx"), "utf8");
+    expect(nativeSrc).toContain("isSlideshowActive");
+    expect(nativeSrc).toContain("classifySlideshowSwipe");
+    expect(nativeSrc).toContain("computeSlideFitRect");
+    expect(nativeSrc).toContain('t("slide.rotateLandscape")');
+    expect(nativeSrc).toContain('t("slide.rotatePortrait")');
+
+    const webSrc = await readFile(path.join(process.cwd(), "client/web.ts"), "utf8");
+    expect(webSrc).toContain("function renderSlideshowStage(");
+    expect(webSrc).toContain("slideshowRotated");
+    expect(webSrc).toContain('t("slide.playBtn")');
+  });
 });

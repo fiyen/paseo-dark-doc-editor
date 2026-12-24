@@ -59,6 +59,13 @@ import {
   sortAnnotationsForDisplay,
   stripAiCommentPrefix,
 } from "../shared/types";
+import {
+  clampSlidePage,
+  classifySlideshowTapZone,
+  collectSlideSpeakerNotes,
+  computePrefetchSlidePages,
+  computeSlideFitRect,
+} from "../shared/slideshow";
 import { extractOriginHost, normalizeOrigin, probeFastestBridgeOrigin } from "../shared/bridge-probe";
 import type { AgentOption } from "./agents";
 
@@ -108,6 +115,7 @@ interface MinimalEvent {
   currentTarget: unknown;
   clientX: number;
   clientY: number;
+  deltaY?: number;
   button?: number;
   key: string;
   ctrlKey: boolean;
@@ -161,6 +169,7 @@ interface MinimalElement {
   removeEventListener(type: string, fn: (e: MinimalEvent) => void): void;
   querySelector(sel: string): MinimalElement | null;
   querySelectorAll?(sel: string): ArrayLike<MinimalElement>;
+  requestFullscreen?(): Promise<void> | void;
   classList?: {
     add(...tokens: string[]): void;
     remove(...tokens: string[]): void;
@@ -174,6 +183,9 @@ interface MinimalDocument {
   createElement(tag: string): MinimalElement;
   head: MinimalElement;
   getElementById(id: string): MinimalElement | null;
+  activeElement?: MinimalElement | null;
+  fullscreenElement?: MinimalElement | null;
+  exitFullscreen?(): Promise<void> | void;
 }
 interface MinimalRange {
   intersectsNode?(node: MinimalElement): boolean;
@@ -887,6 +899,140 @@ const EDITOR_CSS = `
   padding: 0;
   overflow: hidden;
   background: var(--dde-bg);
+}
+.dde-stage.slideshow-mode {
+  padding: 0;
+  overflow: hidden;
+  background: #060911;
+  justify-content: center;
+  align-items: center;
+}
+.dde-slideshow-wrap {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  user-select: none;
+  background: #060911;
+}
+.dde-slideshow-frame {
+  position: relative;
+  background: #ffffff;
+  border-radius: 6px;
+  overflow: hidden;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.65);
+  flex-shrink: 0;
+}
+.dde-slideshow-img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: contain;
+  pointer-events: none;
+  user-select: none;
+}
+.dde-slideshow-hud-top {
+  position: absolute;
+  top: 12px;
+  left: 14px;
+  right: 14px;
+  z-index: 22;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  pointer-events: none;
+}
+.dde-slideshow-hud-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  pointer-events: auto;
+}
+.dde-slideshow-pill {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(15, 23, 42, 0.82);
+  color: #f8fafc;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+.dde-slideshow-pill:hover:not(:disabled) {
+  background: rgba(30, 41, 59, 0.94);
+}
+.dde-slideshow-pill:disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
+}
+.dde-slideshow-pill.active {
+  background: var(--dde-accent);
+  border-color: var(--dde-accent);
+  color: var(--dde-accent-fg);
+}
+.dde-slideshow-hud-bottom {
+  position: absolute;
+  left: 18px;
+  right: 18px;
+  bottom: 14px;
+  z-index: 22;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 12px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.84);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  max-width: 720px;
+  margin: 0 auto;
+}
+.dde-slideshow-rail {
+  flex: 1;
+  height: 18px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+}
+.dde-slideshow-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.22);
+  overflow: hidden;
+}
+.dde-slideshow-fill {
+  height: 100%;
+  border-radius: 3px;
+  background: var(--dde-accent);
+  transition: width 0.14s ease;
+}
+.dde-slideshow-notes {
+  position: absolute;
+  left: 18px;
+  right: 18px;
+  bottom: 66px;
+  z-index: 21;
+  max-width: 720px;
+  max-height: 170px;
+  margin: 0 auto;
+  overflow: auto;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #e2e8f0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
 }
 .dde-oo-frame {
   width: 100%;
@@ -1740,6 +1886,11 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   let detail: DocumentDetail | null = null;
   let mode: EditorMode = "canvas";
   let modeUserPicked = false;
+  let slideshowMode = false;
+  let slideshowPage = 1;
+  let slideshowNotesOpen = false;
+  let slideshowRotated = false;
+  let slideshowWheelAt = 0;
   let quickPinMode = false;
   let sideTab: SideTab = "chat";
   let composerMode: ComposerMode = "edit";
@@ -4093,18 +4244,20 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         : "");
     const activeIsImage = Boolean(activeExt && isImageExt(activeExt));
     const activeIsHtml = Boolean(activeExt && isHtmlExt(activeExt));
+    const activeIsSlide = Boolean(activeExt && isSlideExt(activeExt));
     const activeIsVisual = Boolean(activeExt && isVisualMediaExt(activeExt));
     const activeIsOffice = !activeExt || isOfficeExt(activeExt);
 
     // Mode switcher: hidden for images (always Canvas), Live HTML vs Canvas for HTML, ONLYOFFICE vs Canvas for Office
     if (!activeIsImage) {
       const modeGroup = el("div", "dde-group");
-      const primaryBtn = el("button", `dde-btn${mode === "onlyoffice" ? " active" : ""}`);
+      const primaryBtn = el("button", `dde-btn${!slideshowMode && mode === "onlyoffice" ? " active" : ""}`);
       if (activeIsHtml) {
         primaryBtn.appendChild(el("span", "dde-dot online"));
         primaryBtn.appendChild(el("span", undefined, t("web.htmlPreviewBtn")));
         primaryBtn.title = t("web.htmlPreviewBtnTitle");
         primaryBtn.addEventListener("click", () => {
+          slideshowMode = false;
           if (mode === "canvas") captureCanvasReadPos();
           mode = "onlyoffice";
           modeUserPicked = true;
@@ -4123,6 +4276,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           ? t("web.ooBtnOnlineTitle")
           : t("web.ooBtnOfflineTitle", { message: engine?.onlyofficeMessage ?? "" });
         primaryBtn.addEventListener("click", () => {
+          slideshowMode = false;
           if (mode === "canvas") captureCanvasReadPos();
           mode = "onlyoffice";
           modeUserPicked = true;
@@ -4135,9 +4289,10 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         });
       }
 
-      const canvasBtn = el("button", `dde-btn${mode === "canvas" ? " active" : ""}`, t("web.canvasBtn"));
+      const canvasBtn = el("button", `dde-btn${!slideshowMode && mode === "canvas" ? " active" : ""}`, t("web.canvasBtn"));
       canvasBtn.title = t("web.canvasBtnTitle");
       canvasBtn.addEventListener("click", () => {
+        slideshowMode = false;
         mode = "canvas";
         modeUserPicked = true;
         if (selectedRelPath && (!detail || detail.pages.length === 0)) {
@@ -4149,6 +4304,40 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
 
       modeGroup.appendChild(primaryBtn);
       modeGroup.appendChild(canvasBtn);
+
+      if (activeIsSlide) {
+        const playBtn = el(
+          "button",
+          `dde-btn${slideshowMode ? " active" : ""}`,
+          slideshowMode ? t("slide.exitBtn") : `▶ ${t("slide.playBtn")}`,
+        );
+        playBtn.title = t("slide.playTitle");
+        playBtn.addEventListener("click", () => {
+          if (slideshowMode) {
+            slideshowMode = false;
+            slideshowNotesOpen = false;
+            slideshowRotated = false;
+            if (document.fullscreenElement) {
+              void document.exitFullscreen?.();
+            }
+            renderAll();
+            return;
+          }
+          slideshowMode = true;
+          mode = "canvas";
+          modeUserPicked = true;
+          boxSelectMode = false;
+          const savedPg = selectedRelPath ? readPosMap.get(selectedRelPath)?.page : undefined;
+          slideshowPage = clampSlidePage(savedPg ?? slideshowPage, detail?.pages.length ?? 1);
+          if (selectedRelPath && (!detail || detail.pages.length === 0)) {
+            void loadDoc(selectedRelPath);
+          } else {
+            renderAll();
+          }
+        });
+        modeGroup.appendChild(playBtn);
+      }
+
       toolbar.appendChild(modeGroup);
     }
 
@@ -4350,6 +4539,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       sideOpen = !sideOpen;
       renderSide();
       renderToolbar();
+      if (slideshowMode) renderStage();
     });
     toolbar.appendChild(sideBtn);
   }
@@ -4363,6 +4553,11 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     rects?: HighlightRect[];
     blockId: string | null;
     quote: string;
+    coordSpace?: "viewport" | "stage" | "element" | "element_box";
+    anchorSelector?: string;
+    anchorTargets?: string[];
+    anchorText?: string;
+    timingStep?: number;
     existing?: Annotation;
     clientX?: number;
     clientY?: number;
@@ -4543,6 +4738,11 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
             y: input.y,
             w: input.w,
             h: input.h,
+            ...(input.coordSpace ? { coordSpace: input.coordSpace } : {}),
+            ...(input.anchorSelector ? { anchorSelector: input.anchorSelector } : {}),
+            ...(input.anchorTargets && input.anchorTargets.length > 0 ? { anchorTargets: input.anchorTargets } : {}),
+            ...(input.anchorText ? { anchorText: input.anchorText } : {}),
+            ...(typeof input.timingStep === "number" ? { timingStep: input.timingStep } : {}),
             blockId: input.blockId,
             quote: input.quote,
             body,
@@ -5695,6 +5895,320 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     iframeBoxOverlayEl = overlay;
   }
 
+  function renderSlideshowStage(): void {
+    if (!detail || !selectedRelPath || detail.pages.length === 0) return;
+    const total = detail.pages.length;
+    slideshowPage = clampSlidePage(slideshowPage, total);
+    const page = detail.pages.find((p) => p.page === slideshowPage) ?? detail.pages[0]!;
+    const rel = selectedRelPath;
+    const curVer = detail.version;
+
+    // Persist active slide page in reading position cache
+    readPosMap.set(rel, { ...(readPosMap.get(rel) ?? {}), page: page.page, updatedAt: Date.now() });
+
+    stage.className = "dde-stage slideshow-mode";
+    const wrap = el("div", "dde-slideshow-wrap");
+
+    const stageW = Math.max(320, stage.clientWidth || 960);
+    const stageH = Math.max(240, stage.clientHeight || 600);
+    const effectiveW = slideshowRotated ? stageH : stageW;
+    const effectiveH = slideshowRotated ? stageW : stageH;
+    const fit = computeSlideFitRect(effectiveW, effectiveH, page.width, page.height, 24, 58);
+
+    const frame = el("div", "dde-slideshow-frame");
+    frame.style.width = `${fit.width}px`;
+    frame.style.height = `${fit.height}px`;
+    if (slideshowRotated) {
+      frame.style.transform = "rotate(90deg)";
+    }
+
+    const img = el("img", `dde-slideshow-img${shouldUseDarkPaper() ? " dark-paper" : ""}`);
+    const loadSlideUri = (pg: number, targetImg?: MinimalElement) => {
+      const ck = `${rel}|${curVer}|${pg}`;
+      const hit = pageDataUriCache.get(ck);
+      if (hit) {
+        if (targetImg) targetImg.src = hit;
+        return;
+      }
+      if (options.api.getPageImage) {
+        void options.api
+          .getPageImage(rel, pg)
+          .then((res) => {
+            const uri = `data:${res.mimeType};base64,${res.base64}`;
+            pageDataUriCache.set(ck, uri);
+            if (targetImg && !destroyed && selectedRelPath === rel && slideshowPage === pg) {
+              targetImg.src = uri;
+            }
+          })
+          .catch(() => {
+            const pgMeta = detail?.pages.find((p) => p.page === pg);
+            if (targetImg && pgMeta) targetImg.src = pgMeta.imageUrl;
+          });
+      } else {
+        const pgMeta = detail?.pages.find((p) => p.page === pg);
+        if (targetImg && pgMeta) targetImg.src = pgMeta.imageUrl;
+      }
+    };
+    loadSlideUri(page.page, img);
+    for (const prefetchPg of computePrefetchSlidePages(page.page, total)) {
+      if (prefetchPg !== page.page) loadSlideUri(prefetchPg);
+    }
+    frame.appendChild(img);
+
+    const pinLayer = el("div", "dde-pin-layer");
+    const overlay = el("div", `dde-page-overlay${boxSelectMode ? " box-mode" : " visual-browse"}`);
+    frame.appendChild(overlay);
+    frame.appendChild(pinLayer);
+    pageNodes.set(page.page, { card: frame, img, overlay, pinLayer, textItems: [], page });
+    renderPinsForPage(page.page);
+
+    const goSlide = (nextPg: number) => {
+      const clamped = clampSlidePage(nextPg, total);
+      if (clamped === slideshowPage) return;
+      slideshowPage = clamped;
+      renderStage();
+      renderToolbar();
+    };
+
+    // Click navigation (when Box Select is OFF) + Box-Select drag directly on the projected slide (when ON)
+    const toLocalOverlayPt = (e: MinimalEvent, rect: MinimalRect) => {
+      if (slideshowRotated) {
+        const u = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+        const v = Math.max(0, Math.min(1, (rect.right - e.clientX) / Math.max(1, rect.width)));
+        return { x: u * fit.width, y: v * fit.height, w: fit.width, h: fit.height };
+      }
+      return {
+        x: Math.max(0, Math.min(rect.width, e.clientX - rect.left)),
+        y: Math.max(0, Math.min(rect.height, e.clientY - rect.top)),
+        w: rect.width,
+        h: rect.height,
+      };
+    };
+    let boxDragStart: { x: number; y: number } | null = null;
+    let boxRectEl: MinimalElement | null = null;
+    overlay.addEventListener("mousedown", (e) => {
+      if (e.button !== 0 || !boxSelectMode) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closePopover();
+      closeSelPill();
+      const rect = overlay.getBoundingClientRect();
+      if (!(rect.width > 10) || !(rect.height > 10)) return;
+      const pt = toLocalOverlayPt(e, rect);
+      boxDragStart = { x: pt.x, y: pt.y };
+      if (boxRectEl) boxRectEl.remove();
+      boxRectEl = el("div", "dde-box-drag");
+      boxRectEl.style.left = `${boxDragStart.x}px`;
+      boxRectEl.style.top = `${boxDragStart.y}px`;
+      boxRectEl.style.width = "0px";
+      boxRectEl.style.height = "0px";
+      overlay.appendChild(boxRectEl);
+    });
+    overlay.addEventListener("mousemove", (e) => {
+      if (!boxDragStart || !boxRectEl) return;
+      const rect = overlay.getBoundingClientRect();
+      const pt = toLocalOverlayPt(e, rect);
+      boxRectEl.style.left = `${Math.min(boxDragStart.x, pt.x)}px`;
+      boxRectEl.style.top = `${Math.min(boxDragStart.y, pt.y)}px`;
+      boxRectEl.style.width = `${Math.abs(pt.x - boxDragStart.x)}px`;
+      boxRectEl.style.height = `${Math.abs(pt.y - boxDragStart.y)}px`;
+    });
+    overlay.addEventListener("mouseup", (e) => {
+      if (!boxDragStart) return;
+      const start = boxDragStart;
+      boxDragStart = null;
+      if (boxRectEl) {
+        boxRectEl.remove();
+        boxRectEl = null;
+      }
+      const rect = overlay.getBoundingClientRect();
+      if (!(rect.width > 10) || !(rect.height > 10)) return;
+      const pt = toLocalOverlayPt(e, rect);
+      const leftPx = Math.min(start.x, pt.x);
+      const topPx = Math.min(start.y, pt.y);
+      const wPx = Math.abs(pt.x - start.x);
+      const hPx = Math.abs(pt.y - start.y);
+      if (wPx < 8 || hPx < 8) return;
+      lastBoxDragAt = Date.now();
+      const nx = leftPx / Math.max(1, pt.w);
+      const ny = topPx / Math.max(1, pt.h);
+      const nw = wPx / Math.max(1, pt.w);
+      const nh = hPx / Math.max(1, pt.h);
+      const matched = matchRegionToNativeElements(page.boxes, { x: nx, y: ny, w: nw, h: nh });
+      const quote =
+        matched?.anchorText ||
+        page.boxes
+          .filter((b) => Math.min(nx + nw, b.x + b.w) > Math.max(nx, b.x) && Math.min(ny + nh, b.y + b.h) > Math.max(ny, b.y))
+          .map((b) => b.text.trim())
+          .filter(Boolean)
+          .join(" ")
+          .slice(0, 200) ||
+        t("block.pageBoxFallback", { page: page.page });
+      openAnnotationPopover({
+        page: page.page,
+        x: matched?.normRect ? matched.normRect.x : nx,
+        y: matched?.normRect ? matched.normRect.y : ny,
+        w: matched?.normRect ? matched.normRect.w : nw,
+        h: matched?.normRect ? matched.normRect.h : nh,
+        blockId: matched?.blockId ?? null,
+        quote,
+        coordSpace: matched?.coordSpace,
+        anchorSelector: matched?.anchorSelector,
+        anchorTargets: matched?.anchorTargets,
+        anchorText: matched?.anchorText,
+        timingStep: matched?.timingStep,
+        clientX: e.clientX,
+        clientY: e.clientY,
+      });
+    });
+
+    wrap.addEventListener("click", (e) => {
+      if (boxSelectMode || popoverEl || modalEl || Date.now() - lastBoxDragAt < 220) return;
+      const targetEl = e.target as MinimalElement | null;
+      if (targetEl && (targetEl.tagName === "BUTTON" || targetEl.className?.includes("dde-slideshow-"))) return;
+      const r = wrap.getBoundingClientRect();
+      if (!(r.width > 10) || !(r.height > 10)) return;
+      const normX = slideshowRotated ? (e.clientY - r.top) / r.height : (e.clientX - r.left) / r.width;
+      const zone = classifySlideshowTapZone(normX);
+      if (zone === "prev") goSlide(slideshowPage - 1);
+      else goSlide(slideshowPage + 1);
+    });
+
+    wrap.addEventListener("wheel", (e) => {
+      if (popoverEl || modalEl) return;
+      const dy = e.deltaY ?? 0;
+      if (Math.abs(dy) < 12) return;
+      const now = Date.now();
+      if (now - slideshowWheelAt < 220) return;
+      slideshowWheelAt = now;
+      e.preventDefault();
+      if (dy > 0) goSlide(slideshowPage + 1);
+      else goSlide(slideshowPage - 1);
+    });
+
+    wrap.appendChild(frame);
+
+    // Top HUD: Exit | Slide counter | Notes, Box Select, Portrait/Landscape Rotate, Fullscreen
+    const hudTop = el("div", "dde-slideshow-hud-top");
+    const leftGrp = el("div", "dde-slideshow-hud-group");
+    const exitBtn = el("button", "dde-slideshow-pill", `← ${t("slide.exitBtn")}`);
+    exitBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      slideshowMode = false;
+      slideshowNotesOpen = false;
+      slideshowRotated = false;
+      if (document.fullscreenElement) {
+        void document.exitFullscreen?.();
+      }
+      renderAll();
+    });
+    leftGrp.appendChild(exitBtn);
+
+    const counterPill = el("span", "dde-slideshow-pill", `${page.page} / ${total}`);
+    counterPill.style.cursor = "default";
+    leftGrp.appendChild(counterPill);
+    hudTop.appendChild(leftGrp);
+
+    const rightGrp = el("div", "dde-slideshow-hud-group");
+    const slideNotes = collectSlideSpeakerNotes(detail.blocks, page.page);
+    if (slideNotes.length > 0) {
+      const notesBtn = el("button", `dde-slideshow-pill${slideshowNotesOpen ? " active" : ""}`, t("slide.notesBtn"));
+      notesBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        slideshowNotesOpen = !slideshowNotesOpen;
+        renderStage();
+      });
+      rightGrp.appendChild(notesBtn);
+    }
+
+    const boxBtn = el(
+      "button",
+      `dde-slideshow-pill${boxSelectMode ? " active" : ""}`,
+      boxSelectMode ? t("web.boxModeActive") : t("web.boxModeIdle"),
+    );
+    boxBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      boxSelectMode = !boxSelectMode;
+      renderStage();
+      renderToolbar();
+    });
+    rightGrp.appendChild(boxBtn);
+
+    const rotateBtn = el(
+      "button",
+      `dde-slideshow-pill${slideshowRotated ? " active" : ""}`,
+      slideshowRotated ? `↺ ${t("slide.rotatePortrait")}` : `↻ ${t("slide.rotateLandscape")}`,
+    );
+    rotateBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      slideshowRotated = !slideshowRotated;
+      renderStage();
+    });
+    rightGrp.appendChild(rotateBtn);
+
+    if (typeof root.requestFullscreen === "function") {
+      const isFs = Boolean(document.fullscreenElement);
+      const fsBtn = el(
+        "button",
+        `dde-slideshow-pill${isFs ? " active" : ""}`,
+        isFs ? t("slide.exitFullscreenBtn") : `⛶ ${t("slide.fullscreenBtn")}`,
+      );
+      fsBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (document.fullscreenElement) {
+          void document.exitFullscreen?.();
+        } else {
+          void root.requestFullscreen?.();
+        }
+        window.setTimeout(() => {
+          if (!destroyed && slideshowMode) renderStage();
+        }, 160);
+      });
+      rightGrp.appendChild(fsBtn);
+    }
+    hudTop.appendChild(rightGrp);
+    wrap.appendChild(hudTop);
+
+    // Speaker notes drawer
+    if (slideshowNotesOpen && slideNotes.length > 0) {
+      const notesBox = el("div", "dde-slideshow-notes", slideNotes.join("\n\n"));
+      notesBox.addEventListener("click", (e) => e.stopPropagation());
+      wrap.appendChild(notesBox);
+    }
+
+    // Bottom progress dock: Prev / Seekable progress rail / Next
+    const hudBottom = el("div", "dde-slideshow-hud-bottom");
+    hudBottom.addEventListener("click", (e) => e.stopPropagation());
+    const prevBtn = el("button", "dde-slideshow-pill", "◀");
+    prevBtn.title = t("slide.prevBtn");
+    prevBtn.disabled = page.page <= 1;
+    prevBtn.addEventListener("click", () => goSlide(page.page - 1));
+    hudBottom.appendChild(prevBtn);
+
+    const rail = el("div", "dde-slideshow-rail");
+    const track = el("div", "dde-slideshow-track");
+    const fill = el("div", "dde-slideshow-fill");
+    fill.style.width = `${Math.max(4, Math.round((page.page / Math.max(1, total)) * 100))}%`;
+    track.appendChild(fill);
+    rail.appendChild(track);
+    rail.addEventListener("click", (e) => {
+      const r = rail.getBoundingClientRect();
+      if (!(r.width > 10) || total <= 1) return;
+      const ratio = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+      goSlide(Math.floor(ratio * total) + 1);
+    });
+    hudBottom.appendChild(rail);
+
+    const nextBtn = el("button", "dde-slideshow-pill", "▶");
+    nextBtn.title = t("slide.nextBtn");
+    nextBtn.disabled = page.page >= total;
+    nextBtn.addEventListener("click", () => goSlide(page.page + 1));
+    hudBottom.appendChild(nextBtn);
+    wrap.appendChild(hudBottom);
+
+    stage.appendChild(wrap);
+  }
+
   function renderStage(): void {
     closePopover();
     clearStagingIframe();
@@ -5708,7 +6222,12 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     liveHtmlHash = "";
     liveHtmlScrollRatio = 0;
     stage.innerHTML = "";
-    stage.className = `dde-stage${mode === "onlyoffice" ? " oo-mode" : ""}`;
+    stage.className = `dde-stage${slideshowMode ? " slideshow-mode" : mode === "onlyoffice" ? " oo-mode" : ""}`;
+
+    if (slideshowMode && detail && isSlideExt(detail.ext) && detail.pages.length > 0) {
+      renderSlideshowStage();
+      return;
+    }
 
     if (!selectedRelPath) {
       const box = el("div", "dde-empty");
@@ -7443,6 +7962,11 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     // Choose the ideal mode for each file family automatically:
     // - Images: Canvas + Box Select ON by default (no interactive widgets to interfere with)
     // - HTML / PPT: Normal interactive mode by default (boxSelectMode OFF so clicks/buttons/slides are 100% untouched!)
+    if (!isSlideExt(fileExt)) {
+      slideshowMode = false;
+      slideshowNotesOpen = false;
+      slideshowRotated = false;
+    }
     if (fileIsImage) {
       mode = "canvas";
       boxSelectMode = true;
@@ -7450,7 +7974,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       if (!modeUserPicked) mode = "onlyoffice";
       boxSelectMode = false;
     } else if (isSlideExt(fileExt)) {
-      if (!modeUserPicked && engine) mode = engine.recommendedMode;
+      if (slideshowMode) mode = "canvas";
+      else if (!modeUserPicked && engine) mode = engine.recommendedMode;
       boxSelectMode = false;
     } else if (fileIsOffice && !modeUserPicked && engine) {
       mode = engine.recommendedMode;
@@ -7462,7 +7987,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     renderStage();
     try {
       const next = await options.api.getDocument(relPath, {
-        renderPages: mode === "canvas" || fileIsImage,
+        renderPages: mode === "canvas" || slideshowMode || fileIsImage,
         includeOnlyoffice: fileIsOffice && (engine?.onlyofficeAvailable ?? true),
         darkTheme: isDarkUi,
         darkPaper,
@@ -7591,8 +8116,60 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           entry.overlay.className = "dde-page-overlay";
         }
         renderToolbar();
+      } else if (!hadPopup && slideshowMode) {
+        slideshowMode = false;
+        slideshowNotesOpen = false;
+        slideshowRotated = false;
+        if (document.fullscreenElement) {
+          void document.exitFullscreen?.();
+        }
+        renderAll();
       }
       return;
+    }
+
+    // Keyboard slide controls during PPT Slideshow Mode (skip when typing in any input/textarea)
+    if (slideshowMode && detail && isSlideExt(detail.ext) && detail.pages.length > 0 && !popoverEl && !modalEl && !pickerEl) {
+      const activeTag = document.activeElement?.tagName?.toUpperCase() ?? "";
+      if (activeTag !== "INPUT" && activeTag !== "TEXTAREA") {
+        const total = detail.pages.length;
+        if (k === "arrowright" || k === "arrowdown" || k === " " || k === "pagedown") {
+          e.preventDefault();
+          const next = clampSlidePage(slideshowPage + 1, total);
+          if (next !== slideshowPage) {
+            slideshowPage = next;
+            renderStage();
+          }
+          return;
+        }
+        if (k === "arrowleft" || k === "arrowup" || k === "pageup") {
+          e.preventDefault();
+          const prev = clampSlidePage(slideshowPage - 1, total);
+          if (prev !== slideshowPage) {
+            slideshowPage = prev;
+            renderStage();
+          }
+          return;
+        }
+        if (k === "home") {
+          e.preventDefault();
+          slideshowPage = 1;
+          renderStage();
+          return;
+        }
+        if (k === "end") {
+          e.preventDefault();
+          slideshowPage = total;
+          renderStage();
+          return;
+        }
+        if (k === "n") {
+          e.preventDefault();
+          slideshowNotesOpen = !slideshowNotesOpen;
+          renderStage();
+          return;
+        }
+      }
     }
   };
 
