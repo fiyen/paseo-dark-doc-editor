@@ -25,7 +25,12 @@ import {
   uploadChatAttachmentRpc,
   uploadFontFileRpc,
 } from "../shared/rpc";
-import { isEditableOoxmlExt, sanitizeUploadFileName } from "../shared/types";
+import {
+  getImageMimeType,
+  isEditableBlocksExt,
+  isImageExt,
+  sanitizeUploadFileName,
+} from "../shared/types";
 import type { EditorSettings } from "../shared/settings";
 import {
   checkOnlyofficeHealth,
@@ -33,6 +38,7 @@ import {
   type LocalBridgeServer,
 } from "./bridge";
 import { inspectFontSyncStatus, runFontSync, saveUploadedFontFile } from "./fonts";
+import { readImageDimensions } from "./image-meta";
 import { parseOoxmlBuffer } from "./ooxml";
 import { detectLibreOffice, renderDocumentPages } from "./renderer";
 import {
@@ -116,9 +122,22 @@ export function registerHandlers(
   server.handle(getPageImageRpc, async ({ workspaceId, relPath, page }, { paseo }) => {
     const [root, settings] = await Promise.all([workspaceRoot(paseo, workspaceId), getSettings()]);
     const { absPath, ext } = await resolveDocPath(root, relPath);
+    if (isImageExt(ext)) {
+      if (page !== 1) {
+        throw new Error(`Page ${page} not found (total 1)`);
+      }
+      const [dims, bytes] = await Promise.all([readImageDimensions(absPath, ext), readFile(absPath)]);
+      return {
+        page: 1,
+        width: dims.width,
+        height: dims.height,
+        mimeType: getImageMimeType(ext),
+        base64: bytes.toString("base64"),
+      };
+    }
     const st = await stat(absPath);
     const version = makeFileVersion(st.size, st.mtimeMs);
-    const blocks = isEditableOoxmlExt(ext) ? (await parseOoxmlBuffer(ext, await readFile(absPath))).blocks : [];
+    const blocks = isEditableBlocksExt(ext) ? (await parseOoxmlBuffer(ext, await readFile(absPath))).blocks : [];
     const rendered = await renderDocumentPages(absPath, version, settings.renderDpi, blocks);
     const target = rendered.pages.find((p) => p.page === page);
     if (!target) {
@@ -129,7 +148,7 @@ export function registerHandlers(
       page: target.page,
       width: target.width,
       height: target.height,
-      mimeType: "image/png" as const,
+      mimeType: "image/png",
       base64: bytes.toString("base64"),
     };
   });

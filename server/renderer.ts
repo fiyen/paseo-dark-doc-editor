@@ -3,8 +3,10 @@ import { createHash } from "node:crypto";
 import { access, mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import type { DocBlock, PageBox, RenderedPage } from "../shared/types";
+import { type DocBlock, type PageBox, type RenderedPage, isHtmlExt, isImageExt } from "../shared/types";
+import { readImageDimensions } from "./image-meta";
 import { decodeXml } from "./ooxml";
 
 const execFileAsync = promisify(execFile);
@@ -48,6 +50,23 @@ async function findBinary(candidates: readonly string[]): Promise<string | null>
 }
 
 let cachedLibreOfficeInfo: { available: boolean; path: string | null; version: string | null } | null = null;
+let cachedChromePath: string | null | undefined;
+
+export async function detectChrome(): Promise<string | null> {
+  if (cachedChromePath !== undefined) return cachedChromePath;
+  cachedChromePath = await findBinary([
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+  ]);
+  return cachedChromePath;
+}
 
 export async function detectLibreOffice(): Promise<{ available: boolean; path: string | null; version: string | null }> {
   if (cachedLibreOfficeInfo?.available) return cachedLibreOfficeInfo;
@@ -166,11 +185,29 @@ export async function renderDocumentPages(
   dpi: number,
   blocks: readonly DocBlock[],
 ): Promise<RenderedCacheResult> {
+  const ext = path.extname(absPath).toLowerCase().replace(/^\./, "");
+  // Native images: zero-latency direct serving without LibreOffice/Chrome conversion
+  if (isImageExt(ext)) {
+    const dims = await readImageDimensions(absPath, ext);
+    return {
+      pages: [
+        {
+          page: 1,
+          width: dims.width,
+          height: dims.height,
+          pngPath: absPath,
+          boxes: [],
+        },
+      ],
+      pdfPath: "",
+    };
+  }
+
   const key = createHash("sha1").update(`${absPath}|${version}|${dpi}`).digest("hex").slice(0, 20);
   const existing = inflight.get(key);
   if (existing) return existing;
 
-  const task = doRender(absPath, key, dpi, blocks).finally(() => {
+  const task = doRender(absPath, ext, key, dpi, blocks).finally(() => {
     inflight.delete(key);
   });
   inflight.set(key, task);
@@ -179,6 +216,7 @@ export async function renderDocumentPages(
 
 async function doRender(
   absPath: string,
+  ext: string,
   cacheKey: string,
   dpi: number,
   blocks: readonly DocBlock[],
@@ -198,10 +236,6 @@ async function doRender(
     // Render fresh
   }
 
-  const lo = await detectLibreOffice();
-  if (!lo.available || !lo.path) {
-    throw new Error("未检测到 LibreOffice (soffice)，无法进行本地分页渲染。请安装 LibreOffice 或启用 ONLYOFFICE 模式。");
-  }
   const pdftoppm = await findBinary(["/usr/bin/pdftoppm", "pdftoppm"]);
   if (!pdftoppm) {
     throw new Error("未检测到 pdftoppm (poppler-utils)，无法生成页面预览图。");
@@ -209,35 +243,76 @@ async function doRender(
   const pdftotext = await findBinary(["/usr/bin/pdftotext", "pdftotext"]);
 
   await mkdir(outDir, { recursive: true });
-  const loProfile = path.join(outDir, "lo-profile");
-  await mkdir(loProfile, { recursive: true });
+  let pdfPath = "";
 
-  await execFileAsync(
-    lo.path,
-    [
-      "--headless",
-      "--nologo",
-      "--nodefault",
-      "--nofirststartwizard",
-      `-env:UserInstallation=file://${loProfile}`,
-      "--convert-to",
-      "pdf",
-      "--outdir",
-      outDir,
-      absPath,
-    ],
-    {
-      timeout: 90_000,
-      env: { ...process.env, HOME: os.homedir() },
-    },
-  );
-
-  const files = await readdir(outDir);
-  const pdfFile = files.find((f) => f.toLowerCase().endsWith(".pdf"));
-  if (!pdfFile) {
-    throw new Error("LibreOffice 转换 PDF 失败，未生成输出文件。");
+  // Prefer Headless Chrome for HTML so modern CSS Grid/Flexbox/SVG/Canvas/JS charts render faithfully
+  if (isHtmlExt(ext)) {
+    const chrome = await detectChrome();
+    if (chrome) {
+      const targetPdf = path.join(outDir, "page-source.pdf");
+      try {
+        await execFileAsync(
+          chrome,
+          [
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--allow-file-access-from-files",
+            "--virtual-time-budget=3000",
+            "--print-to-pdf-no-header",
+            `--print-to-pdf=${targetPdf}`,
+            pathToFileURL(absPath).href,
+          ],
+          { timeout: 60_000, env: { ...process.env, HOME: os.homedir() } },
+        );
+        const stPdf = await stat(targetPdf);
+        if (stPdf.size > 200) pdfPath = targetPdf;
+      } catch {
+        // Fall through to LibreOffice if Chrome PDF print fails
+      }
+    }
   }
-  const pdfPath = path.join(outDir, pdfFile);
+
+  if (!pdfPath) {
+    const lo = await detectLibreOffice();
+    if (!lo.available || !lo.path) {
+      throw new Error(
+        isHtmlExt(ext)
+          ? "未检测到 Chrome 或 LibreOffice，无法进行 HTML 分页渲染。"
+          : "未检测到 LibreOffice (soffice)，无法进行本地分页渲染。请安装 LibreOffice 或启用 ONLYOFFICE 模式。",
+      );
+    }
+    const loProfile = path.join(outDir, "lo-profile");
+    await mkdir(loProfile, { recursive: true });
+
+    await execFileAsync(
+      lo.path,
+      [
+        "--headless",
+        "--nologo",
+        "--nodefault",
+        "--nofirststartwizard",
+        `-env:UserInstallation=file://${loProfile}`,
+        "--convert-to",
+        "pdf",
+        "--outdir",
+        outDir,
+        absPath,
+      ],
+      {
+        timeout: 90_000,
+        env: { ...process.env, HOME: os.homedir() },
+      },
+    );
+
+    const files = await readdir(outDir);
+    const pdfFile = files.find((f) => f.toLowerCase().endsWith(".pdf"));
+    if (!pdfFile) {
+      throw new Error("LibreOffice 转换 PDF 失败，未生成输出文件。");
+    }
+    pdfPath = path.join(outDir, pdfFile);
+  }
 
   const prefix = path.join(outDir, "page");
   await execFileAsync(pdftoppm, ["-png", "-r", String(dpi), pdfPath, prefix], { timeout: 90_000 });

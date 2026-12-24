@@ -4,8 +4,26 @@ import {
   type NativeComment,
   type TrackedChange,
   type UserEditRecord,
+  isHtmlExt,
+  isImageExt,
   stripAiCommentPrefix,
 } from "./types";
+
+function extOfPath(relPath: string): string {
+  const idx = relPath.lastIndexOf(".");
+  return idx >= 0 ? relPath.slice(idx + 1).toLowerCase() : "";
+}
+
+function formatAnnotationCoords(ann: Pick<Annotation, "x" | "y" | "w" | "h">, zh: boolean): string {
+  const px = Math.round(ann.x * 100);
+  const py = Math.round(ann.y * 100);
+  if (ann.w && ann.h && ann.w > 0.005 && ann.h > 0.005) {
+    const pw = Math.round(ann.w * 100);
+    const ph = Math.round(ann.h * 100);
+    return zh ? `坐标 (${px}%, ${py}%) · 框选区域 ${pw}%×${ph}%` : `pos (${px}%, ${py}%) · region ${pw}%×${ph}%`;
+  }
+  return zh ? `坐标 (${px}%, ${py}%)` : `pos (${px}%, ${py}%)`;
+}
 
 function compact(text: string, max = 180): string {
   const flat = text.replace(/\s+/g, " ").trim();
@@ -24,6 +42,9 @@ export interface FeedbackPromptInput {
 
 export function buildAgentFeedbackPrompt(input: FeedbackPromptInput): string {
   const zh = input.locale ? isChineseLocale(input.locale) : true;
+  const ext = extOfPath(input.relPath);
+  const isImage = isImageExt(ext);
+  const isHtml = isHtmlExt(ext);
 
   if (!zh) {
     const sections: string[] = [
@@ -38,8 +59,9 @@ export function buildAgentFeedbackPrompt(input: FeedbackPromptInput): string {
       const items = input.annotations.map((ann) => {
         const loc = [
           `#${ann.number}`,
-          `Page ${ann.page}`,
+          !isImage ? `Page ${ann.page}` : null,
           ann.blockId ? `blockId \`${ann.blockId}\`` : null,
+          isImage || !ann.blockId ? formatAnnotationCoords(ann, false) : null,
         ]
           .filter(Boolean)
           .join(" · ");
@@ -95,10 +117,16 @@ export function buildAgentFeedbackPrompt(input: FeedbackPromptInput): string {
       );
     }
 
+    const execRule1 = isImage
+      ? "1. Inspect the image file directly (using visual/file inspection) and update or regenerate the image (or its generator script) to address every marked region."
+      : isHtml
+        ? "1. Update the HTML file while keeping layout, CSS, and scripts intact (use `doc_editor_patch_paragraphs` for simple text updates, or edit the HTML/CSS/JS directly when visual/layout changes are needed)."
+        : "1. Preserve existing layout, paragraph styles, table borders, images, and OMML math losslessly (use `doc_editor_read_structure` / `doc_editor_patch_paragraphs` or lossless OOXML patching).";
+
     sections.push(
       [
         "### Execution Requirements",
-        "1. Preserve existing layout, paragraph styles, table borders, images, and OMML math losslessly (use `doc_editor_read_structure` / `doc_editor_patch_paragraphs` or lossless OOXML patching).",
+        execRule1,
         `2. After saving all updates, call \`doc_editor_resolve_notes\` (\`relPath: "${input.relPath}"\`) to mark handled notes, comments, and edits as resolved with a brief summary so the editor refreshes automatically.`,
       ].join("\n"),
     );
@@ -107,7 +135,7 @@ export function buildAgentFeedbackPrompt(input: FeedbackPromptInput): string {
   }
 
   const sections: string[] = [
-    `请根据我在 Dark Doc Editor 中对文档 \`${input.relPath}\` 所做的标记与直接修改，对原文档进行进一步修改完善：`,
+    `请根据我在 Dark Doc Editor 中对文件 \`${input.relPath}\` 所做的标记与直接修改，对原文件进行进一步修改完善：`,
   ];
 
   if (input.extraInstruction?.trim()) {
@@ -118,8 +146,9 @@ export function buildAgentFeedbackPrompt(input: FeedbackPromptInput): string {
     const items = input.annotations.map((ann) => {
       const loc = [
         `#${ann.number}`,
-        `第 ${ann.page} 页`,
+        !isImage ? `第 ${ann.page} 页` : null,
         ann.blockId ? `位置 \`${ann.blockId}\`` : null,
+        isImage || !ann.blockId ? formatAnnotationCoords(ann, true) : null,
       ]
         .filter(Boolean)
         .join(" · ");
@@ -171,10 +200,16 @@ export function buildAgentFeedbackPrompt(input: FeedbackPromptInput): string {
     sections.push(`### 四、我已直接修改的内容（请以此为基准检查上下文并继续完善，${input.userEdits.length} 处）\n${items.join("\n")}`);
   }
 
+  const execRule1Zh = isImage
+    ? "1. 请先查看原图（结合坐标与框选区域定位问题），直接修改/重绘该图片或其生成脚本并覆盖原文件。"
+    : isHtml
+      ? "1. 修改 HTML 时请保持页面结构、样式与脚本完整（纯文字修改可用 `doc_editor_patch_paragraphs`，涉及布局/样式/图表时可直接编辑 HTML/CSS/JS 源码）。"
+      : "1. 修改原文档时请保持原有版式、样式、表格边框与 OMML 数学公式无损（可用 `doc_editor_read_structure` / `doc_editor_patch_paragraphs` 或无损 OOXML 脚本）。";
+
   sections.push(
     [
       "### 执行要求",
-      "1. 修改原文档时请保持原有版式、样式、表格边框与 OMML 数学公式无损（可用 `doc_editor_read_structure` / `doc_editor_patch_paragraphs` 或无损 OOXML 脚本）。",
+      execRule1Zh,
       `2. 全部改完保存后，请调用 \`doc_editor_resolve_notes\` 工具（参数 \`relPath: "${input.relPath}"\`）把你已处理的标记、批注和用户编辑记录标为已解决，并附一句简短修改说明，编辑器会自动刷新并更新状态。`,
     ].join("\n"),
   );

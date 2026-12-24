@@ -33,6 +33,7 @@ import {
 } from "../shared/block-locate";
 import {
   type DocCategoryFilter,
+  type DocFormatKind,
   docPendingCount,
   formatDocTypeBadge,
   formatFileSize,
@@ -63,6 +64,7 @@ import {
   type PageBox,
   isAiNativeComment,
   isAnnotationOpen,
+  isImageExt,
 } from "../shared/types";
 import {
   buildMobilePageFrameHtml,
@@ -854,6 +856,18 @@ export function NativeDocEditor({
         const targetPage = ev.page || currentPageRef.current;
         const pageMeta = detail?.pages.find((p) => p.page === targetPage) ?? null;
         if (!detail || !pageMeta) return;
+        // On image files (no text boxes), tapping anywhere directly opens the pin/comment composer at that spot
+        if (isImageExt(detail.ext)) {
+          setDraftPin({
+            page: targetPage,
+            x: ev.nx,
+            y: ev.ny,
+            blockId: null,
+            quote: "",
+          });
+          resetDraftPinBody("");
+          return;
+        }
         const hit = hitTestPageBoxes(pageMeta.boxes, ev.nx, ev.ny);
         if (!hit) {
           setPageSelection(null);
@@ -1350,7 +1364,14 @@ export function NativeDocEditor({
                   return <Icon name="FileText" size={15} color={colors.foregroundMuted} />;
                 }
                 const badge = formatDocTypeBadge(activeExt);
-                const badgeColor = badge.isSlide ? (colors.statusWarning ?? colors.accent) : colors.accent;
+                const badgeColor =
+                  badge.kind === "ppt"
+                    ? (colors.statusWarning ?? colors.accent)
+                    : badge.kind === "html"
+                      ? (colors.statusSuccess ?? colors.accent)
+                      : badge.kind === "image"
+                        ? "#a855f7"
+                        : colors.accent;
                 return (
                   <View
                     style={{
@@ -2716,7 +2737,12 @@ export function NativeDocEditor({
       <Modal title={t("mobile.switchDocTitle")} open={docPickerOpen} onOpenChange={setDocPickerOpen}>
         <Modal.Content contentContainerStyle={{ padding: 14, gap: 10 }}>
           {(() => {
-            const slideAccent = colors.statusWarning ?? colors.accent;
+            const kindColor = (kind: DocFormatKind): string => {
+              if (kind === "ppt") return colors.statusWarning ?? colors.accent;
+              if (kind === "html") return colors.statusSuccess ?? colors.accent;
+              if (kind === "image") return "#a855f7";
+              return colors.accent;
+            };
             const hasQuery = pickerQuery.trim().length > 0;
             const tempCount = docs.filter((d) => isTempOrBackupDoc(d)).length;
             const baseFiltered = docs.filter((d) => {
@@ -2729,16 +2755,22 @@ export function NativeDocEditor({
             const allCount = baseFiltered.length;
             let wordCount = 0;
             let pptCount = 0;
+            let htmlCount = 0;
+            let imageCount = 0;
             for (const d of baseFiltered) {
               if (matchesDocCategory(d, "ppt")) pptCount += 1;
+              else if (matchesDocCategory(d, "html")) htmlCount += 1;
+              else if (matchesDocCategory(d, "image")) imageCount += 1;
               else wordCount += 1;
             }
             const visibleDocs = baseFiltered.filter((d) => matchesDocCategory(d, pickerCategory));
             const groups = groupDocsByRecency(visibleDocs, new Set(), undefined, locale);
-            const catChips: Array<{ id: DocCategoryFilter; label: string; isSlide?: boolean }> = [
-              { id: "all", label: t("home.filterAll", { count: allCount }) },
-              { id: "word", label: t("home.filterWord", { count: wordCount }) },
-              { id: "ppt", label: t("home.filterPpt", { count: pptCount }), isSlide: true },
+            const catChips: Array<{ id: DocCategoryFilter; label: string; color: string }> = [
+              { id: "all", label: t("home.filterAll", { count: allCount }), color: colors.accent },
+              { id: "word", label: t("home.filterWord", { count: wordCount }), color: kindColor("word") },
+              { id: "ppt", label: t("home.filterPpt", { count: pptCount }), color: kindColor("ppt") },
+              { id: "html", label: t("home.filterHtml", { count: htmlCount }), color: kindColor("html") },
+              { id: "image", label: t("home.filterImage", { count: imageCount }), color: kindColor("image") },
             ];
 
             return (
@@ -2834,7 +2866,7 @@ export function NativeDocEditor({
                 <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
                   {catChips.map((chip) => {
                     const active = pickerCategory === chip.id;
-                    const activeColor = chip.isSlide ? slideAccent : colors.accent;
+                    const activeColor = chip.color;
                     return (
                       <Pressable
                         key={chip.id}
@@ -2918,7 +2950,7 @@ export function NativeDocEditor({
                       {grp.items.map((d) => {
                         const active = d.relPath === selectedPath;
                         const badge = formatDocTypeBadge(d.ext);
-                        const badgeColor = badge.isSlide ? slideAccent : colors.accent;
+                        const badgeColor = kindColor(badge.kind);
                         const pending = docPendingCount(d);
                         const isTemp = isTempOrBackupDoc(d);
                         return (

@@ -59,7 +59,7 @@ export const getPageImageRpc = defineRpc({
     page: z.number().int(),
     width: z.number(),
     height: z.number(),
-    mimeType: z.literal("image/png"),
+    mimeType: z.string().min(1),
     base64: z.string(),
   }),
 });

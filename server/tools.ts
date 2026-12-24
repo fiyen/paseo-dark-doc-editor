@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { isAnnotationOpen, isEditableOoxmlExt } from "../shared/types";
+import { isAnnotationOpen, isEditableBlocksExt, isEditableOoxmlExt } from "../shared/types";
 import { parseOoxmlBuffer } from "./ooxml";
 import { editDocumentBlocks, listWorkspaceDocSummaries } from "./service";
 import * as store from "./store";
@@ -18,14 +18,14 @@ function fail(message: string) {
 export function createDocEditorTools(): AgentToolDefinition[] {
   const listTool = defineAgentTool({
     name: "doc_editor_list",
-    title: "List workspace Word, WPS, and PowerPoint documents",
+    title: "List workspace Word, PowerPoint, HTML, and image files",
     description:
-      "List Word/WPS documents (.docx, .doc, .wps, .rtf, .odt) and PowerPoint/WPS presentations (.pptx, .ppt, .dps, .odp) in the current workspace along with open annotation counts, native comments, and pending user direct edits.",
+      "List Word/WPS documents (.docx, .doc, .wps, .rtf, .odt), PowerPoint/WPS presentations (.pptx, .ppt, .dps, .odp), HTML pages (.html, .htm), and images (.png, .jpg, .jpeg, .webp, .gif, .bmp, .svg) in the current workspace along with open annotation counts, native comments, and pending user direct edits.",
     input: z.object({}),
     async execute(_input, { agent }) {
       const { documents } = await listWorkspaceDocSummaries(agent.cwd);
       if (documents.length === 0) {
-        return ok("No Word/WPS/PowerPoint documents found in this workspace.", { documents: [] });
+        return ok("No Word/WPS/PowerPoint/HTML/image files found in this workspace.", { documents: [] });
       }
       const lines = documents.map(
         (d) =>
@@ -105,19 +105,21 @@ export function createDocEditorTools(): AgentToolDefinition[] {
 
   const readStructureTool = defineAgentTool({
     name: "doc_editor_read_structure",
-    title: "Read DOCX or PPTX block structure",
+    title: "Read DOCX, PPTX, or HTML block structure",
     description:
-      "Read indexed paragraphs, table cells, and slide text/notes (blockId like p:0, t:0:r1:c2:p0, s:1:sh:0:p:0, s:2:t:0:r0:c1:p0, or s:1:note:p:0) of a .docx or .pptx file so you can inspect or patch exact blocks losslessly.",
+      "Read indexed paragraphs, table cells, slide text/notes, and HTML text blocks (blockId like p:0, t:0:r1:c2:p0, s:1:sh:0:p:0, s:1:note:p:0, or h:0) of a .docx, .pptx, or .html/.htm file so you can inspect or patch exact blocks losslessly.",
     input: z.object({
-      relPath: z.string().min(1).describe("Workspace-relative path to a .docx or .pptx file"),
+      relPath: z.string().min(1).describe("Workspace-relative path to a .docx, .pptx, or .html/.htm file"),
       offset: z.number().int().min(0).optional().describe("Starting block index (default 0)"),
       limit: z.number().int().min(1).max(300).optional().describe("Max blocks to return (default 120)"),
-      query: z.string().optional().describe("Optional substring filter to locate specific paragraphs or slides"),
+      query: z.string().optional().describe("Optional substring filter to locate specific paragraphs, slides, or HTML blocks"),
     }),
     async execute({ relPath, offset = 0, limit = 120, query }, { agent }) {
       try {
         const { absPath, relPath: cleanRel, ext } = await resolveDocPath(agent.cwd, relPath);
-        if (!isEditableOoxmlExt(ext)) return fail(`Only .docx and .pptx support structure inspection (got .${ext}).`);
+        if (!isEditableBlocksExt(ext)) {
+          return fail(`Only .docx, .pptx, and .html/.htm support structure inspection (got .${ext}).`);
+        }
         const parsed = await parseOoxmlBuffer(ext, await readFile(absPath));
         const filtered = query?.trim()
           ? parsed.blocks.filter((b) => b.text.toLowerCase().includes(query.trim().toLowerCase()))
@@ -146,11 +148,11 @@ export function createDocEditorTools(): AgentToolDefinition[] {
 
   const patchTool = defineAgentTool({
     name: "doc_editor_patch_paragraphs",
-    title: "Losslessly patch DOCX or PPTX text blocks (one-shot edit & resolve)",
+    title: "Losslessly patch DOCX, PPTX, or HTML text blocks (one-shot edit & resolve)",
     description:
-      "Update specific paragraph, table-cell, slide text-box, or speaker-note text in a .docx or .pptx file by blockId while preserving styles, typography, layouts, animations, table borders, images, and math equations. Automatically backs up the original file first. Supports optional resolveAnnotationNumber + resolution to mark the note resolved in the SAME single tool call, and optional workspacePath for cross-workspace edits.",
+      "Update specific paragraph, table-cell, slide text-box, speaker-note, or HTML text block in a .docx, .pptx, or .html/.htm file by blockId while preserving styles, CSS, scripts, layouts, animations, table borders, images, and math equations. Automatically backs up the original file first. Supports optional resolveAnnotationNumber + resolution to mark the note resolved in the SAME single tool call, and optional workspacePath for cross-workspace edits.",
     input: z.object({
-      relPath: z.string().min(1).describe("Workspace-relative path to a .docx or .pptx file"),
+      relPath: z.string().min(1).describe("Workspace-relative path to a .docx, .pptx, or .html/.htm file"),
       workspacePath: z
         .string()
         .min(1)

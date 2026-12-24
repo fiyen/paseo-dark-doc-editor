@@ -1,7 +1,8 @@
 import { tr, type UiLocale } from "./i18n";
-import { type DocSummary, isSlideExt } from "./types";
+import { type DocSummary, isHtmlExt, isImageExt, isSlideExt } from "./types";
 
-export type DocCategoryFilter = "all" | "word" | "ppt";
+export type DocCategoryFilter = "all" | "word" | "ppt" | "html" | "image";
+export type DocFormatKind = "word" | "ppt" | "html" | "image";
 
 const TEMP_OR_ARCHIVE_RE =
   /(?:^|\/)(?:过程文件|备份|历史版本|旧版|归档|草稿|临时|backup|backups|bak|archive|archives|old|tmp|temp|drafts?)(?:\/|$)|(?:_bak|\.bak|备份|副本|废稿|旧版|_old|-old|初版备份|测试稿|\(1\)|\(2\)|（1）|（2）)/i;
@@ -10,16 +11,24 @@ export function isTempOrBackupDoc(doc: Pick<DocSummary, "relPath" | "name" | "fo
   return TEMP_OR_ARCHIVE_RE.test(doc.relPath) || TEMP_OR_ARCHIVE_RE.test(doc.name);
 }
 
-export function matchesDocCategory(doc: Pick<DocSummary, "ext">, category: DocCategoryFilter): boolean {
-  if (category === "all") return true;
-  const slide = isSlideExt(doc.ext);
-  return category === "ppt" ? slide : !slide;
+export function getDocFormatKind(ext: string): DocFormatKind {
+  if (isSlideExt(ext)) return "ppt";
+  if (isHtmlExt(ext)) return "html";
+  if (isImageExt(ext)) return "image";
+  return "word";
 }
 
-export function formatDocTypeBadge(ext: string): { label: string; isSlide: boolean } {
+export function matchesDocCategory(doc: Pick<DocSummary, "ext">, category: DocCategoryFilter): boolean {
+  if (category === "all") return true;
+  return getDocFormatKind(doc.ext) === category;
+}
+
+export function formatDocTypeBadge(ext: string): { label: string; isSlide: boolean; kind: DocFormatKind } {
+  const kind = getDocFormatKind(ext);
   return {
     label: ext.toUpperCase(),
-    isSlide: isSlideExt(ext),
+    isSlide: kind === "ppt",
+    kind,
   };
 }
 

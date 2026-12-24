@@ -11,6 +11,7 @@ import { type ComponentType, useState } from "react";
 import { ActivityIndicator, Platform, Pressable, ScrollView, Text, View } from "react-native";
 import {
   type DocCategoryFilter,
+  type DocFormatKind,
   docPendingCount,
   formatDocTypeBadge,
   formatFileSize,
@@ -92,10 +93,14 @@ export function createHomeScreen(client: PluginClientContext): ComponentType<Plu
     let allCategoryCount = 0;
     let wordCategoryCount = 0;
     let pptCategoryCount = 0;
+    let htmlCategoryCount = 0;
+    let imageCategoryCount = 0;
     for (const ws of baseWorkspaces) {
       for (const d of ws.documents) {
         allCategoryCount += 1;
         if (matchesDocCategory(d, "ppt")) pptCategoryCount += 1;
+        else if (matchesDocCategory(d, "html")) htmlCategoryCount += 1;
+        else if (matchesDocCategory(d, "image")) imageCategoryCount += 1;
         else wordCategoryCount += 1;
       }
     }
@@ -109,12 +114,19 @@ export function createHomeScreen(client: PluginClientContext): ComponentType<Plu
       .sort((a, b) => (b.documents[0]?.mtimeMs ?? 0) - (a.documents[0]?.mtimeMs ?? 0));
 
     const totalDocs = visibleWorkspaces.reduce((sum, ws) => sum + ws.documents.length, 0);
-    const slideAccent = colors.statusWarning ?? colors.accent;
+    const kindColor = (kind: DocFormatKind): string => {
+      if (kind === "ppt") return colors.statusWarning ?? colors.accent;
+      if (kind === "html") return colors.statusSuccess ?? colors.accent;
+      if (kind === "image") return "#a855f7";
+      return colors.accent;
+    };
 
-    const categoryChips: Array<{ id: DocCategoryFilter; label: string; isSlide?: boolean }> = [
-      { id: "all", label: t("home.filterAll", { count: allCategoryCount }) },
-      { id: "word", label: t("home.filterWord", { count: wordCategoryCount }) },
-      { id: "ppt", label: t("home.filterPpt", { count: pptCategoryCount }), isSlide: true },
+    const categoryChips: Array<{ id: DocCategoryFilter; label: string; color: string }> = [
+      { id: "all", label: t("home.filterAll", { count: allCategoryCount }), color: colors.accent },
+      { id: "word", label: t("home.filterWord", { count: wordCategoryCount }), color: kindColor("word") },
+      { id: "ppt", label: t("home.filterPpt", { count: pptCategoryCount }), color: kindColor("ppt") },
+      { id: "html", label: t("home.filterHtml", { count: htmlCategoryCount }), color: kindColor("html") },
+      { id: "image", label: t("home.filterImage", { count: imageCategoryCount }), color: kindColor("image") },
     ];
 
     return (
@@ -284,7 +296,7 @@ export function createHomeScreen(client: PluginClientContext): ComponentType<Plu
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
           {categoryChips.map((chip) => {
             const active = category === chip.id;
-            const activeColor = chip.isSlide ? slideAccent : colors.accent;
+            const activeColor = chip.color;
             return (
               <Pressable
                 key={chip.id}
@@ -431,7 +443,7 @@ export function createHomeScreen(client: PluginClientContext): ComponentType<Plu
                 {ws.documents.map((doc) => {
                   const pending = docPendingCount(doc);
                   const badge = formatDocTypeBadge(doc.ext);
-                  const badgeColor = badge.isSlide ? slideAccent : colors.accent;
+                  const badgeColor = kindColor(badge.kind);
                   const isTemp = isTempOrBackupDoc(doc);
                   return (
                     <Pressable

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import JSZip from "jszip";
-import type { DocBlock, DocExt, NativeComment, TrackedChange, UserEditRecord } from "../shared/types";
+import { type DocBlock, type DocExt, type NativeComment, type TrackedChange, type UserEditRecord, isHtmlExt } from "../shared/types";
+import { parseHtmlBuffer, patchHtmlBuffer } from "./html";
 import { inspectPptxBadges, parsePptxBuffer, patchPptxBuffer } from "./pptx";
 
 export interface ParsedDocx {
@@ -603,19 +604,21 @@ export async function inspectOoxmlBadges(ext: DocExt, buffer: Buffer): Promise<O
   return { nativeComments, trackedChangesCount };
 }
 
-/** Unified OOXML parser supporting both .docx and .pptx losslessly. */
+/** Unified editable document parser supporting .docx, .pptx, and .html/.htm losslessly. */
 export async function parseOoxmlBuffer(ext: DocExt, buffer: Buffer): Promise<ParsedDocx> {
   if (ext === "pptx") return parsePptxBuffer(buffer);
+  if (isHtmlExt(ext)) return parseHtmlBuffer(buffer);
   return parseDocxBuffer(buffer);
 }
 
-/** Unified OOXML lossless patcher supporting both .docx and .pptx. */
+/** Unified lossless patcher supporting .docx, .pptx, and .html/.htm. */
 export async function patchOoxmlBuffer(
   ext: DocExt,
   buffer: Buffer,
   patches: readonly BlockPatch[],
 ): Promise<{ buffer: Buffer; applied: Array<{ blockId: string; before: string; after: string }> }> {
   if (ext === "pptx") return patchPptxBuffer(buffer, patches);
+  if (isHtmlExt(ext)) return patchHtmlBuffer(buffer, patches);
   return patchDocxBuffer(buffer, patches);
 }
 

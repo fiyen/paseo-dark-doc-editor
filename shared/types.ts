@@ -2,19 +2,68 @@ import { z } from "zod";
 
 export const WORD_EXTENSIONS = ["docx", "doc", "wps", "rtf", "odt"] as const;
 export const SLIDE_EXTENSIONS = ["pptx", "ppt", "dps", "odp"] as const;
-export const DOC_EXTENSIONS = [...WORD_EXTENSIONS, ...SLIDE_EXTENSIONS] as const;
+export const HTML_EXTENSIONS = ["html", "htm"] as const;
+export const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg"] as const;
+export const DOC_EXTENSIONS = [
+  ...WORD_EXTENSIONS,
+  ...SLIDE_EXTENSIONS,
+  ...HTML_EXTENSIONS,
+  ...IMAGE_EXTENSIONS,
+] as const;
 export const docExtSchema = z.enum(DOC_EXTENSIONS);
 export type DocExt = z.infer<typeof docExtSchema>;
 
+const WORD_EXT_SET = new Set<string>(WORD_EXTENSIONS);
 const SLIDE_EXT_SET = new Set<string>(SLIDE_EXTENSIONS);
+const HTML_EXT_SET = new Set<string>(HTML_EXTENSIONS);
+const IMAGE_EXT_SET = new Set<string>(IMAGE_EXTENSIONS);
+
+export function isWordExt(ext: string): boolean {
+  return WORD_EXT_SET.has(ext.toLowerCase());
+}
 
 export function isSlideExt(ext: string): boolean {
   return SLIDE_EXT_SET.has(ext.toLowerCase());
 }
 
+export function isHtmlExt(ext: string): boolean {
+  return HTML_EXT_SET.has(ext.toLowerCase());
+}
+
+export function isImageExt(ext: string): boolean {
+  return IMAGE_EXT_SET.has(ext.toLowerCase());
+}
+
+export function isOfficeExt(ext: string): boolean {
+  return isWordExt(ext) || isSlideExt(ext);
+}
+
 export function isEditableOoxmlExt(ext: string): boolean {
   const low = ext.toLowerCase();
   return low === "docx" || low === "pptx";
+}
+
+export function isEditableBlocksExt(ext: string): boolean {
+  return isEditableOoxmlExt(ext) || isHtmlExt(ext);
+}
+
+export function getImageMimeType(ext: string): string {
+  const low = ext.toLowerCase().replace(/^\./, "");
+  switch (low) {
+    case "jpg":
+    case "jpeg":
+      return "image/jpeg";
+    case "webp":
+      return "image/webp";
+    case "gif":
+      return "image/gif";
+    case "bmp":
+      return "image/bmp";
+    case "svg":
+      return "image/svg+xml";
+    default:
+      return "image/png";
+  }
 }
 
 export function getOnlyOfficeDocumentType(ext: string): "word" | "slide" {
@@ -213,6 +262,8 @@ export const documentDetailSchema = z.object({
   onlyofficeEditorUrl: z.string().nullable(),
   onlyofficeEditorPath: z.string().nullable().optional(),
   onlyofficeSessionKey: z.string().nullable(),
+  htmlPreviewUrl: z.string().nullable().optional(),
+  htmlPreviewPath: z.string().nullable().optional(),
   bridgeCandidateOrigins: z.array(z.string()).optional(),
   bridgeId: z.string().optional(),
 });

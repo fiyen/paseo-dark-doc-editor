@@ -24,7 +24,11 @@ import {
   getConvertTargetExt,
   isAiNativeComment,
   isAnnotationOpen,
+  isEditableBlocksExt,
   isEditableOoxmlExt,
+  isHtmlExt,
+  isImageExt,
+  isOfficeExt,
 } from "../shared/types";
 import type { LocalBridgeServer } from "./bridge";
 import { checkOnlyofficeHealth } from "./bridge";
@@ -157,7 +161,10 @@ export async function listWorkspaceDocSummaries(
   if (existing) return existing;
 
   const task = (async () => {
-    const scanned = await scanWorkspaceDocs(root);
+    const scanned = await scanWorkspaceDocs(root, {
+      maxFiles: fastMode ? 240 : 360,
+      maxImages: fastMode ? 40 : 120,
+    });
     const deadline = Date.now() + (opts?.badgeBudgetMs ?? COLD_LIST_BADGE_BUDGET_MS);
 
     const documents: DocSummary[] = await mapWithConcurrency(scanned, fastMode ? 8 : 4, async (doc) => {
@@ -227,14 +234,16 @@ export async function loadDocumentDetail(input: {
   let nativeComments: NativeComment[] = [];
   let trackedChanges: TrackedChange[] = [];
 
-  if (isEditableOoxmlExt(ext)) {
+  if (isEditableBlocksExt(ext)) {
     const buf = await readFile(absPath);
     const parsed = await parseOoxmlBuffer(ext, buf);
     blocks = parsed.blocks;
-    recordOoxmlBadgeCache(absPath, version, {
-      nativeComments: parsed.nativeComments.map((c) => ({ id: c.id, text: c.text, resolved: c.resolved })),
-      trackedChangesCount: parsed.trackedChanges.length,
-    });
+    if (isEditableOoxmlExt(ext)) {
+      recordOoxmlBadgeCache(absPath, version, {
+        nativeComments: parsed.nativeComments.map((c) => ({ id: c.id, text: c.text, resolved: c.resolved })),
+        trackedChangesCount: parsed.trackedChanges.length,
+      });
+    }
 
     // Record/sync baseline blocks whenever the disk file version changed externally
     // (e.g., Agent Python script, local Word/WPS, or sync), while keeping initialNativeCommentIds sticky.
@@ -254,7 +263,8 @@ export async function loadDocumentDetail(input: {
 
   let pages: DocumentDetail["pages"] = [];
   let renderError: string | null = null;
-  if (input.renderPages !== false) {
+  const shouldRenderPages = isImageExt(ext) || input.renderPages !== false;
+  if (shouldRenderPages) {
     try {
       await input.bridge.ensureStarted();
       const rendered = await renderDocumentPages(absPath, version, input.settings.renderDpi, blocks);
@@ -267,8 +277,22 @@ export async function loadDocumentDetail(input: {
   let onlyofficeEditorUrl: string | null = null;
   let onlyofficeEditorPath: string | null = null;
   let onlyofficeSessionKey: string | null = null;
+  let htmlPreviewUrl: string | null = null;
+  let htmlPreviewPath: string | null = null;
   let bridgeCandidateOrigins: string[] = [];
-  if (input.includeOnlyoffice !== false) {
+
+  if (isHtmlExt(ext)) {
+    await input.bridge.ensureStarted();
+    const htmlSess = input.bridge.createHtmlPreviewSession({
+      workspaceRoot: input.root,
+      relPath,
+      absPath,
+      version,
+    });
+    htmlPreviewUrl = htmlSess.previewUrl;
+    htmlPreviewPath = htmlSess.previewPath;
+    bridgeCandidateOrigins = input.bridge.getCandidateOrigins();
+  } else if (isOfficeExt(ext) && input.includeOnlyoffice !== false) {
     const health = await checkOnlyofficeHealth(input.settings.onlyofficeUrl);
     if (health.available) {
       await input.bridge.ensureStarted();
@@ -296,7 +320,7 @@ export async function loadDocumentDetail(input: {
     size: st.size,
     mtimeMs: st.mtimeMs,
     version,
-    canDirectEditBlocks: isEditableOoxmlExt(ext),
+    canDirectEditBlocks: isEditableBlocksExt(ext),
     blocks,
     annotations: state.annotations,
     nativeComments,
@@ -307,6 +331,8 @@ export async function loadDocumentDetail(input: {
     onlyofficeEditorUrl,
     onlyofficeEditorPath,
     onlyofficeSessionKey,
+    htmlPreviewUrl,
+    htmlPreviewPath,
     bridgeCandidateOrigins,
     bridgeId: input.bridge.getBridgeId(),
   };
@@ -365,9 +391,11 @@ export async function editDocumentBlocks(input: {
   applied: Array<{ blockId: string; before: string; after: string }>;
 }> {
   const { absPath, relPath, ext } = await resolveDocPath(input.root, input.relPath);
-  if (!isEditableOoxmlExt(ext)) {
+  if (!isEditableBlocksExt(ext)) {
     const targetExt = getConvertTargetExt(ext);
-    throw new Error(`Only .docx and .pptx support lossless direct block editing (got .${ext}; convert to .${targetExt} first).`);
+    throw new Error(
+      `Only .docx, .pptx, and .html/.htm support lossless direct block editing (got .${ext}${isOfficeExt(ext) ? `; convert to .${targetExt} first` : ""}).`,
+    );
   }
   const stBefore = await stat(absPath);
   const curFileVer = makeFileVersion(stBefore.size, stBefore.mtimeMs);
@@ -390,10 +418,12 @@ export async function editDocumentBlocks(input: {
   const stAfter = await stat(absPath);
   const nextVersion = makeFileVersion(stAfter.size, stAfter.mtimeMs);
   const parsedAfter = await parseOoxmlBuffer(ext, nextBytes);
-  recordOoxmlBadgeCache(absPath, nextVersion, {
-    nativeComments: parsedAfter.nativeComments.map((c) => ({ id: c.id, text: c.text, resolved: c.resolved })),
-    trackedChangesCount: parsedAfter.trackedChanges.length,
-  });
+  if (isEditableOoxmlExt(ext)) {
+    recordOoxmlBadgeCache(absPath, nextVersion, {
+      nativeComments: parsedAfter.nativeComments.map((c) => ({ id: c.id, text: c.text, resolved: c.resolved })),
+      trackedChangesCount: parsedAfter.trackedChanges.length,
+    });
+  }
 
   if (input.source === "canvas") {
     const diffs = computeBlockDiffs(parsedBefore.blocks, parsedAfter.blocks, "canvas", Date.now());

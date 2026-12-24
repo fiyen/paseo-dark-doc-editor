@@ -9,7 +9,7 @@ import {
 } from "node:http";
 import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import net from "node:net";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { isChineseLocale, toOnlyOfficeLang } from "../shared/i18n";
@@ -17,6 +17,7 @@ import type { EditorSettings } from "../shared/settings";
 import {
   type DocBlock,
   type DocExt,
+  getImageMimeType,
   getOnlyOfficeDocumentType,
   isEditableOoxmlExt,
 } from "../shared/types";
@@ -27,6 +28,62 @@ import { makeFileVersion } from "./workspace";
 interface PageTokenEntry {
   pngPath: string;
   expiresAt: number;
+}
+
+interface HtmlPreviewSession {
+  token: string;
+  workspaceRoot: string;
+  relPath: string;
+  absPath: string;
+  version: string;
+  createdAt: number;
+}
+
+const ASSET_MIME_MAP: Record<string, string> = {
+  html: "text/html; charset=utf-8",
+  htm: "text/html; charset=utf-8",
+  css: "text/css; charset=utf-8",
+  js: "application/javascript; charset=utf-8",
+  mjs: "application/javascript; charset=utf-8",
+  json: "application/json; charset=utf-8",
+  svg: "image/svg+xml",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+  bmp: "image/bmp",
+  ico: "image/x-icon",
+  woff: "font/woff",
+  woff2: "font/woff2",
+  ttf: "font/ttf",
+  otf: "font/otf",
+  txt: "text/plain; charset=utf-8",
+  xml: "application/xml; charset=utf-8",
+  pdf: "application/pdf",
+};
+
+function getAssetContentType(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase().replace(/^\./, "");
+  return ASSET_MIME_MAP[ext] ?? "application/octet-stream";
+}
+
+function buildHtmlSelectionBridgeScript(token: string): string {
+  const safeToken = JSON.stringify(token);
+  return `\n<script data-dde-bridge="1">(function(){var T=${safeToken};function send(p){try{if(window.parent&&window.parent!==window){window.parent.postMessage(Object.assign({source:"dark-doc-editor-oo",sessionToken:T},p),"*");}}catch(e){}}window.addEventListener("load",function(){send({type:"ready"});});var timer=null;function emitSel(){try{var s=window.getSelection();if(!s||s.isCollapsed)return;var txt=String(s.toString()||"").trim();if(!txt)return;var n=s.anchorNode;var el=n&&n.nodeType===1?n:n&&n.parentElement;while(el&&el.tagName&&!/^(H[1-6]|P|LI|TD|TH|BLOCKQUOTE|FIGCAPTION|DIV|SECTION|ARTICLE)$/i.test(el.tagName)){el=el.parentElement;}var para=(el&&el.innerText?el.innerText:txt).trim().slice(0,1200);send({type:"selection-sync",selectedText:txt.slice(0,800),paragraphText:para||txt});}catch(e){}}document.addEventListener("mouseup",function(){clearTimeout(timer);timer=setTimeout(emitSel,60);});document.addEventListener("keyup",function(){clearTimeout(timer);timer=setTimeout(emitSel,120);});send({type:"ready"});})();</script>\n`;
+}
+
+function injectHtmlBridge(html: string, token: string): string {
+  const script = buildHtmlSelectionBridgeScript(token);
+  const bodyClose = html.search(/<\/body\s*>/i);
+  if (bodyClose >= 0) {
+    return html.slice(0, bodyClose) + script + html.slice(bodyClose);
+  }
+  const htmlClose = html.search(/<\/html\s*>/i);
+  if (htmlClose >= 0) {
+    return html.slice(0, htmlClose) + script + html.slice(htmlClose);
+  }
+  return html + script;
 }
 
 interface OnlyOfficeSession {
@@ -208,6 +265,7 @@ export class LocalBridgeServer {
   private pageTokens = new Map<string, PageTokenEntry>();
   private pageTokenByPath = new Map<string, string>();
   private ooSessions = new Map<string, OnlyOfficeSession>();
+  private htmlSessions = new Map<string, HtmlPreviewSession>();
   private ooEventStreams = new Map<string, Set<ServerResponse>>();
   private latestSessionKeyByPath = new Map<string, string>();
   private lastSavedByPath = new Map<string, { version: string; sessionKey: string; at: number }>();
@@ -412,6 +470,37 @@ export class LocalBridgeServer {
     };
   }
 
+  createHtmlPreviewSession(input: {
+    workspaceRoot: string;
+    relPath: string;
+    absPath: string;
+    version: string;
+  }): { previewUrl: string; previewPath: string; token: string } {
+    const token = randomBytes(20).toString("hex");
+    this.htmlSessions.set(token, {
+      token,
+      workspaceRoot: input.workspaceRoot,
+      relPath: input.relPath,
+      absPath: input.absPath,
+      version: input.version,
+      createdAt: Date.now(),
+    });
+    if (this.htmlSessions.size > 120) {
+      const oldest = this.htmlSessions.keys().next().value;
+      if (oldest) this.htmlSessions.delete(oldest);
+    }
+    const encodedRel = input.relPath
+      .split("/")
+      .map((seg) => encodeURIComponent(seg))
+      .join("/");
+    const previewPath = `/__dde__/html/${token}/${encodedRel}`;
+    return {
+      previewUrl: `${this.getLocalOrigin()}${previewPath}`,
+      previewPath,
+      token,
+    };
+  }
+
   async close(): Promise<void> {
     if (!this.server) return;
     for (const set of this.ooEventStreams.values()) {
@@ -461,12 +550,69 @@ export class LocalBridgeServer {
           return;
         }
         const bytes = await readFile(entry.pngPath);
+        const contentType = getImageMimeType(path.extname(entry.pngPath));
         res.writeHead(200, {
-          "Content-Type": "image/png",
+          "Content-Type": contentType,
           "Cache-Control": "private, max-age=3600",
           "Content-Length": String(bytes.length),
         });
         res.end(bytes);
+        return;
+      }
+
+      if (pathname.startsWith("/__dde__/html/")) {
+        const rest = pathname.slice("/__dde__/html/".length);
+        const slashIdx = rest.indexOf("/");
+        const token = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+        const encodedRel = slashIdx >= 0 ? rest.slice(slashIdx + 1) : "";
+        const session = this.htmlSessions.get(token);
+        if (!session) {
+          res.writeHead(404);
+          res.end("HTML preview session not found");
+          return;
+        }
+        try {
+          const decodedRel = encodedRel
+            ? encodedRel
+                .split("/")
+                .map((seg) => decodeURIComponent(seg))
+                .join("/")
+            : session.relPath;
+          const realRoot = await realpath(session.workspaceRoot);
+          const candidate = path.resolve(realRoot, decodedRel);
+          if (candidate !== realRoot && !candidate.startsWith(realRoot + path.sep)) {
+            res.writeHead(403);
+            res.end("Forbidden");
+            return;
+          }
+          const realTarget = await realpath(candidate);
+          if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+            res.writeHead(403);
+            res.end("Forbidden");
+            return;
+          }
+          const rawBytes = await readFile(realTarget);
+          const contentType = getAssetContentType(realTarget);
+          if (realTarget === session.absPath) {
+            const injected = Buffer.from(injectHtmlBridge(rawBytes.toString("utf8"), token), "utf8");
+            res.writeHead(200, {
+              "Content-Type": "text/html; charset=utf-8",
+              "Cache-Control": "no-store",
+              "Content-Length": String(injected.length),
+            });
+            res.end(injected);
+          } else {
+            res.writeHead(200, {
+              "Content-Type": contentType,
+              "Cache-Control": "private, max-age=60",
+              "Content-Length": String(rawBytes.length),
+            });
+            res.end(rawBytes);
+          }
+        } catch {
+          res.writeHead(404);
+          res.end("Not found");
+        }
         return;
       }
 

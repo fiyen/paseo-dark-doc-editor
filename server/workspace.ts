@@ -1,7 +1,13 @@
 import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import { DOC_EXTENSIONS, type DocExt } from "../shared/types";
+import {
+  DOC_EXTENSIONS,
+  type DocExt,
+  isHtmlExt,
+  isImageExt,
+  isSlideExt,
+} from "../shared/types";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -22,6 +28,8 @@ const SKIP_DIRS = new Set([
   ".paseo-doc-editor",
   ".next",
   ".nuxt",
+  ".cache",
+  "__MACOSX",
 ]);
 
 const EXT_SET = new Set<string>(DOC_EXTENSIONS);
@@ -119,11 +127,24 @@ export interface ScannedDoc {
   version: string;
 }
 
-export async function scanWorkspaceDocs(root: string, maxFiles = 300): Promise<ScannedDoc[]> {
+export interface ScanDocsOptions {
+  maxFiles?: number;
+  maxImages?: number;
+}
+
+export async function scanWorkspaceDocs(
+  root: string,
+  maxOrOpts: number | ScanDocsOptions = 360,
+): Promise<ScannedDoc[]> {
+  const maxFiles = typeof maxOrOpts === "number" ? maxOrOpts : (maxOrOpts.maxFiles ?? 360);
+  const maxImages = typeof maxOrOpts === "number" ? 120 : (maxOrOpts.maxImages ?? 120);
   const results: ScannedDoc[] = [];
   const realRoot = await realpath(root).catch(() => root);
-  // Scan generously before sorting by mtimeMs so newly modified PPT/Word files in later folders are never dropped.
-  const maxScan = Math.max(maxFiles * 6, 2000);
+  // Scan generously before sorting by mtimeMs so newly modified Word/PPT/HTML/image files are never dropped,
+  // while capping image entries separately so large image/frame folders never crowd out documents.
+  const maxScan = Math.max(maxFiles * 10, 4000);
+  const maxImageScan = Math.max(maxImages * 12, 1800);
+  let scannedImages = 0;
 
   async function walk(dir: string, depth: number): Promise<void> {
     if (depth > 10 || results.length >= maxScan) return;
@@ -157,6 +178,10 @@ export async function scanWorkspaceDocs(root: string, maxFiles = 300): Promise<S
       }
       const ext = getDocExt(entry.name);
       if (!ext) continue;
+      if (isImageExt(ext)) {
+        if (scannedImages >= maxImageScan) continue;
+        scannedImages += 1;
+      }
       try {
         const st = await stat(full);
         const relPath = path.relative(realRoot, full).split(path.sep).join("/");
@@ -178,6 +203,32 @@ export async function scanWorkspaceDocs(root: string, maxFiles = 300): Promise<S
   }
 
   await walk(realRoot, 0);
-  results.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return results.length > maxFiles ? results.slice(0, maxFiles) : results;
+
+  // Category-balanced retention: sort each format bucket by mtimeMs desc so thousands of images
+  // never push out Word, PPT, or HTML files from the workspace list.
+  const wordDocs: ScannedDoc[] = [];
+  const pptDocs: ScannedDoc[] = [];
+  const htmlDocs: ScannedDoc[] = [];
+  const imageDocs: ScannedDoc[] = [];
+  for (const item of results) {
+    if (isSlideExt(item.ext)) pptDocs.push(item);
+    else if (isHtmlExt(item.ext)) htmlDocs.push(item);
+    else if (isImageExt(item.ext)) imageDocs.push(item);
+    else wordDocs.push(item);
+  }
+
+  const byMtimeDesc = (a: ScannedDoc, b: ScannedDoc) => b.mtimeMs - a.mtimeMs;
+  wordDocs.sort(byMtimeDesc);
+  pptDocs.sort(byMtimeDesc);
+  htmlDocs.sort(byMtimeDesc);
+  imageDocs.sort(byMtimeDesc);
+
+  const balanced = [
+    ...wordDocs.slice(0, 150),
+    ...pptDocs.slice(0, 100),
+    ...htmlDocs.slice(0, 100),
+    ...imageDocs.slice(0, maxImages),
+  ];
+  balanced.sort(byMtimeDesc);
+  return balanced.length > maxFiles ? balanced.slice(0, maxFiles) : balanced;
 }

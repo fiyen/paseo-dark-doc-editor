@@ -53,9 +53,14 @@ import {
   type DocSummary,
   type RenderedPage,
   getConvertTargetExt,
+  getImageMimeType,
   getOnlyOfficeDocumentType,
   isAiNativeComment,
+  isEditableBlocksExt,
   isEditableOoxmlExt,
+  isHtmlExt,
+  isImageExt,
+  isOfficeExt,
   isSlideExt,
   sanitizeUploadFileName,
   stripAiCommentPrefix,
@@ -64,6 +69,7 @@ import { sendMessageToAgent } from "../client/agents";
 import { computeNonEmptyTransition } from "../shared/ime-input";
 import { LocalBridgeServer, signJwtHs256 } from "../server/bridge";
 import { extractPptxFontNames } from "../server/fonts";
+import { parseImageDimensionsFromBuffer, readImageDimensions } from "../server/image-meta";
 import {
   computeBlockDiffs,
   inspectOoxmlBadges,
@@ -1408,8 +1414,8 @@ describe("Dark Doc Editor core engine", () => {
     expect(matchesDocCategory({ ext: "pptx" }, "word")).toBe(false);
     expect(matchesDocCategory({ ext: "docx" }, "word")).toBe(true);
     expect(matchesDocCategory({ ext: "docx" }, "ppt")).toBe(false);
-    expect(formatDocTypeBadge("pptx")).toEqual({ label: "PPTX", isSlide: true });
-    expect(formatDocTypeBadge("docx")).toEqual({ label: "DOCX", isSlide: false });
+    expect(formatDocTypeBadge("pptx")).toEqual({ label: "PPTX", isSlide: true, kind: "ppt" });
+    expect(formatDocTypeBadge("docx")).toEqual({ label: "DOCX", isSlide: false, kind: "word" });
 
     // 4. Lightweight OOXML badge inspection & cached workspace summary listing for mixed DOCX + PPTX
     clearOoxmlBadgeCache();
@@ -1454,4 +1460,156 @@ describe("Dark Doc Editor core engine", () => {
     const cachedFastList = await listWorkspaceDocSummaries(tmpWs, { fastMode: true });
     expect(cachedFastList.documents.find((d) => d.ext === "pptx")?.nativeComments).toBe(1);
   });
+
+  it("supports HTML live preview, lossless HTML block patching, native image dimensions/serving, and balanced scanning", async () => {
+    // 1. Extension helpers and 5-way category filters
+    expect(isHtmlExt("html")).toBe(true);
+    expect(isHtmlExt("htm")).toBe(true);
+    expect(isHtmlExt("docx")).toBe(false);
+    expect(isImageExt("png")).toBe(true);
+    expect(isImageExt("jpg")).toBe(true);
+    expect(isImageExt("webp")).toBe(true);
+    expect(isImageExt("svg")).toBe(true);
+    expect(isImageExt("pptx")).toBe(false);
+    expect(isOfficeExt("docx")).toBe(true);
+    expect(isOfficeExt("pptx")).toBe(true);
+    expect(isOfficeExt("html")).toBe(false);
+    expect(isOfficeExt("png")).toBe(false);
+    expect(isEditableBlocksExt("html")).toBe(true);
+    expect(isEditableBlocksExt("png")).toBe(false);
+    expect(getImageMimeType("jpg")).toBe("image/jpeg");
+    expect(getImageMimeType("svg")).toBe("image/svg+xml");
+    expect(matchesDocCategory({ ext: "html" }, "html")).toBe(true);
+    expect(matchesDocCategory({ ext: "png" }, "image")).toBe(true);
+    expect(formatDocTypeBadge("html")).toEqual({ label: "HTML", isSlide: false, kind: "html" });
+    expect(formatDocTypeBadge("svg")).toEqual({ label: "SVG", isSlide: false, kind: "image" });
+
+    // 2. Binary image dimension readers (PNG IHDR + SVG viewBox)
+    const pngHeader = Buffer.alloc(24);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(pngHeader, 0);
+    pngHeader.writeUInt32BE(1920, 16);
+    pngHeader.writeUInt32BE(1080, 20);
+    expect(parseImageDimensionsFromBuffer(pngHeader, "png")).toEqual({ width: 1920, height: 1080 });
+
+    const svgText = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 450"><rect width="800" height="450" fill="#1e293b"/></svg>`;
+    expect(parseImageDimensionsFromBuffer(Buffer.from(svgText, "utf8"), "svg")).toEqual({ width: 800, height: 450 });
+
+    // 3. Lossless HTML parsing & patching preserving styles, scripts, and inline SVG
+    const sampleHtml = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <title>Roadmap Overview</title>
+  <style>.hero { color: #0f172a; }</style>
+</head>
+<body>
+  <h1 class="hero" data-id="t1">Technical Roadmap V1</h1>
+  <p class="lead">Baseline architecture summary for review.</p>
+  <table><tr><th>Metric</th><td>5.69 mm</td></tr></table>
+  <div class="badge">Live Metric Card</div>
+  <svg width="20" height="20"><circle cx="10" cy="10" r="8"/></svg>
+  <script>window.__BOOT__ = { keepMe: true };</script>
+</body>
+</html>`;
+
+    const parsedHtml = await parseOoxmlBuffer("html", Buffer.from(sampleHtml, "utf8"));
+    const h1Block = parsedHtml.blocks.find((b) => b.text === "Technical Roadmap V1");
+    const tdBlock = parsedHtml.blocks.find((b) => b.text === "5.69 mm");
+    expect(h1Block?.kind).toBe("heading");
+    expect(h1Block?.level).toBe(1);
+    expect(tdBlock?.kind).toBe("table_cell");
+    expect(parsedHtml.blocks.some((b) => b.text.includes("__BOOT__"))).toBe(false);
+
+    const { buffer: patchedHtmlBuf, applied } = await patchOoxmlBuffer("html", Buffer.from(sampleHtml, "utf8"), [
+      { blockId: h1Block!.id, newText: "Technical Roadmap V2" },
+      { blockId: tdBlock!.id, newText: "3.77 mm" },
+    ]);
+    expect(applied).toHaveLength(2);
+    const patchedHtml = patchedHtmlBuf.toString("utf8");
+    expect(patchedHtml).toContain('<h1 class="hero" data-id="t1">Technical Roadmap V2</h1>');
+    expect(patchedHtml).toContain("<td>3.77 mm</td>");
+    expect(patchedHtml).toContain("window.__BOOT__ = { keepMe: true };");
+    expect(patchedHtml).toContain('<circle cx="10" cy="10" r="8"/>');
+
+    // 4. End-to-end workspace: HTML live preview bridge + asset serving + image instant render + Chrome HTML render + balanced listing
+    const tmpWs = await mkdtemp(path.join(os.tmpdir(), "dde-html-img-"));
+    const htmlPath = path.join(tmpWs, "report.html");
+    const svgPath = path.join(tmpWs, "diagram.svg");
+    const pngPath = path.join(tmpWs, "chart.png");
+    await writeFile(htmlPath, patchedHtmlBuf);
+    await writeFile(svgPath, svgText, "utf8");
+    await writeFile(pngPath, pngHeader);
+
+    // Instant native image render (zero subprocesses)
+    const imgRender = await renderDocumentPages(pngPath, "1:24", 120, []);
+    expect(imgRender.pages).toHaveLength(1);
+    expect(imgRender.pages[0]).toMatchObject({ page: 1, width: 1920, height: 1080, pngPath });
+    expect(await readImageDimensions(svgPath, "svg")).toEqual({ width: 800, height: 450 });
+
+    // Chrome/LibreOffice HTML paginated render
+    const htmlSt = await stat(htmlPath);
+    const htmlRender = await renderDocumentPages(htmlPath, `${htmlSt.mtimeMs}:${htmlSt.size}`, 110, parsedHtml.blocks);
+    expect(htmlRender.pages.length).toBeGreaterThanOrEqual(1);
+    expect((await stat(htmlRender.pages[0]!.pngPath)).size).toBeGreaterThan(500);
+
+    // Bridge serves Live HTML with selection script + local relative assets
+    const bridge = new LocalBridgeServer(async () => DEFAULT_SETTINGS);
+    try {
+      await bridge.ensureStarted();
+      const sess = bridge.createHtmlPreviewSession({
+        workspaceRoot: tmpWs,
+        relPath: "report.html",
+        absPath: htmlPath,
+        version: `${htmlSt.mtimeMs}:${htmlSt.size}`,
+      });
+      const resHtml = await fetch(sess.previewUrl);
+      expect(resHtml.status).toBe(200);
+      const servedHtml = await resHtml.text();
+      expect(servedHtml).toContain("Technical Roadmap V2");
+      expect(servedHtml).toContain("data-dde-bridge=");
+
+      const assetUrl = sess.previewUrl.replace(/report\.html$/, "diagram.svg");
+      const resAsset = await fetch(assetUrl);
+      expect(resAsset.status).toBe(200);
+      expect(resAsset.headers.get("content-type")).toContain("image/svg+xml");
+
+      const imgTokenUrl = bridge.registerPageImage(svgPath);
+      const resPageSvg = await fetch(imgTokenUrl);
+      expect(resPageSvg.status).toBe(200);
+      expect(resPageSvg.headers.get("content-type")).toContain("image/svg+xml");
+    } finally {
+      await bridge.close();
+    }
+
+    // 5. Image annotation feedback prompt carries exact normalized coordinates
+    const imgPrompt = buildAgentFeedbackPrompt({
+      relPath: "figures/chart.png",
+      annotations: [
+        {
+          id: "ann-img-1",
+          number: 1,
+          status: "open",
+          page: 1,
+          x: 0.34,
+          y: 0.62,
+          w: 0.2,
+          h: 0.15,
+          blockId: null,
+          quote: "",
+          body: "把这里的箭头对齐",
+          createdAt: Date.now(),
+        },
+      ],
+      nativeComments: [],
+      trackedChanges: [],
+      userEdits: [],
+      locale: "zh-CN",
+    });
+    expect(imgPrompt).toContain("坐标 (34%, 62%)");
+    expect(imgPrompt).toContain("框选区域 20%×15%");
+
+    // 6. Workspace listing returns HTML and images together without errors
+    const mixed = await listWorkspaceDocSummaries(tmpWs, { fastMode: true });
+    expect(mixed.documents.map((d) => d.ext).sort()).toEqual(["html", "png", "svg"]);
+  }, 45_000);
 });
