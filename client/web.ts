@@ -56,6 +56,7 @@ import {
   matchRegionToNativeElements,
   projectAnnotationOnPage,
   resolveAnnotationPage,
+  sortAnnotationsForDisplay,
   stripAiCommentPrefix,
 } from "../shared/types";
 import { extractOriginHost, normalizeOrigin, probeFastestBridgeOrigin } from "../shared/bridge-probe";
@@ -1751,6 +1752,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   let extraInstruction = "";
   let outlineFilter = "";
   let highlightedAnnId: string | null = null;
+  const popoverDraftCache = new Map<string, string>();
   let showResolvedPins = false;
   let showResolvedCards = true;
   let nativeSectionExpanded = false;
@@ -4405,8 +4407,22 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     pop.style.left = `${Math.round(leftPx)}px`;
     pop.style.top = `${Math.round(topPx)}px`;
 
+    const draftKey = input.existing
+      ? `edit::${selectedRelPath ?? ""}::${input.existing.id}`
+      : `new::${selectedRelPath ?? ""}`;
+    const cachedDraft = popoverDraftCache.get(draftKey);
+    const initialBody = cachedDraft !== undefined ? cachedDraft : input.existing?.body ?? "";
+    const restoredDraft =
+      cachedDraft !== undefined &&
+      cachedDraft.trim().length > 0 &&
+      (!input.existing || cachedDraft !== input.existing.body);
+
     const head = el("div", "dde-popover-head");
-    head.appendChild(
+    const titleWrap = el("span", undefined);
+    titleWrap.style.display = "inline-flex";
+    titleWrap.style.alignItems = "center";
+    titleWrap.style.gap = "6px";
+    titleWrap.appendChild(
       el(
         "span",
         undefined,
@@ -4418,9 +4434,33 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
             }),
       ),
     );
+    if (restoredDraft) {
+      titleWrap.appendChild(el("span", "dde-pill open", t("mobile.draftBadge")));
+    }
+    head.appendChild(titleWrap);
+
+    const headRight = el("div", undefined);
+    headRight.style.display = "inline-flex";
+    headRight.style.alignItems = "center";
+    headRight.style.gap = "4px";
+    if (restoredDraft) {
+      const resetDraftBtn = el(
+        "button",
+        "dde-btn subtle",
+        input.existing ? t("mobile.restoreOriginalBtn") : t("common.clear"),
+      );
+      resetDraftBtn.addEventListener("click", () => {
+        popoverDraftCache.delete(draftKey);
+        textarea.value = input.existing?.body ?? "";
+        resetDraftBtn.remove();
+        textarea.focus();
+      });
+      headRight.appendChild(resetDraftBtn);
+    }
     const closeX = el("button", "dde-btn", "✕");
     closeX.addEventListener("click", closePopover);
-    head.appendChild(closeX);
+    headRight.appendChild(closeX);
+    head.appendChild(headRight);
     pop.appendChild(head);
 
     if (input.quote.trim()) {
@@ -4429,8 +4469,19 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
 
     const textarea = el("textarea", "dde-textarea");
     textarea.placeholder = t("web.popoverPlaceholder");
-    textarea.value = input.existing?.body ?? "";
+    textarea.value = initialBody;
     textarea.style.minHeight = "68px";
+    textarea.addEventListener("input", () => {
+      const val = textarea.value;
+      if (input.existing) {
+        if (val.trim().length > 0 && val !== input.existing.body) popoverDraftCache.set(draftKey, val);
+        else popoverDraftCache.delete(draftKey);
+      } else if (val.trim().length > 0) {
+        popoverDraftCache.set(draftKey, val);
+      } else {
+        popoverDraftCache.delete(draftKey);
+      }
+    });
     pop.appendChild(textarea);
 
     const actions = el("div", "dde-modal-actions");
@@ -4445,6 +4496,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       toChatBtn.title = t("web.popoverToChatTitle");
       toChatBtn.addEventListener("click", () => {
         const draftBody = textarea.value.trim();
+        popoverDraftCache.delete(draftKey);
         const block = input.blockId ? detail?.blocks.find((b) => b.id === input.blockId) ?? null : null;
         const targetRects: HighlightRect[] =
           input.w && input.h
@@ -4471,13 +4523,16 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     }
 
     const saveBtn = el("button", "dde-btn primary", input.existing ? t("common.update") : t("web.saveNoteBtn"));
-    const doSave = async () => {
+    const doSave = async (reopen?: boolean) => {
       const body = textarea.value.trim();
       if (!body || !selectedRelPath) return;
       saveBtn.disabled = true;
       try {
         if (input.existing) {
-          const updated = await options.api.updateAnnotation(selectedRelPath, input.existing.id, { body });
+          const updated = await options.api.updateAnnotation(selectedRelPath, input.existing.id, {
+            body,
+            ...(reopen ? { status: "open" as const } : {}),
+          });
           if (detail) {
             detail.annotations = detail.annotations.map((a) => (a.id === updated.id ? updated : a));
           }
@@ -4496,6 +4551,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           // Clear single-paragraph lock so the batch queue count ("发给 Agent N") is immediately visible
           clearSelectedTarget({ clearLocated: false });
         }
+        popoverDraftCache.delete(draftKey);
         closePopover();
         refreshAnnotationUi();
         if (selectedRelPath) {
@@ -4511,12 +4567,21 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         saveBtn.disabled = false;
       }
     };
-    saveBtn.addEventListener("click", () => void doSave());
+    if (input.existing && input.existing.status !== "open") {
+      const reopenBtn = el(
+        "button",
+        "dde-btn",
+        input.existing.status === "resolved" ? t("mobile.saveAndReopenBtn") : t("mobile.saveAndQueueBtn"),
+      );
+      reopenBtn.addEventListener("click", () => void doSave(true));
+      btnGroup.appendChild(reopenBtn);
+    }
+    saveBtn.addEventListener("click", () => void doSave(false));
 
     textarea.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
-        void doSave();
+        void doSave(false);
       } else if (e.key === "Escape") {
         e.preventDefault();
         closePopover();
@@ -6101,8 +6166,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   function renderNotesTab(container: MinimalElement): void {
     if (!detail) return;
     const { annotations, nativeComments, trackedChanges } = detail;
-    const resolvedAnns = annotations.filter((a) => a.status === "resolved");
-    const openAnns = annotations.filter((a) => a.status !== "resolved");
+    const sortedAnns = sortAnnotationsForDisplay(annotations);
+    const resolvedAnns = sortedAnns.filter((a) => a.status === "resolved");
+    const openAnns = sortedAnns.filter((a) => a.status !== "resolved");
 
     if (resolvedAnns.length > 0) {
       const bar = el("div", undefined);

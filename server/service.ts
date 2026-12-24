@@ -359,7 +359,7 @@ export async function getDocumentVersionInfo(
   const openAnnotations = state.annotations.filter(isAnnotationOpen).length;
   const sentAnnotations = state.annotations.filter((a) => a.status === "sent").length;
   const annStamp = state.annotations.reduce(
-    (mx, a) => Math.max(mx, a.resolvedAt ?? 0, a.sentAt ?? 0, a.createdAt ?? 0),
+    (mx, a) => Math.max(mx, a.updatedAt ?? 0, a.resolvedAt ?? 0, a.sentAt ?? 0, a.createdAt ?? 0),
     0,
   );
   const pendingUserEdits = state.userEdits.filter((e) => !e.acknowledged).length;

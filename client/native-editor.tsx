@@ -74,6 +74,7 @@ import {
   matchRegionToNativeElements,
   projectAnnotationOnPage,
   resolveAnnotationPage,
+  sortAnnotationsForDisplay,
 } from "../shared/types";
 import {
   buildMobilePageFrameHtml,
@@ -115,6 +116,12 @@ type MobileComposerMode = "edit" | "ask";
 
 const ASK_BLUE = "#2563eb";
 const HIT_SLOP = 4;
+
+// Persistent in-session draft caches so dismissing/exiting input without saving never loses typed text.
+const mobilePinDraftCache = new Map<string, string>();
+const mobileAnnEditDraftCache = new Map<string, string>();
+const mobileComposeDraftCache = new Map<string, string>();
+const mobileBlockEditDraftCache = new Map<string, string>();
 
 function isRenderableComponent(value: unknown): boolean {
   return (
@@ -164,6 +171,11 @@ export function NativeDocEditor({
   const selectedPathRef = useRef<string | null>(initialRelPath);
   selectedPathRef.current = selectedPath;
   const [detail, setDetail] = useState<DocumentDetail | null>(null);
+  const detailRef = useRef<DocumentDetail | null>(null);
+  detailRef.current = detail;
+  const docDraftKey = `${workspaceId}::${selectedPath ?? ""}`;
+  const docDraftKeyRef = useRef(docDraftKey);
+  docDraftKeyRef.current = docDraftKey;
   const [liveHtmlDoc, setLiveHtmlDoc] = useState<{
     relPath: string;
     version: string;
@@ -255,8 +267,11 @@ export function NativeDocEditor({
     setEditingBlockDraft((prev) => ({ text, seq: prev.seq + 1 }));
   }, []);
 
-  // Draft pin modal (文档 pages view)
-  const [draftPin, setDraftPin] = useState<{
+  const [draftCacheTick, setDraftCacheTick] = useState(0);
+  const bumpDraftCacheTick = useCallback(() => setDraftCacheTick((n) => n + 1), []);
+
+  // Draft pin sheet (文档 pages view)
+  type DraftPinState = {
     page: number;
     x: number;
     y: number;
@@ -272,16 +287,65 @@ export function NativeDocEditor({
     htmlHash?: string;
     htmlPageSig?: string;
     scrollRatio?: number;
-  } | null>(null);
+  };
+  const [draftPin, setDraftPin] = useState<DraftPinState | null>(null);
   const [draftPinDraft, setDraftPinDraft] = useState({ text: "", seq: 0 });
   const draftPinBodyRef = useRef("");
   const [draftPinHasText, setDraftPinHasText] = useState(false);
+  const [draftPinRestored, setDraftPinRestored] = useState(false);
 
   const resetDraftPinBody = useCallback((text: string) => {
     draftPinBodyRef.current = text;
     setDraftPinHasText(text.trim().length > 0);
     setDraftPinDraft((prev) => ({ text, seq: prev.seq + 1 }));
   }, []);
+
+  const savePinDraftToCache = useCallback((text: string) => {
+    const key = docDraftKeyRef.current;
+    if (!key) return;
+    if (text.trim().length > 0) {
+      mobilePinDraftCache.set(key, text);
+    } else {
+      mobilePinDraftCache.delete(key);
+    }
+  }, []);
+
+  const openDraftPin = useCallback(
+    (pin: DraftPinState) => {
+      const key = docDraftKeyRef.current;
+      const cached = key ? mobilePinDraftCache.get(key) ?? "" : "";
+      setDraftPin(pin);
+      setDraftPinRestored(cached.trim().length > 0);
+      resetDraftPinBody(cached);
+    },
+    [resetDraftPinBody],
+  );
+
+  // Edit existing annotation sheet (标记 tab & direct pin tap)
+  const [editingAnnotation, setEditingAnnotation] = useState<Annotation | null>(null);
+  const [editAnnDraft, setEditAnnDraft] = useState({ text: "", seq: 0 });
+  const editAnnBodyRef = useRef("");
+  const [editAnnHasText, setEditAnnHasText] = useState(false);
+  const [editAnnRestored, setEditAnnRestored] = useState(false);
+  const [savingEditAnn, setSavingEditAnn] = useState(false);
+
+  const resetEditAnnBody = useCallback((text: string) => {
+    editAnnBodyRef.current = text;
+    setEditAnnHasText(text.trim().length > 0);
+    setEditAnnDraft((prev) => ({ text, seq: prev.seq + 1 }));
+  }, []);
+
+  const openEditAnnotation = useCallback(
+    (ann: Annotation) => {
+      const key = `${docDraftKeyRef.current}::${ann.id}`;
+      const cached = mobileAnnEditDraftCache.get(key);
+      const initial = cached !== undefined ? cached : ann.body;
+      setEditingAnnotation(ann);
+      setEditAnnRestored(cached !== undefined && cached !== ann.body);
+      resetEditAnnBody(initial);
+    },
+    [resetEditAnnBody],
+  );
 
   // Direct tap-to-select, native long-press free selection, or visual region box selection
   const [pageSelection, setPageSelection] = useState<{
@@ -357,11 +421,37 @@ export function NativeDocEditor({
   const [extraInstructionHasText, setExtraInstructionHasText] = useState(false);
   const [sending, setSending] = useState(false);
 
-  const resetExtraInstruction = useCallback((text: string) => {
+  const resetExtraInstruction = useCallback((text: string, opts?: { preserveCache?: boolean }) => {
     extraInstructionRef.current = text;
     setExtraInstructionHasText(text.trim().length > 0);
     setExtraInstructionDraft((prev) => ({ text, seq: prev.seq + 1 }));
+    if (!opts?.preserveCache) {
+      const key = docDraftKeyRef.current;
+      if (key) {
+        if (text.trim().length > 0) mobileComposeDraftCache.set(key, text);
+        else mobileComposeDraftCache.delete(key);
+      }
+    }
   }, []);
+
+  const saveComposeDraftToCache = useCallback((text: string) => {
+    const key = docDraftKeyRef.current;
+    if (!key) return;
+    if (text.trim().length > 0) mobileComposeDraftCache.set(key, text);
+    else mobileComposeDraftCache.delete(key);
+  }, []);
+
+  const openInlineDocCompose = useCallback(
+    (mode: MobileComposerMode) => {
+      const key = docDraftKeyRef.current;
+      const cached = extraInstructionRef.current || (key ? mobileComposeDraftCache.get(key) ?? "" : "");
+      resetExtraInstruction(cached, { preserveCache: true });
+      setComposerMode(mode);
+      setInlineDocCompose(mode);
+      setRecentSentBanner(null);
+    },
+    [resetExtraInstruction],
+  );
 
   const mobileComposerSelector = useMemo(
     () => (selectedAgentId ? { agentId: selectedAgentId } : { focused: true as const }),
@@ -859,7 +949,11 @@ export function NativeDocEditor({
     setHasCropBox(false);
     setRedrawHintVisible(false);
     setPinMode(false);
-  }, [selectedPath]);
+    setDraftPin(null);
+    setEditingAnnotation(null);
+    const cachedCompose = mobileComposeDraftCache.get(`${workspaceId}::${selectedPath ?? ""}`) ?? "";
+    resetExtraInstruction(cachedCompose, { preserveCache: true });
+  }, [workspaceId, selectedPath, resetExtraInstruction]);
 
   useEffect(() => {
     if (!redrawHintVisible) return;
@@ -1054,14 +1148,13 @@ export function NativeDocEditor({
 
       if (pinMode) {
         const block = hit?.blockId ? detail.blocks.find((b) => b.id === hit.blockId) : null;
-        setDraftPin({
+        openDraftPin({
           page: currentPage,
           x: pt.nx,
           y: pt.ny,
           blockId: hit?.blockId ?? null,
           quote: block?.text || hit?.box.text || "",
         });
-        resetDraftPinBody("");
         return;
       }
 
@@ -1347,7 +1440,12 @@ export function NativeDocEditor({
         return;
       }
       if (ev.type === "pin-tap") {
-        setTab("feedback");
+        const tapped = ev.id ? detailRef.current?.annotations.find((a) => a.id === ev.id) : null;
+        if (tapped) {
+          openEditAnnotation(tapped);
+        } else {
+          setTab("feedback");
+        }
         return;
       }
       if (ev.type === "comment-tap") {
@@ -1367,14 +1465,13 @@ export function NativeDocEditor({
         const hit = pageMeta ? hitTestPageBoxes(pageMeta.boxes, ev.nx, ev.ny) : null;
         const bid = ev.blockId ?? hit?.blockId ?? null;
         const block = bid ? detail?.blocks.find((b) => b.id === bid) : null;
-        setDraftPin({
+        openDraftPin({
           page: targetPage,
           x: ev.nx,
           y: ev.ny,
           blockId: bid,
           quote: block?.text || hit?.box.text || "",
         });
-        resetDraftPinBody("");
         return;
       }
       if (ev.type === "free-selection") {
@@ -1580,7 +1677,12 @@ export function NativeDocEditor({
         return;
       }
       if (ev.type === "pin-tap") {
-        setTab("feedback");
+        const tapped = ev.id ? detailRef.current?.annotations.find((a) => a.id === ev.id) : null;
+        if (tapped) {
+          openEditAnnotation(tapped);
+        } else {
+          setTab("feedback");
+        }
         return;
       }
       if (ev.type === "position-change") {
@@ -1904,7 +2006,9 @@ export function NativeDocEditor({
         body: cleanBody,
       });
       setDetail((prev) => (prev ? { ...prev, annotations: [...prev.annotations, res.annotation] } : prev));
+      mobilePinDraftCache.delete(docDraftKeyRef.current);
       setDraftPin(null);
+      setDraftPinRestored(false);
       resetDraftPinBody("");
       setPinMode(false);
       setBoxMode(false);
@@ -1922,6 +2026,71 @@ export function NativeDocEditor({
     }
   };
 
+  const dismissDraftPin = useCallback(() => {
+    const curText = draftPinBodyRef.current;
+    savePinDraftToCache(curText);
+    setDraftPin(null);
+    if (curText.trim().length > 0) {
+      notify(t("mobile.draftSavedToast"), "info");
+    }
+  }, [notify, savePinDraftToCache, t]);
+
+  const dismissEditAnnotation = useCallback(() => {
+    if (editingAnnotation) {
+      const key = `${docDraftKeyRef.current}::${editingAnnotation.id}`;
+      const curText = editAnnBodyRef.current;
+      if (curText.trim().length > 0 && curText !== editingAnnotation.body) {
+        mobileAnnEditDraftCache.set(key, curText);
+        bumpDraftCacheTick();
+        notify(t("mobile.draftSavedToast"), "info");
+      } else {
+        mobileAnnEditDraftCache.delete(key);
+        bumpDraftCacheTick();
+      }
+    }
+    setEditingAnnotation(null);
+  }, [bumpDraftCacheTick, editingAnnotation, notify, t]);
+
+  const handleSaveEditAnnotation = async (nextStatus?: "open") => {
+    const cleanBody = editAnnBodyRef.current.trim();
+    if (!selectedPath || !editingAnnotation || !cleanBody || savingEditAnn) return;
+    setSavingEditAnn(true);
+    try {
+      const updated = await callUpdateAnn({
+        workspaceId,
+        relPath: selectedPath,
+        id: editingAnnotation.id,
+        body: cleanBody,
+        ...(nextStatus ? { status: nextStatus } : {}),
+      });
+      const key = `${docDraftKeyRef.current}::${editingAnnotation.id}`;
+      mobileAnnEditDraftCache.delete(key);
+      bumpDraftCacheTick();
+      setDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              annotations: prev.annotations.map((a) =>
+                a.id === updated.annotation.id ? updated.annotation : a,
+              ),
+            }
+          : prev,
+      );
+      const num = updated.annotation.number;
+      setEditingAnnotation(null);
+      setEditAnnRestored(false);
+      resetEditAnnBody("");
+      notify(
+        nextStatus ? t("mobile.editNoteReopened", { num }) : t("mobile.editNoteUpdated", { num }),
+        "success",
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setSavingEditAnn(false);
+    }
+  };
+
   const handleSaveBlock = async () => {
     if (!selectedPath || !detail || !actionBlock) return;
     setSavingBlock(true);
@@ -1933,6 +2102,7 @@ export function NativeDocEditor({
         newText: editingBlockTextRef.current,
         expectedVersion: detail.version,
       });
+      mobileBlockEditDraftCache.delete(`${docDraftKeyRef.current}::${actionBlock.id}`);
       setActionBlock(null);
       setInlineEditing(false);
       notify(t("mobile.savedDocx"), "success");
@@ -2151,7 +2321,9 @@ export function NativeDocEditor({
     if (prefill) resetExtraInstruction(prefill);
     setActionBlock(null);
     setInlineEditing(false);
+    mobilePinDraftCache.delete(docDraftKeyRef.current);
     setDraftPin(null);
+    setDraftPinRestored(false);
     resetDraftPinBody("");
     setInspectComments(null);
     setQuoteTrimOpen(false);
@@ -2274,7 +2446,11 @@ export function NativeDocEditor({
   const softwareLandscapePausedForInput = Boolean(
     landscapeMode &&
       windowDims.height >= windowDims.width &&
-      (inlineDocCompose !== null || draftPin !== null || inlineEditing || quoteTrimOpen),
+      (inlineDocCompose !== null ||
+        draftPin !== null ||
+        editingAnnotation !== null ||
+        inlineEditing ||
+        quoteTrimOpen),
   );
   const isLandscapeRotated = Boolean(
     landscapeMode &&
@@ -2736,6 +2912,7 @@ export function NativeDocEditor({
                     initialValue={extraInstructionDraft.text}
                     resetKey={extraInstructionDraft.seq}
                     valueRef={extraInstructionRef}
+                    onValueChange={saveComposeDraftToCache}
                     onNonEmptyChange={setExtraInstructionHasText}
                     placeholder={
                       composerMode === "ask"
@@ -3300,6 +3477,7 @@ export function NativeDocEditor({
                       initialValue={extraInstructionDraft.text}
                       resetKey={extraInstructionDraft.seq}
                       valueRef={extraInstructionRef}
+                      onValueChange={saveComposeDraftToCache}
                       onNonEmptyChange={setExtraInstructionHasText}
                       placeholder={
                         inlineDocCompose === "ask"
@@ -3446,11 +3624,7 @@ export function NativeDocEditor({
                     </Pressable>
                   ) : null}
                   <Pressable
-                    onPress={() => {
-                      setComposerMode("ask");
-                      setInlineDocCompose("ask");
-                      setRecentSentBanner(null);
-                    }}
+                    onPress={() => openInlineDocCompose("ask")}
                     style={{
                       paddingHorizontal: 12,
                       paddingVertical: 6,
@@ -3463,11 +3637,7 @@ export function NativeDocEditor({
                     </Text>
                   </Pressable>
                   <Pressable
-                    onPress={() => {
-                      setComposerMode("edit");
-                      setInlineDocCompose("edit");
-                      setRecentSentBanner(null);
-                    }}
+                    onPress={() => openInlineDocCompose("edit")}
                     style={{
                       paddingHorizontal: 12,
                       paddingVertical: 6,
@@ -3481,7 +3651,7 @@ export function NativeDocEditor({
                   </Pressable>
                   <Pressable
                     onPress={() => {
-                      setDraftPin({
+                      openDraftPin({
                         page: pageSelection.page,
                         x: pageSelection.saveX ?? pageSelection.x,
                         y: pageSelection.saveY ?? pageSelection.y,
@@ -3498,7 +3668,6 @@ export function NativeDocEditor({
                         htmlPageSig: pageSelection.htmlPageSig,
                         scrollRatio: pageSelection.scrollRatio,
                       });
-                      resetDraftPinBody("");
                     }}
                     style={{
                       paddingHorizontal: 10,
@@ -3785,6 +3954,7 @@ export function NativeDocEditor({
                         initialValue={extraInstructionDraft.text}
                         resetKey={extraInstructionDraft.seq}
                         valueRef={extraInstructionRef}
+                        onValueChange={saveComposeDraftToCache}
                         onNonEmptyChange={setExtraInstructionHasText}
                         placeholder={
                           inlineDocCompose === "ask"
@@ -3838,11 +4008,7 @@ export function NativeDocEditor({
                 ) : (
                   <View style={{ flexDirection: "row", gap: 6 }}>
                     <Pressable
-                      onPress={() => {
-                        setComposerMode("ask");
-                        setInlineDocCompose("ask");
-                        setRecentSentBanner(null);
-                      }}
+                      onPress={() => openInlineDocCompose("ask")}
                       style={{
                         flex: 1.2,
                         paddingVertical: 9,
@@ -3856,11 +4022,7 @@ export function NativeDocEditor({
                       </Text>
                     </Pressable>
                     <Pressable
-                      onPress={() => {
-                        setComposerMode("edit");
-                        setInlineDocCompose("edit");
-                        setRecentSentBanner(null);
-                      }}
+                      onPress={() => openInlineDocCompose("edit")}
                       style={{
                         flex: 1.2,
                         paddingVertical: 9,
@@ -3898,7 +4060,7 @@ export function NativeDocEditor({
                       return (
                         <Pressable
                           onPress={() => {
-                            setDraftPin({
+                            openDraftPin({
                               page: pageSelection.page,
                               x: pageSelection.saveX ?? pageSelection.x,
                               y: pageSelection.saveY ?? pageSelection.y,
@@ -3915,7 +4077,6 @@ export function NativeDocEditor({
                               htmlPageSig: pageSelection.htmlPageSig,
                               scrollRatio: pageSelection.scrollRatio,
                             });
-                            resetDraftPinBody("");
                           }}
                           style={{
                             flex: 0.9,
@@ -4143,144 +4304,199 @@ export function NativeDocEditor({
                   {t("mobile.pageNotesEmpty")}
                 </Text>
               ) : (
-                detail.annotations.map((ann) => {
-                  const livePage = resolveAnnotationPage(ann, detail.pages) ?? ann.page;
-                  return (
-                  <View
-                    key={ann.id}
-                    style={{
-                      backgroundColor: colors.surface1,
-                      borderColor: ann.status === "resolved" ? colors.statusSuccess : colors.border,
-                      borderWidth: 1,
-                      borderRadius: 9,
-                      padding: 10,
-                      gap: 5,
-                    }}
-                  >
-                    <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 6 }}>
-                      <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
-                        #{ann.number} · {t("block.pageLabel", { page: livePage })}
-                        {ann.blockId ? ` · ${ann.blockId}` : ""}
-                      </Text>
-                      <Text
-                        style={{
-                          color:
-                            ann.status === "resolved"
-                              ? colors.statusSuccess
-                              : ann.status === "sent"
-                                ? ASK_BLUE
-                                : colors.statusWarning,
-                          fontSize: 11.5,
-                          fontWeight: "600",
-                        }}
-                      >
-                        {ann.status === "resolved"
-                          ? t("common.resolved")
-                          : ann.status === "sent"
-                            ? ann.targetAgentTitle
-                              ? t("web.statusSentNamed", { title: ann.targetAgentTitle.slice(0, 10) })
-                              : t("web.statusSent")
-                            : t("web.statusPending")}
-                      </Text>
-                    </View>
-                    {ann.quote ? (
-                      <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }} numberOfLines={2}>
-                        “{ann.quote}”
-                      </Text>
-                    ) : null}
-                    <Text style={{ color: colors.foreground, fontSize: 13 }}>{ann.body}</Text>
-                    {ann.resolution ? (
-                      <Text style={{ color: colors.statusSuccess, fontSize: 12 }}>✓ {ann.resolution}</Text>
-                    ) : null}
-                    <View style={{ flexDirection: "row", gap: 8, marginTop: 4, flexWrap: "wrap" }}>
-                      <Pressable
-                        onPress={() => {
-                          if (isLiveHtmlActive) {
-                            setTab("pages");
-                            if (
-                              ann.htmlHash ||
-                              ann.anchorSelector ||
-                              ann.anchorText ||
-                              (typeof ann.scrollRatio === "number" && ann.scrollRatio > 0)
-                            ) {
-                              setTimeout(() => {
-                                postToLiveHtml({
-                                  type: "restore-position",
-                                  ...(ann.htmlHash ? { hash: ann.htmlHash } : {}),
-                                  ...(ann.anchorSelector ? { anchorSelector: ann.anchorSelector } : {}),
-                                  ...(ann.anchorText ? { anchorText: ann.anchorText } : {}),
-                                  ...(typeof ann.scrollRatio === "number" ? { scrollRatio: ann.scrollRatio } : {}),
-                                });
-                              }, 60);
-                            }
-                          } else {
-                            jumpToPage(livePage, true);
-                          }
-                        }}
-                        style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.surface2 }}
-                      >
-                        <Text style={{ color: colors.foreground, fontSize: 12 }}>
-                          {t("mobile.viewPageBtn", { page: livePage })}
-                        </Text>
-                      </Pressable>
-                      {ann.targetAgentId ? (
-                        <Pressable
-                          onPress={() => {
-                            setSelectedAgentId(ann.targetAgentId!);
-                            setTab("chat");
-                          }}
-                          style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.surface2 }}
-                        >
-                          <Text style={{ color: colors.foreground, fontSize: 12 }}>
-                            {t("common.viewSession")}
+                (() => {
+                  // Unresolved annotations ALWAYS appear first (`open` -> `sent` -> `resolved` newest-first)
+                  void draftCacheTick;
+                  const sortedAnns = sortAnnotationsForDisplay(detail.annotations);
+                  const unresolvedCount = sortedAnns.filter((a) => a.status !== "resolved").length;
+                  const resolvedCount = sortedAnns.length - unresolvedCount;
+                  const showSectionHeaders = unresolvedCount > 0 && resolvedCount > 0;
+                  let renderedResolvedHeader = false;
+                  return sortedAnns.map((ann, idx) => {
+                    const livePage = resolveAnnotationPage(ann, detail.pages) ?? ann.page;
+                    const hasEditDraft = mobileAnnEditDraftCache.has(`${docDraftKey}::${ann.id}`);
+                    const showUnresolvedHeader = showSectionHeaders && idx === 0;
+                    const showResolvedHeaderNow =
+                      showSectionHeaders && ann.status === "resolved" && !renderedResolvedHeader;
+                    if (showResolvedHeaderNow) renderedResolvedHeader = true;
+                    return (
+                      <View key={ann.id} style={{ gap: 6 }}>
+                        {showUnresolvedHeader ? (
+                          <Text style={{ color: colors.statusWarning, fontSize: 11.5, fontWeight: "700" }}>
+                            {t("mobile.unresolvedSection", { count: unresolvedCount })}
                           </Text>
-                        </Pressable>
-                      ) : null}
-                      <Pressable
-                        onPress={async () => {
-                          if (!selectedPath) return;
-                          const nextStatus = ann.status === "resolved" ? "open" : "resolved";
-                          const updated = await callUpdateAnn({
-                            workspaceId,
-                            relPath: selectedPath,
-                            id: ann.id,
-                            status: nextStatus,
-                          });
-                          setDetail((prev) =>
-                            prev
-                              ? {
-                                  ...prev,
-                                  annotations: prev.annotations.map((a) =>
-                                    a.id === updated.annotation.id ? updated.annotation : a,
-                                  ),
+                        ) : null}
+                        {showResolvedHeaderNow ? (
+                          <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, fontWeight: "700", marginTop: 4 }}>
+                            {t("mobile.resolvedSection", { count: resolvedCount })}
+                          </Text>
+                        ) : null}
+                        <View
+                          style={{
+                            backgroundColor: colors.surface1,
+                            borderColor:
+                              ann.status === "open"
+                                ? colors.statusWarning
+                                : ann.status === "sent"
+                                  ? ASK_BLUE
+                                  : colors.border,
+                            borderWidth: 1,
+                            borderRadius: 9,
+                            padding: 10,
+                            gap: 5,
+                            opacity: ann.status === "resolved" ? 0.85 : 1,
+                          }}
+                        >
+                          <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 6 }}>
+                            <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
+                              #{ann.number} · {t("block.pageLabel", { page: livePage })}
+                              {ann.blockId ? ` · ${ann.blockId}` : ""}
+                            </Text>
+                            <Text
+                              style={{
+                                color:
+                                  ann.status === "resolved"
+                                    ? colors.statusSuccess
+                                    : ann.status === "sent"
+                                      ? ASK_BLUE
+                                      : colors.statusWarning,
+                                fontSize: 11.5,
+                                fontWeight: "600",
+                              }}
+                            >
+                              {ann.status === "resolved"
+                                ? t("common.resolved")
+                                : ann.status === "sent"
+                                  ? ann.targetAgentTitle
+                                    ? t("web.statusSentNamed", { title: ann.targetAgentTitle.slice(0, 10) })
+                                    : t("web.statusSent")
+                                  : t("web.statusPending")}
+                            </Text>
+                          </View>
+                          {ann.quote ? (
+                            <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }} numberOfLines={2}>
+                              “{ann.quote}”
+                            </Text>
+                          ) : null}
+                          <Text style={{ color: colors.foreground, fontSize: 13 }}>{ann.body}</Text>
+                          {ann.resolution ? (
+                            <Text style={{ color: colors.statusSuccess, fontSize: 12 }}>✓ {ann.resolution}</Text>
+                          ) : null}
+                          <View style={{ flexDirection: "row", gap: 8, marginTop: 4, flexWrap: "wrap" }}>
+                            <Pressable
+                              onPress={() => {
+                                if (isLiveHtmlActive) {
+                                  setTab("pages");
+                                  if (
+                                    ann.htmlHash ||
+                                    ann.anchorSelector ||
+                                    ann.anchorText ||
+                                    (typeof ann.scrollRatio === "number" && ann.scrollRatio > 0)
+                                  ) {
+                                    setTimeout(() => {
+                                      postToLiveHtml({
+                                        type: "restore-position",
+                                        ...(ann.htmlHash ? { hash: ann.htmlHash } : {}),
+                                        ...(ann.anchorSelector ? { anchorSelector: ann.anchorSelector } : {}),
+                                        ...(ann.anchorText ? { anchorText: ann.anchorText } : {}),
+                                        ...(typeof ann.scrollRatio === "number" ? { scrollRatio: ann.scrollRatio } : {}),
+                                      });
+                                    }, 60);
+                                  }
+                                } else {
+                                  jumpToPage(livePage, true);
                                 }
-                              : prev,
-                          );
-                        }}
-                        style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.surface2 }}
-                      >
-                        <Text style={{ color: colors.foreground, fontSize: 12 }}>
-                          {ann.status === "resolved" ? t("common.reopen") : t("common.markResolved")}
-                        </Text>
-                      </Pressable>
-                      <Pressable
-                        onPress={async () => {
-                          if (!selectedPath) return;
-                          await callDeleteAnn({ workspaceId, relPath: selectedPath, id: ann.id });
-                          setDetail((prev) =>
-                            prev ? { ...prev, annotations: prev.annotations.filter((a) => a.id !== ann.id) } : prev,
-                          );
-                        }}
-                        style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.surface2 }}
-                      >
-                        <Text style={{ color: colors.statusDanger, fontSize: 12 }}>
-                          {t("common.delete")}
-                        </Text>
-                      </Pressable>
-                    </View>
-                  </View>
-                  );
-                })
+                              }}
+                              style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.surface2 }}
+                            >
+                              <Text style={{ color: colors.foreground, fontSize: 12 }}>
+                                {t("mobile.viewPageBtn", { page: livePage })}
+                              </Text>
+                            </Pressable>
+                            <Pressable
+                              onPress={() => openEditAnnotation(ann)}
+                              style={{
+                                paddingHorizontal: 10,
+                                paddingVertical: 5,
+                                borderRadius: 6,
+                                backgroundColor: hasEditDraft ? colors.accent : colors.surface2,
+                                flexDirection: "row",
+                                alignItems: "center",
+                                gap: 4,
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  color: hasEditDraft ? colors.accentForeground : colors.foreground,
+                                  fontSize: 12,
+                                  fontWeight: hasEditDraft ? "700" : "500",
+                                }}
+                              >
+                                {hasEditDraft ? `${t("common.edit")} · ${t("mobile.draftBadge")}` : t("common.edit")}
+                              </Text>
+                            </Pressable>
+                            {ann.targetAgentId ? (
+                              <Pressable
+                                onPress={() => {
+                                  setSelectedAgentId(ann.targetAgentId!);
+                                  setTab("chat");
+                                }}
+                                style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.surface2 }}
+                              >
+                                <Text style={{ color: colors.foreground, fontSize: 12 }}>
+                                  {t("common.viewSession")}
+                                </Text>
+                              </Pressable>
+                            ) : null}
+                            <Pressable
+                              onPress={async () => {
+                                if (!selectedPath) return;
+                                const nextStatus = ann.status === "resolved" ? "open" : "resolved";
+                                const updated = await callUpdateAnn({
+                                  workspaceId,
+                                  relPath: selectedPath,
+                                  id: ann.id,
+                                  status: nextStatus,
+                                });
+                                setDetail((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        annotations: prev.annotations.map((a) =>
+                                          a.id === updated.annotation.id ? updated.annotation : a,
+                                        ),
+                                      }
+                                    : prev,
+                                );
+                              }}
+                              style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.surface2 }}
+                            >
+                              <Text style={{ color: colors.foreground, fontSize: 12 }}>
+                                {ann.status === "resolved" ? t("common.reopen") : t("common.markResolved")}
+                              </Text>
+                            </Pressable>
+                            <Pressable
+                              onPress={async () => {
+                                if (!selectedPath) return;
+                                await callDeleteAnn({ workspaceId, relPath: selectedPath, id: ann.id });
+                                mobileAnnEditDraftCache.delete(`${docDraftKey}::${ann.id}`);
+                                bumpDraftCacheTick();
+                                setDetail((prev) =>
+                                  prev ? { ...prev, annotations: prev.annotations.filter((a) => a.id !== ann.id) } : prev,
+                                );
+                              }}
+                              style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.surface2 }}
+                            >
+                              <Text style={{ color: colors.statusDanger, fontSize: 12 }}>
+                                {t("common.delete")}
+                              </Text>
+                            </Pressable>
+                          </View>
+                        </View>
+                      </View>
+                    );
+                  });
+                })()
               )}
 
               {detail.nativeComments.length > 0 ? (
@@ -4291,7 +4507,12 @@ export function NativeDocEditor({
                       total: detail.nativeComments.length,
                     })}
                   </Text>
-                  {detail.nativeComments.slice(0, 50).map((c) => {
+                  {[
+                    ...detail.nativeComments.filter((c) => !c.resolved),
+                    ...detail.nativeComments.filter((c) => c.resolved),
+                  ]
+                    .slice(0, 50)
+                    .map((c) => {
                     const picked = selectedNativeIds.includes(c.id);
                     return (
                       <Pressable
@@ -4356,7 +4577,10 @@ export function NativeDocEditor({
                   {t("mobile.editsEmpty")}
                 </Text>
               ) : (
-                detail.userEdits.map((ed) => {
+                [
+                  ...detail.userEdits.filter((e) => !e.acknowledged),
+                  ...detail.userEdits.filter((e) => e.acknowledged),
+                ].map((ed) => {
                   const picked = !ed.acknowledged && selectedEditIds.includes(ed.id);
                   return (
                     <Pressable
@@ -4524,34 +4748,272 @@ export function NativeDocEditor({
       ) : null}
       </View>
 
-      {/* Modal 1: Paragraph Action & Lossless Edit Sheet */}
+      {/* Modal 1: Paragraph Action Sheet (read-only menu; direct text edit switches to keyboard-safe overlay below) */}
       <Modal
         title={
           actionBlock
-            ? inlineEditing
-              ? t("mobile.modalEditBlockTitle", { id: actionBlock.id })
-              : t("mobile.modalBlockActionsTitle", {
-                  id: actionBlock.id,
-                  page: blockPageMap.get(actionBlock.id)
-                    ? ` · ${t("block.pageLabel", { page: blockPageMap.get(actionBlock.id)!.page })}`
-                    : "",
-                })
+            ? t("mobile.modalBlockActionsTitle", {
+                id: actionBlock.id,
+                page: blockPageMap.get(actionBlock.id)
+                  ? ` · ${t("block.pageLabel", { page: blockPageMap.get(actionBlock.id)!.page })}`
+                  : "",
+              })
             : ""
         }
-        open={actionBlock !== null}
+        open={actionBlock !== null && !inlineEditing}
         onOpenChange={(open) => {
-          if (!open) {
+          if (!open && !inlineEditing) {
             setActionBlock(null);
-            setInlineEditing(false);
           }
         }}
       >
         <Modal.Content contentContainerStyle={{ padding: 16, gap: 12 }}>
           {actionBlock ? (
-            inlineEditing ? (
-              <>
+            <>
+              <View
+                style={{
+                  backgroundColor: colors.surface1,
+                  borderLeftWidth: 3,
+                  borderLeftColor: colors.accent,
+                  borderRadius: 6,
+                  padding: 10,
+                }}
+              >
+                <Text selectable style={{ color: colors.foreground, fontSize: 13.5, lineHeight: 21 }}>
+                  {actionBlock.text || t("block.emptyMedia")}
+                </Text>
+              </View>
+
+              {(() => {
+                const blockComments = (detail?.nativeComments ?? []).filter(
+                  (c) => !c.resolved && c.blockId === actionBlock.id,
+                );
+                if (blockComments.length === 0) return null;
+                return (
+                  <View style={{ gap: 6 }}>
+                    <Text style={{ color: colors.statusWarning, fontSize: 12, fontWeight: "700" }}>
+                      {t("mobile.blockCommentsHeader", { count: blockComments.length })}
+                    </Text>
+                    {blockComments.map((c) => (
+                      <View
+                        key={c.id}
+                        style={{
+                          backgroundColor: colors.surface1,
+                          borderColor: isAiNativeComment(c.text) ? ASK_BLUE : colors.statusWarning,
+                          borderWidth: 1,
+                          borderRadius: 8,
+                          padding: 9,
+                          gap: 4,
+                        }}
+                      >
+                        <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                          [{c.id}] {c.author || t("common.user")} ·{" "}
+                          {isAiNativeComment(c.text) ? t("mobile.aiCmdTag") : t("mobile.humanNoteTag")}
+                        </Text>
+                        <Text selectable style={{ color: colors.foreground, fontSize: 13, lineHeight: 19 }}>
+                          {c.text}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                );
+              })()}
+
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                <Pressable
+                  onPress={() => {
+                    const loc = blockPageMap.get(actionBlock.id);
+                    attachTargetAndGoChat(
+                      {
+                        blockId: actionBlock.id,
+                        page: loc?.page,
+                        x: loc?.centerX,
+                        y: loc?.centerY,
+                        quote: actionBlock.text,
+                      },
+                      "ask",
+                    );
+                  }}
+                  style={{
+                    flex: 1,
+                    paddingVertical: 11,
+                    borderRadius: 8,
+                    backgroundColor: ASK_BLUE,
+                    alignItems: "center",
+                  }}
+                >
+                  <Text style={{ color: "#ffffff", fontWeight: "700", fontSize: 13 }}>
+                    {t("mobile.askBlockBtn")}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => {
+                    const loc = blockPageMap.get(actionBlock.id);
+                    attachTargetAndGoChat(
+                      {
+                        blockId: actionBlock.id,
+                        page: loc?.page,
+                        x: loc?.centerX,
+                        y: loc?.centerY,
+                        quote: actionBlock.text,
+                      },
+                      "edit",
+                    );
+                  }}
+                  style={{
+                    flex: 1,
+                    paddingVertical: 11,
+                    borderRadius: 8,
+                    backgroundColor: colors.accent,
+                    alignItems: "center",
+                  }}
+                >
+                  <Text style={{ color: colors.accentForeground, fontWeight: "700", fontSize: 13 }}>
+                    {t("mobile.reviseBlockBtn")}
+                  </Text>
+                </Pressable>
+              </View>
+
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                {detail?.canDirectEditBlocks ? (
+                  <Pressable
+                    onPress={() => {
+                      const cached = mobileBlockEditDraftCache.get(`${docDraftKey}::${actionBlock.id}`);
+                      resetEditingBlock(cached !== undefined ? cached : actionBlock.text);
+                      setInlineEditing(true);
+                    }}
+                    style={{
+                      flex: 1,
+                      paddingVertical: 10,
+                      borderRadius: 8,
+                      backgroundColor: colors.surface2,
+                      alignItems: "center",
+                    }}
+                  >
+                    <Text style={{ color: colors.foreground, fontWeight: "600", fontSize: 13 }}>
+                      {t("mobile.manualEditBtn")}
+                    </Text>
+                  </Pressable>
+                ) : null}
+                {blockPageMap.get(actionBlock.id) ? (
+                  <Pressable
+                    onPress={() => {
+                      const page = blockPageMap.get(actionBlock.id)!.page;
+                      setActionBlock(null);
+                      jumpToPage(page, true);
+                    }}
+                    style={{
+                      flex: 1,
+                      paddingVertical: 10,
+                      borderRadius: 8,
+                      backgroundColor: colors.surface2,
+                      alignItems: "center",
+                    }}
+                  >
+                    <Text style={{ color: colors.foreground, fontWeight: "600", fontSize: 13 }}>
+                      {t("mobile.jumpToPageBtn", { page: blockPageMap.get(actionBlock.id)!.page })}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            </>
+          ) : null}
+        </Modal.Content>
+      </Modal>
+
+      {/* Keyboard-safe In-Panel Overlay: Direct Block Lossless Edit (sits flush above Android/iOS IME) */}
+      {actionBlock !== null && inlineEditing ? (
+        <View
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: Platform.OS === "android" ? keyboardInset : 0,
+            zIndex: 80,
+            backgroundColor: "rgba(0,0,0,0.48)",
+            justifyContent: "flex-end",
+          }}
+        >
+          <KeyboardAvoidingView
+            behavior={Platform.OS === "ios" ? "padding" : undefined}
+            style={{ flex: 1, justifyContent: "flex-end" }}
+          >
+            <Pressable
+              style={{ flex: 1 }}
+              onPress={() => {
+                const key = `${docDraftKey}::${actionBlock.id}`;
+                const cur = editingBlockTextRef.current;
+                if (cur !== actionBlock.text) {
+                  mobileBlockEditDraftCache.set(key, cur);
+                  notify(t("mobile.draftSavedToast"), "info");
+                } else {
+                  mobileBlockEditDraftCache.delete(key);
+                }
+                setInlineEditing(false);
+              }}
+            />
+            <View
+              style={{
+                backgroundColor: colors.surface0,
+                borderTopLeftRadius: 16,
+                borderTopRightRadius: 16,
+                borderTopWidth: 1,
+                borderColor: colors.border,
+                maxHeight: "92%",
+                paddingBottom: keyboardVisible ? 6 : Math.max(12, bottomInset),
+              }}
+            >
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  paddingHorizontal: 14,
+                  paddingTop: 10,
+                  paddingBottom: 6,
+                  borderBottomWidth: 1,
+                  borderBottomColor: colors.border,
+                  gap: 8,
+                }}
+              >
+                <Text numberOfLines={1} style={{ flex: 1, color: colors.foreground, fontSize: 14, fontWeight: "700" }}>
+                  {t("mobile.modalEditBlockTitle", { id: actionBlock.id })}
+                </Text>
+                <Pressable
+                  hitSlop={6}
+                  onPress={() => {
+                    mobileBlockEditDraftCache.delete(`${docDraftKey}::${actionBlock.id}`);
+                    resetEditingBlock(actionBlock.text);
+                  }}
+                  style={{ paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6, backgroundColor: colors.surface2 }}
+                >
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>{t("mobile.restoreOriginalBtn")}</Text>
+                </Pressable>
+                <Pressable
+                  hitSlop={6}
+                  onPress={() => {
+                    const key = `${docDraftKey}::${actionBlock.id}`;
+                    const cur = editingBlockTextRef.current;
+                    if (cur !== actionBlock.text) {
+                      mobileBlockEditDraftCache.set(key, cur);
+                      notify(t("mobile.draftSavedToast"), "info");
+                    } else {
+                      mobileBlockEditDraftCache.delete(key);
+                    }
+                    setInlineEditing(false);
+                  }}
+                  style={{ padding: 4 }}
+                >
+                  <Icon name="X" size={18} color={colors.foregroundMuted} />
+                </Pressable>
+              </View>
+              <ScrollView
+                keyboardShouldPersistTaps="handled"
+                contentContainerStyle={{ paddingHorizontal: 14, paddingTop: 8, paddingBottom: 8, gap: 8 }}
+              >
                 {actionBlock.hasMath || actionBlock.hasImage ? (
-                  <Text style={{ color: colors.statusWarning, fontSize: 12 }}>
+                  <Text style={{ color: colors.statusWarning, fontSize: 11.5 }}>
                     {t("mobile.preserveMathImg")}
                   </Text>
                 ) : null}
@@ -4562,9 +5024,14 @@ export function NativeDocEditor({
                   initialValue={editingBlockDraft.text}
                   resetKey={`${actionBlock.id}:${editingBlockDraft.seq}`}
                   valueRef={editingBlockTextRef}
+                  onValueChange={(txt) => {
+                    const key = `${docDraftKeyRef.current}::${actionBlock.id}`;
+                    if (txt !== actionBlock.text) mobileBlockEditDraftCache.set(key, txt);
+                    else mobileBlockEditDraftCache.delete(key);
+                  }}
                   style={{
-                    minHeight: 120,
-                    maxHeight: 280,
+                    minHeight: 96,
+                    maxHeight: keyboardVisible ? 156 : 240,
                     backgroundColor: colors.surface1,
                     color: colors.foreground,
                     borderColor: colors.border,
@@ -4572,13 +5039,19 @@ export function NativeDocEditor({
                     borderRadius: 8,
                     padding: 10,
                     fontSize: 14,
-                    lineHeight: 21,
+                    lineHeight: 20,
                     textAlignVertical: "top",
                   }}
                 />
                 <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
                   <Pressable
-                    onPress={() => setInlineEditing(false)}
+                    onPress={() => {
+                      const key = `${docDraftKey}::${actionBlock.id}`;
+                      const cur = editingBlockTextRef.current;
+                      if (cur !== actionBlock.text) mobileBlockEditDraftCache.set(key, cur);
+                      else mobileBlockEditDraftCache.delete(key);
+                      setInlineEditing(false);
+                    }}
                     style={{ paddingHorizontal: 14, paddingVertical: 9, borderRadius: 8, backgroundColor: colors.surface2 }}
                   >
                     <Text style={{ color: colors.foreground, fontSize: 13 }}>{t("common.back")}</Text>
@@ -4599,264 +5072,381 @@ export function NativeDocEditor({
                     </Text>
                   </Pressable>
                 </View>
-              </>
-            ) : (
-              <>
-                <View
-                  style={{
-                    backgroundColor: colors.surface1,
-                    borderLeftWidth: 3,
-                    borderLeftColor: colors.accent,
-                    borderRadius: 6,
-                    padding: 10,
-                  }}
-                >
-                  <Text selectable style={{ color: colors.foreground, fontSize: 13.5, lineHeight: 21 }}>
-                    {actionBlock.text || t("block.emptyMedia")}
+              </ScrollView>
+            </View>
+          </KeyboardAvoidingView>
+        </View>
+      ) : null}
+
+      {/* Keyboard-safe In-Panel Overlay: Draft Pin Sheet (never covered by Android/iOS IME; auto-caches draft on exit) */}
+      {draftPin !== null ? (
+        <View
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: Platform.OS === "android" ? keyboardInset : 0,
+            zIndex: 82,
+            backgroundColor: "rgba(0,0,0,0.48)",
+            justifyContent: "flex-end",
+          }}
+        >
+          <KeyboardAvoidingView
+            behavior={Platform.OS === "ios" ? "padding" : undefined}
+            style={{ flex: 1, justifyContent: "flex-end" }}
+          >
+            <Pressable style={{ flex: 1 }} onPress={dismissDraftPin} />
+            <View
+              style={{
+                backgroundColor: colors.surface0,
+                borderTopLeftRadius: 16,
+                borderTopRightRadius: 16,
+                borderTopWidth: 1,
+                borderColor: colors.border,
+                maxHeight: "92%",
+                paddingBottom: keyboardVisible ? 6 : Math.max(12, bottomInset),
+              }}
+            >
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  paddingHorizontal: 14,
+                  paddingTop: 10,
+                  paddingBottom: 6,
+                  borderBottomWidth: 1,
+                  borderBottomColor: colors.border,
+                  gap: 8,
+                }}
+              >
+                <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 14, fontWeight: "700", flexShrink: 1 }}>
+                    {t("mobile.pinModalTitle", {
+                      page: draftPin.page,
+                      block: draftPin.blockId ? ` · ${draftPin.blockId}` : "",
+                    })}
                   </Text>
-                </View>
-
-                {(() => {
-                  const blockComments = (detail?.nativeComments ?? []).filter(
-                    (c) => !c.resolved && c.blockId === actionBlock.id,
-                  );
-                  if (blockComments.length === 0) return null;
-                  return (
-                    <View style={{ gap: 6 }}>
-                      <Text style={{ color: colors.statusWarning, fontSize: 12, fontWeight: "700" }}>
-                        {t("mobile.blockCommentsHeader", { count: blockComments.length })}
+                  {draftPinRestored && draftPinHasText ? (
+                    <View
+                      style={{
+                        paddingHorizontal: 6,
+                        paddingVertical: 1.5,
+                        borderRadius: 999,
+                        backgroundColor: colors.surface2,
+                        borderWidth: 1,
+                        borderColor: colors.accent,
+                      }}
+                    >
+                      <Text style={{ color: colors.accent, fontSize: 10, fontWeight: "700" }}>
+                        {t("mobile.draftBadge")}
                       </Text>
-                      {blockComments.map((c) => (
-                        <View
-                          key={c.id}
-                          style={{
-                            backgroundColor: colors.surface1,
-                            borderColor: isAiNativeComment(c.text) ? ASK_BLUE : colors.statusWarning,
-                            borderWidth: 1,
-                            borderRadius: 8,
-                            padding: 9,
-                            gap: 4,
-                          }}
-                        >
-                          <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
-                            [{c.id}] {c.author || t("common.user")} ·{" "}
-                            {isAiNativeComment(c.text) ? t("mobile.aiCmdTag") : t("mobile.humanNoteTag")}
-                          </Text>
-                          <Text selectable style={{ color: colors.foreground, fontSize: 13, lineHeight: 19 }}>
-                            {c.text}
-                          </Text>
-                        </View>
-                      ))}
                     </View>
-                  );
-                })()}
-
+                  ) : null}
+                </View>
+                {draftPinHasText ? (
+                  <Pressable
+                    hitSlop={6}
+                    onPress={() => {
+                      mobilePinDraftCache.delete(docDraftKeyRef.current);
+                      setDraftPinRestored(false);
+                      resetDraftPinBody("");
+                    }}
+                    style={{ paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6, backgroundColor: colors.surface2 }}
+                  >
+                    <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>{t("common.clear")}</Text>
+                  </Pressable>
+                ) : null}
+                <Pressable hitSlop={6} onPress={dismissDraftPin} style={{ padding: 4 }}>
+                  <Icon name="X" size={18} color={colors.foregroundMuted} />
+                </Pressable>
+              </View>
+              <ScrollView
+                keyboardShouldPersistTaps="handled"
+                contentContainerStyle={{ paddingHorizontal: 14, paddingTop: 8, paddingBottom: 8, gap: 8 }}
+              >
+                {draftPin.quote ? (
+                  <Text
+                    numberOfLines={keyboardVisible ? 2 : 3}
+                    style={{
+                      color: colors.foregroundMuted,
+                      fontSize: 12,
+                      backgroundColor: colors.surface1,
+                      paddingHorizontal: 8,
+                      paddingVertical: 6,
+                      borderRadius: 6,
+                    }}
+                  >
+                    “{draftPin.quote}”
+                  </Text>
+                ) : null}
+                <ImeSafeTextInput
+                  multiline
+                  autoFocus
+                  initialValue={draftPinDraft.text}
+                  resetKey={draftPinDraft.seq}
+                  valueRef={draftPinBodyRef}
+                  onValueChange={savePinDraftToCache}
+                  onNonEmptyChange={setDraftPinHasText}
+                  placeholder={t("mobile.pinInputPlaceholder")}
+                  placeholderTextColor={colors.foregroundMuted}
+                  style={{
+                    minHeight: 74,
+                    maxHeight: keyboardVisible ? 132 : 200,
+                    backgroundColor: colors.surface1,
+                    color: colors.foreground,
+                    borderColor: colors.accent,
+                    borderWidth: 1,
+                    borderRadius: 8,
+                    padding: 10,
+                    fontSize: 14,
+                    lineHeight: 20,
+                    textAlignVertical: "top",
+                  }}
+                />
                 <View style={{ flexDirection: "row", gap: 8 }}>
                   <Pressable
-                    onPress={() => {
-                      const loc = blockPageMap.get(actionBlock.id);
-                      attachTargetAndGoChat(
-                        {
-                          blockId: actionBlock.id,
-                          page: loc?.page,
-                          x: loc?.centerX,
-                          y: loc?.centerY,
-                          quote: actionBlock.text,
-                        },
-                        "ask",
-                      );
-                    }}
+                    onPress={() => attachTargetAndGoChat(draftPin, "ask", draftPinBodyRef.current.trim() || undefined)}
                     style={{
                       flex: 1,
-                      paddingVertical: 11,
+                      paddingVertical: 10,
                       borderRadius: 8,
                       backgroundColor: ASK_BLUE,
                       alignItems: "center",
                     }}
                   >
-                    <Text style={{ color: "#ffffff", fontWeight: "700", fontSize: 13 }}>
-                      {t("mobile.askBlockBtn")}
+                    <Text style={{ color: "#ffffff", fontWeight: "700", fontSize: 12.5 }}>
+                      {t("mobile.goAskBtn")}
                     </Text>
                   </Pressable>
                   <Pressable
-                    onPress={() => {
-                      const loc = blockPageMap.get(actionBlock.id);
-                      attachTargetAndGoChat(
-                        {
-                          blockId: actionBlock.id,
-                          page: loc?.page,
-                          x: loc?.centerX,
-                          y: loc?.centerY,
-                          quote: actionBlock.text,
-                        },
-                        "edit",
-                      );
-                    }}
+                    onPress={() => attachTargetAndGoChat(draftPin, "edit", draftPinBodyRef.current.trim() || undefined)}
                     style={{
                       flex: 1,
-                      paddingVertical: 11,
+                      paddingVertical: 10,
                       borderRadius: 8,
-                      backgroundColor: colors.accent,
+                      backgroundColor: colors.surface2,
                       alignItems: "center",
                     }}
                   >
-                    <Text style={{ color: colors.accentForeground, fontWeight: "700", fontSize: 13 }}>
-                      {t("mobile.reviseBlockBtn")}
+                    <Text style={{ color: colors.foreground, fontWeight: "600", fontSize: 12.5 }}>
+                      {t("mobile.goEditBtn")}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    disabled={!draftPinHasText}
+                    onPress={() => void handleSavePin()}
+                    style={{
+                      flex: 1,
+                      paddingVertical: 10,
+                      borderRadius: 8,
+                      backgroundColor: colors.accent,
+                      alignItems: "center",
+                      opacity: draftPinHasText ? 1 : 0.45,
+                    }}
+                  >
+                    <Text style={{ color: colors.accentForeground, fontWeight: "700", fontSize: 12.5 }}>
+                      {t("web.saveNoteBtn")}
                     </Text>
                   </Pressable>
                 </View>
+              </ScrollView>
+            </View>
+          </KeyboardAvoidingView>
+        </View>
+      ) : null}
 
-                <View style={{ flexDirection: "row", gap: 8 }}>
-                  {detail?.canDirectEditBlocks ? (
-                    <Pressable
-                      onPress={() => {
-                        resetEditingBlock(actionBlock.text);
-                        setInlineEditing(true);
-                      }}
+      {/* Keyboard-safe In-Panel Overlay: Edit Existing Annotation Sheet */}
+      {editingAnnotation !== null ? (
+        <View
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: Platform.OS === "android" ? keyboardInset : 0,
+            zIndex: 84,
+            backgroundColor: "rgba(0,0,0,0.48)",
+            justifyContent: "flex-end",
+          }}
+        >
+          <KeyboardAvoidingView
+            behavior={Platform.OS === "ios" ? "padding" : undefined}
+            style={{ flex: 1, justifyContent: "flex-end" }}
+          >
+            <Pressable style={{ flex: 1 }} onPress={dismissEditAnnotation} />
+            <View
+              style={{
+                backgroundColor: colors.surface0,
+                borderTopLeftRadius: 16,
+                borderTopRightRadius: 16,
+                borderTopWidth: 1,
+                borderColor: colors.border,
+                maxHeight: "92%",
+                paddingBottom: keyboardVisible ? 6 : Math.max(12, bottomInset),
+              }}
+            >
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  paddingHorizontal: 14,
+                  paddingTop: 10,
+                  paddingBottom: 6,
+                  borderBottomWidth: 1,
+                  borderBottomColor: colors.border,
+                  gap: 8,
+                }}
+              >
+                <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 14, fontWeight: "700", flexShrink: 1 }}>
+                    {t("web.popoverEditTitle", {
+                      num: editingAnnotation.number,
+                      page: (detail ? resolveAnnotationPage(editingAnnotation, detail.pages) : null) ?? editingAnnotation.page,
+                    })}
+                  </Text>
+                  {editAnnRestored ? (
+                    <View
                       style={{
-                        flex: 1,
-                        paddingVertical: 10,
-                        borderRadius: 8,
+                        paddingHorizontal: 6,
+                        paddingVertical: 1.5,
+                        borderRadius: 999,
                         backgroundColor: colors.surface2,
-                        alignItems: "center",
+                        borderWidth: 1,
+                        borderColor: colors.accent,
                       }}
                     >
-                      <Text style={{ color: colors.foreground, fontWeight: "600", fontSize: 13 }}>
-                        {t("mobile.manualEditBtn")}
+                      <Text style={{ color: colors.accent, fontSize: 10, fontWeight: "700" }}>
+                        {t("mobile.draftBadge")}
                       </Text>
-                    </Pressable>
-                  ) : null}
-                  {blockPageMap.get(actionBlock.id) ? (
-                    <Pressable
-                      onPress={() => {
-                        const page = blockPageMap.get(actionBlock.id)!.page;
-                        setActionBlock(null);
-                        jumpToPage(page, true);
-                      }}
-                      style={{
-                        flex: 1,
-                        paddingVertical: 10,
-                        borderRadius: 8,
-                        backgroundColor: colors.surface2,
-                        alignItems: "center",
-                      }}
-                    >
-                      <Text style={{ color: colors.foreground, fontWeight: "600", fontSize: 13 }}>
-                        {t("mobile.jumpToPageBtn", { page: blockPageMap.get(actionBlock.id)!.page })}
-                      </Text>
-                    </Pressable>
+                    </View>
                   ) : null}
                 </View>
-              </>
-            )
-          ) : null}
-        </Modal.Content>
-      </Modal>
-
-      {/* Modal 2: Draft Pin Sheet */}
-      <Modal
-        title={
-          draftPin
-            ? t("mobile.pinModalTitle", {
-                page: draftPin.page,
-                block: draftPin.blockId ? ` · ${draftPin.blockId}` : "",
-              })
-            : ""
-        }
-        open={draftPin !== null}
-        onOpenChange={(open) => {
-          if (!open) setDraftPin(null);
-        }}
-      >
-        <Modal.Content contentContainerStyle={{ padding: 16, gap: 10 }}>
-          {draftPin ? (
-            <>
-              {draftPin.quote ? (
-                <Text
-                  numberOfLines={3}
-                  style={{
-                    color: colors.foregroundMuted,
-                    fontSize: 12.5,
-                    backgroundColor: colors.surface1,
-                    padding: 8,
-                    borderRadius: 6,
-                  }}
-                >
-                  “{draftPin.quote}”
-                </Text>
-              ) : null}
-              <ImeSafeTextInput
-                multiline
-                autoFocus
-                initialValue={draftPinDraft.text}
-                resetKey={draftPinDraft.seq}
-                valueRef={draftPinBodyRef}
-                onNonEmptyChange={setDraftPinHasText}
-                placeholder={t("mobile.pinInputPlaceholder")}
-                placeholderTextColor={colors.foregroundMuted}
-                style={{
-                  minHeight: 80,
-                  maxHeight: 220,
-                  backgroundColor: colors.surface1,
-                  color: colors.foreground,
-                  borderColor: colors.border,
-                  borderWidth: 1,
-                  borderRadius: 8,
-                  padding: 10,
-                  fontSize: 13.5,
-                  textAlignVertical: "top",
-                }}
-              />
-              <View style={{ flexDirection: "row", gap: 8 }}>
                 <Pressable
-                  onPress={() => attachTargetAndGoChat(draftPin, "ask", draftPinBodyRef.current.trim() || undefined)}
-                  style={{
-                    flex: 1,
-                    paddingVertical: 10,
-                    borderRadius: 8,
-                    backgroundColor: ASK_BLUE,
-                    alignItems: "center",
+                  hitSlop={6}
+                  onPress={() => {
+                    mobileAnnEditDraftCache.delete(`${docDraftKeyRef.current}::${editingAnnotation.id}`);
+                    bumpDraftCacheTick();
+                    setEditAnnRestored(false);
+                    resetEditAnnBody(editingAnnotation.body);
                   }}
+                  style={{ paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6, backgroundColor: colors.surface2 }}
                 >
-                  <Text style={{ color: "#ffffff", fontWeight: "700", fontSize: 12.5 }}>
-                    {t("mobile.goAskBtn")}
-                  </Text>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>{t("mobile.restoreOriginalBtn")}</Text>
                 </Pressable>
-                <Pressable
-                  onPress={() => attachTargetAndGoChat(draftPin, "edit", draftPinBodyRef.current.trim() || undefined)}
-                  style={{
-                    flex: 1,
-                    paddingVertical: 10,
-                    borderRadius: 8,
-                    backgroundColor: colors.surface2,
-                    alignItems: "center",
-                  }}
-                >
-                  <Text style={{ color: colors.foreground, fontWeight: "600", fontSize: 12.5 }}>
-                    {t("mobile.goEditBtn")}
-                  </Text>
-                </Pressable>
-                <Pressable
-                  disabled={!draftPinHasText}
-                  onPress={() => void handleSavePin()}
-                  style={{
-                    flex: 1,
-                    paddingVertical: 10,
-                    borderRadius: 8,
-                    backgroundColor: colors.accent,
-                    alignItems: "center",
-                    opacity: draftPinHasText ? 1 : 0.45,
-                  }}
-                >
-                  <Text style={{ color: colors.accentForeground, fontWeight: "700", fontSize: 12.5 }}>
-                    {t("web.saveNoteBtn")}
-                  </Text>
+                <Pressable hitSlop={6} onPress={dismissEditAnnotation} style={{ padding: 4 }}>
+                  <Icon name="X" size={18} color={colors.foregroundMuted} />
                 </Pressable>
               </View>
-            </>
-          ) : null}
-        </Modal.Content>
-      </Modal>
+              <ScrollView
+                keyboardShouldPersistTaps="handled"
+                contentContainerStyle={{ paddingHorizontal: 14, paddingTop: 8, paddingBottom: 8, gap: 8 }}
+              >
+                {editingAnnotation.quote ? (
+                  <Text
+                    numberOfLines={keyboardVisible ? 2 : 3}
+                    style={{
+                      color: colors.foregroundMuted,
+                      fontSize: 12,
+                      backgroundColor: colors.surface1,
+                      paddingHorizontal: 8,
+                      paddingVertical: 6,
+                      borderRadius: 6,
+                    }}
+                  >
+                    “{editingAnnotation.quote}”
+                  </Text>
+                ) : null}
+                <ImeSafeTextInput
+                  multiline
+                  autoFocus
+                  initialValue={editAnnDraft.text}
+                  resetKey={`${editingAnnotation.id}:${editAnnDraft.seq}`}
+                  valueRef={editAnnBodyRef}
+                  onValueChange={(txt) => {
+                    const key = `${docDraftKeyRef.current}::${editingAnnotation.id}`;
+                    if (txt.trim().length > 0 && txt !== editingAnnotation.body) {
+                      mobileAnnEditDraftCache.set(key, txt);
+                    } else {
+                      mobileAnnEditDraftCache.delete(key);
+                    }
+                  }}
+                  onNonEmptyChange={setEditAnnHasText}
+                  placeholder={t("mobile.pinInputPlaceholder")}
+                  placeholderTextColor={colors.foregroundMuted}
+                  style={{
+                    minHeight: 74,
+                    maxHeight: keyboardVisible ? 132 : 200,
+                    backgroundColor: colors.surface1,
+                    color: colors.foreground,
+                    borderColor: colors.accent,
+                    borderWidth: 1,
+                    borderRadius: 8,
+                    padding: 10,
+                    fontSize: 14,
+                    lineHeight: 20,
+                    textAlignVertical: "top",
+                  }}
+                />
+                <View style={{ flexDirection: "row", gap: 8 }}>
+                  <Pressable
+                    onPress={dismissEditAnnotation}
+                    style={{
+                      flex: 0.8,
+                      paddingVertical: 10,
+                      borderRadius: 8,
+                      backgroundColor: colors.surface2,
+                      alignItems: "center",
+                    }}
+                  >
+                    <Text style={{ color: colors.foreground, fontWeight: "600", fontSize: 12.5 }}>
+                      {t("common.cancel")}
+                    </Text>
+                  </Pressable>
+                  {editingAnnotation.status !== "open" ? (
+                    <Pressable
+                      disabled={!editAnnHasText || savingEditAnn}
+                      onPress={() => void handleSaveEditAnnotation("open")}
+                      style={{
+                        flex: 1.2,
+                        paddingVertical: 10,
+                        borderRadius: 8,
+                        backgroundColor: ASK_BLUE,
+                        alignItems: "center",
+                        opacity: !editAnnHasText || savingEditAnn ? 0.45 : 1,
+                      }}
+                    >
+                      <Text style={{ color: "#ffffff", fontWeight: "700", fontSize: 12.5 }}>
+                        {editingAnnotation.status === "resolved"
+                          ? t("mobile.saveAndReopenBtn")
+                          : t("mobile.saveAndQueueBtn")}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  <Pressable
+                    disabled={!editAnnHasText || savingEditAnn}
+                    onPress={() => void handleSaveEditAnnotation()}
+                    style={{
+                      flex: 1.1,
+                      paddingVertical: 10,
+                      borderRadius: 8,
+                      backgroundColor: colors.accent,
+                      alignItems: "center",
+                      opacity: !editAnnHasText || savingEditAnn ? 0.45 : 1,
+                    }}
+                  >
+                    <Text style={{ color: colors.accentForeground, fontWeight: "700", fontSize: 12.5 }}>
+                      {savingEditAnn ? t("settings.saving") : t("common.save")}
+                    </Text>
+                  </Pressable>
+                </View>
+              </ScrollView>
+            </View>
+          </KeyboardAvoidingView>
+        </View>
+      ) : null}
 
       {/* Modal 3: Document Switcher Sheet */}
       <Modal title={t("mobile.switchDocTitle")} open={docPickerOpen} onOpenChange={setDocPickerOpen}>
@@ -5215,95 +5805,140 @@ export function NativeDocEditor({
         </Modal.Content>
       </Modal>
 
-      {/* Modal 5: Precision Excerpt Sheet */}
-      <Modal
-        title={t("mobile.excerptModalTitle")}
-        open={quoteTrimOpen && pageSelection !== null}
-        onOpenChange={setQuoteTrimOpen}
-      >
-        <Modal.Content contentContainerStyle={{ padding: 16, gap: 10 }}>
-          {pageSelection ? (
-            <>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-                {t("mobile.excerptModalHint")}
-              </Text>
-              <ImeSafeTextInput
-                multiline
-                initialValue={quoteTrimDraft.text}
-                resetKey={quoteTrimDraft.seq}
-                valueRef={quoteTrimDraftRef}
+      {/* Keyboard-safe In-Panel Overlay: Precision Excerpt Sheet */}
+      {quoteTrimOpen && pageSelection !== null ? (
+        <View
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: Platform.OS === "android" ? keyboardInset : 0,
+            zIndex: 82,
+            backgroundColor: "rgba(0,0,0,0.48)",
+            justifyContent: "flex-end",
+          }}
+        >
+          <KeyboardAvoidingView
+            behavior={Platform.OS === "ios" ? "padding" : undefined}
+            style={{ flex: 1, justifyContent: "flex-end" }}
+          >
+            <Pressable style={{ flex: 1 }} onPress={() => setQuoteTrimOpen(false)} />
+            <View
+              style={{
+                backgroundColor: colors.surface0,
+                borderTopLeftRadius: 16,
+                borderTopRightRadius: 16,
+                borderTopWidth: 1,
+                borderColor: colors.border,
+                maxHeight: "92%",
+                paddingBottom: keyboardVisible ? 6 : Math.max(12, bottomInset),
+              }}
+            >
+              <View
                 style={{
-                  minHeight: 110,
-                  maxHeight: 240,
-                  backgroundColor: colors.surface1,
-                  color: colors.foreground,
-                  borderColor: colors.border,
-                  borderWidth: 1,
-                  borderRadius: 8,
-                  padding: 10,
-                  fontSize: 13.5,
-                  lineHeight: 20,
-                  textAlignVertical: "top",
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  paddingHorizontal: 14,
+                  paddingTop: 10,
+                  paddingBottom: 6,
+                  borderBottomWidth: 1,
+                  borderBottomColor: colors.border,
                 }}
-              />
-              <View style={{ flexDirection: "row", gap: 8 }}>
-                <Pressable
-                  onPress={() =>
-                    attachTargetAndGoChat(
-                      {
-                        blockId: pageSelection.blockIds[0] ?? null,
-                        page: pageSelection.page,
-                        x: pageSelection.x,
-                        y: pageSelection.y,
-                        selectedText: quoteTrimDraftRef.current.trim() || undefined,
-                        quote: pageSelection.quote,
-                      },
-                      "ask",
-                    )
-                  }
-                  style={{
-                    flex: 1,
-                    paddingVertical: 11,
-                    borderRadius: 8,
-                    backgroundColor: ASK_BLUE,
-                    alignItems: "center",
-                  }}
-                >
-                  <Text style={{ color: "#ffffff", fontWeight: "700", fontSize: 13 }}>
-                    {t("mobile.askBlockBtn")}
-                  </Text>
-                </Pressable>
-                <Pressable
-                  onPress={() =>
-                    attachTargetAndGoChat(
-                      {
-                        blockId: pageSelection.blockIds[0] ?? null,
-                        page: pageSelection.page,
-                        x: pageSelection.x,
-                        y: pageSelection.y,
-                        selectedText: quoteTrimDraftRef.current.trim() || undefined,
-                        quote: pageSelection.quote,
-                      },
-                      "edit",
-                    )
-                  }
-                  style={{
-                    flex: 1,
-                    paddingVertical: 11,
-                    borderRadius: 8,
-                    backgroundColor: colors.accent,
-                    alignItems: "center",
-                  }}
-                >
-                  <Text style={{ color: colors.accentForeground, fontWeight: "700", fontSize: 13 }}>
-                    {t("mobile.reviseBlockBtn")}
-                  </Text>
+              >
+                <Text style={{ color: colors.foreground, fontSize: 14, fontWeight: "700" }}>
+                  {t("mobile.excerptModalTitle")}
+                </Text>
+                <Pressable hitSlop={6} onPress={() => setQuoteTrimOpen(false)} style={{ padding: 4 }}>
+                  <Icon name="X" size={18} color={colors.foregroundMuted} />
                 </Pressable>
               </View>
-            </>
-          ) : null}
-        </Modal.Content>
-      </Modal>
+              <ScrollView
+                keyboardShouldPersistTaps="handled"
+                contentContainerStyle={{ paddingHorizontal: 14, paddingTop: 8, paddingBottom: 8, gap: 8 }}
+              >
+                <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+                  {t("mobile.excerptModalHint")}
+                </Text>
+                <ImeSafeTextInput
+                  multiline
+                  initialValue={quoteTrimDraft.text}
+                  resetKey={quoteTrimDraft.seq}
+                  valueRef={quoteTrimDraftRef}
+                  style={{
+                    minHeight: 84,
+                    maxHeight: keyboardVisible ? 140 : 220,
+                    backgroundColor: colors.surface1,
+                    color: colors.foreground,
+                    borderColor: colors.border,
+                    borderWidth: 1,
+                    borderRadius: 8,
+                    padding: 10,
+                    fontSize: 13.5,
+                    lineHeight: 20,
+                    textAlignVertical: "top",
+                  }}
+                />
+                <View style={{ flexDirection: "row", gap: 8 }}>
+                  <Pressable
+                    onPress={() =>
+                      attachTargetAndGoChat(
+                        {
+                          blockId: pageSelection.blockIds[0] ?? null,
+                          page: pageSelection.page,
+                          x: pageSelection.x,
+                          y: pageSelection.y,
+                          selectedText: quoteTrimDraftRef.current.trim() || undefined,
+                          quote: pageSelection.quote,
+                        },
+                        "ask",
+                      )
+                    }
+                    style={{
+                      flex: 1,
+                      paddingVertical: 10,
+                      borderRadius: 8,
+                      backgroundColor: ASK_BLUE,
+                      alignItems: "center",
+                    }}
+                  >
+                    <Text style={{ color: "#ffffff", fontWeight: "700", fontSize: 13 }}>
+                      {t("mobile.askBlockBtn")}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() =>
+                      attachTargetAndGoChat(
+                        {
+                          blockId: pageSelection.blockIds[0] ?? null,
+                          page: pageSelection.page,
+                          x: pageSelection.x,
+                          y: pageSelection.y,
+                          selectedText: quoteTrimDraftRef.current.trim() || undefined,
+                          quote: pageSelection.quote,
+                        },
+                        "edit",
+                      )
+                    }
+                    style={{
+                      flex: 1,
+                      paddingVertical: 10,
+                      borderRadius: 8,
+                      backgroundColor: colors.accent,
+                      alignItems: "center",
+                    }}
+                  >
+                    <Text style={{ color: colors.accentForeground, fontWeight: "700", fontSize: 13 }}>
+                      {t("mobile.reviseBlockBtn")}
+                    </Text>
+                  </Pressable>
+                </View>
+              </ScrollView>
+            </View>
+          </KeyboardAvoidingView>
+        </View>
+      ) : null}
 
       {/* Modal 6: Word Remark / Comment Inspector */}
       <Modal

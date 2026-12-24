@@ -226,6 +226,9 @@ export async function updateAnnotation(
     }
   }
   if (patch.resolution !== undefined) target.resolution = patch.resolution;
+  if (patch.body !== undefined || patch.status !== undefined || patch.resolution !== undefined) {
+    target.updatedAt = now;
+  }
   await writeDocState(root, relPath, state);
   return target;
 }

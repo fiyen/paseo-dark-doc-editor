@@ -163,6 +163,7 @@ export const annotationSchema = z.object({
   quote: z.string(),
   body: z.string(),
   createdAt: z.number(),
+  updatedAt: z.number().optional(),
   sentAt: z.number().optional(),
   resolvedAt: z.number().optional(),
   resolution: z.string().optional(),
@@ -525,4 +526,21 @@ export function projectAnnotationOnPage(
     }
   }
   return { x: ann.x, y: ann.y, w: ann.w, h: ann.h };
+}
+
+/**
+ * Sort annotations with unresolved items first (`open` -> `sent` -> `resolved`).
+ * Unresolved items preserve ascending number order; resolved items show most-recent first.
+ */
+export function sortAnnotationsForDisplay<T extends Pick<Annotation, "status" | "number">>(
+  annotations: readonly T[],
+): T[] {
+  const rank = (status: AnnotationStatus): number =>
+    status === "open" ? 0 : status === "sent" ? 1 : 2;
+  return [...annotations].sort((a, b) => {
+    const ra = rank(a.status);
+    const rb = rank(b.status);
+    if (ra !== rb) return ra - rb;
+    return ra === 2 ? b.number - a.number : a.number - b.number;
+  });
 }

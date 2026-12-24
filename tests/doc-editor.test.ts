@@ -1118,7 +1118,7 @@ describe("Dark Doc Editor core engine", () => {
     // 2. Verify native-editor.tsx uses ImeSafeTextInput for all multiline editors and search input, never controlled value=
     const nativeSrc = await readFile(path.resolve("client/native-editor.tsx"), "utf8");
     const imeMatches = nativeSrc.match(/<ImeSafeTextInput\b/g) ?? [];
-    expect(imeMatches.length).toBe(7);
+    expect(imeMatches.length).toBe(8);
     expect(nativeSrc).not.toMatch(/<TextInput[^>]*\bmultiline\b[^>]*\bvalue=/s);
 
     // 3. Verify ImeSafeTextInput itself never passes controlled value= to HostTextInput
@@ -2518,5 +2518,69 @@ describe("Dark Doc Editor core engine", () => {
     const webSrc = await readFile(path.join(process.cwd(), "client/web.ts"), "utf8");
     expect(webSrc).toContain("reloadAll(true, { refreshAgentsToo: false })");
     expect(webSrc).toContain("pendingLiveHtmlRestore");
+  });
+
+  it("25. sorts unresolved annotations first, bumps version on body edit, avoids IME overlap on mobile sheets, caches unsent drafts, and enables annotation editing", async () => {
+    const { sortAnnotationsForDisplay } = await import("../shared/types");
+    const { addAnnotation, updateAnnotation } = await import("../server/store");
+    const { getDocumentVersionInfo } = await import("../server/service");
+
+    // 1. Unresolved-first sorting: open -> sent -> resolved (resolved newest-first), without mutating input
+    const raw = [
+      { id: "a7", number: 7, status: "resolved" as const },
+      { id: "a8", number: 8, status: "resolved" as const },
+      { id: "a9", number: 9, status: "sent" as const },
+      { id: "a10", number: 10, status: "open" as const },
+      { id: "a11", number: 11, status: "open" as const },
+      { id: "a6", number: 6, status: "resolved" as const },
+    ];
+    const sorted = sortAnnotationsForDisplay(raw);
+    expect(sorted.map((a) => a.number)).toEqual([10, 11, 9, 8, 7, 6]);
+    expect(raw.map((a) => a.number)).toEqual([7, 8, 9, 10, 11, 6]);
+
+    // 2. Editing an annotation body updates updatedAt and bumps document version for cross-device sync
+    const ws = await mkdtemp(path.join(os.tmpdir(), "dde-edit-ann-"));
+    try {
+      const htmlPath = path.join(ws, "deck.html");
+      await writeFile(htmlPath, "<html><body><p>Slide</p></body></html>", "utf8");
+      const ann = await addAnnotation(ws, "deck.html", {
+        page: 1,
+        x: 0.2,
+        y: 0.3,
+        blockId: null,
+        quote: "Slide",
+        body: "Initial note",
+      });
+      const v1 = await getDocumentVersionInfo(ws, "deck.html");
+      const updated = await updateAnnotation(
+        ws,
+        "deck.html",
+        ann.id,
+        { body: "Edited note with extra details" },
+        ann.createdAt + 50,
+      );
+      expect(updated.body).toBe("Edited note with extra details");
+      expect(updated.updatedAt).toBe(ann.createdAt + 50);
+      const v2 = await getDocumentVersionInfo(ws, "deck.html");
+      expect(v2.version).not.toBe(v1.version);
+    } finally {
+      await rm(ws, { recursive: true, force: true });
+    }
+
+    // 3. Mobile uses keyboard-safe in-panel overlays (not <Modal>) for pin/edit sheets, caches unsent drafts, sorts unresolved first, and allows editing existing notes
+    const nativeSrc = await readFile(path.join(process.cwd(), "client/native-editor.tsx"), "utf8");
+    expect(nativeSrc).toContain("sortAnnotationsForDisplay(detail.annotations)");
+    expect(nativeSrc).toContain("mobilePinDraftCache");
+    expect(nativeSrc).toContain("mobileAnnEditDraftCache");
+    expect(nativeSrc).toContain("mobileComposeDraftCache");
+    expect(nativeSrc).toContain("openEditAnnotation");
+    expect(nativeSrc).toContain("handleSaveEditAnnotation");
+    expect(nativeSrc).toContain('bottom: Platform.OS === "android" ? keyboardInset : 0');
+    expect(nativeSrc).toContain('keyboardShouldPersistTaps="handled"');
+
+    // 4. Desktop also sorts unresolved first and caches popover drafts
+    const webSrc = await readFile(path.join(process.cwd(), "client/web.ts"), "utf8");
+    expect(webSrc).toContain("sortAnnotationsForDisplay(annotations)");
+    expect(webSrc).toContain("popoverDraftCache");
   });
 });
