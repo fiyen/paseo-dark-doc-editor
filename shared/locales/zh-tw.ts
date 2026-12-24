@@ -225,9 +225,10 @@ export const zhTwMessages: Record<MessageKey, string> = {
   "web.quickPinIdle": "📌 連續標記",
   "web.boxModeIdle": "⬜ 框選標註",
   "web.boxModeActive": "⬜ 退出框選 (Esc)",
-  "web.boxModeIdleTitle": "開啟區域框選（關閉時完全不影響 HTML / PPT 正常點擊與互動操作）",
-  "web.boxModeActiveTitle": "框選模式已開啟：拖曳畫框標註任意區域，點此或按 Esc 恢復正常操作",
-  "web.boxModeBanner": "框選模式：拖曳畫框標註任意區域 · 按 Esc 恢復正常操作",
+  "web.boxModeIdleTitle":
+    "平時直接「右鍵拖曳」或「Alt+單擊元素」即可免切模式框選；點此按鈕（或按 B）可單次框選，放開自動退出",
+  "web.boxModeActiveTitle": "單次框選已開啟：拖曳畫框後自動退出（也可按 Esc 取消）",
+  "web.boxModeBanner": "單次框選：拖曳畫框後自動退出 · 提示：平時直接右鍵拖曳或 Alt+點選元素更順手",
   "web.boxRegionLabel": "框選區域 ({{x}}%, {{y}}% · {{w}}%×{{h}}%)",
   "web.quickPinActiveTitle": "連續標記已開啟：單擊、選字或拖框皆會直接彈出標記框（Enter 儲存），再點一次退出",
   "web.quickPinIdleTitle": "開啟連續標記：連續記多筆待發標記後統一交給 Agent 集中修改",

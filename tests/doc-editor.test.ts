@@ -2654,4 +2654,23 @@ describe("Dark Doc Editor core engine", () => {
     expect(webSrc).toContain("slideshowRotated");
     expect(webSrc).toContain('t("slide.playBtn")');
   });
+
+  it("27. unifies modeless right-drag, Alt element pick, and one-shot box-select auto-exit across HTML, PPT, and Images on desktop", async () => {
+    const { buildLiveHtmlBridgeScript } = await import("../server/html");
+    const bridgeScript = buildLiveHtmlBridgeScript({ sourceTag: "dark-doc-editor-oo", enableTextSelection: false });
+    expect(bridgeScript).toContain("quick-region-selected");
+    expect(bridgeScript).toContain("e.button===2");
+    expect(bridgeScript).toContain("pickHoverEl");
+    expect(bridgeScript).toContain("suppressCtxUntil");
+    expect(bridgeScript).toContain("clearTempSel");
+
+    const webSrc = await readFile(path.join(process.cwd(), "client/web.ts"), "utf8");
+    expect(webSrc).toContain('data.type === "quick-region-selected"');
+    expect(webSrc).toContain("isRightDrag = isVisual && btn === 2");
+    expect(webSrc).toContain("suppressVisualCtxUntil");
+    expect(webSrc).toContain("suppressSlideCtxUntil");
+    expect(webSrc).toContain("findVisualBoxAt");
+    expect(webSrc).toContain("findSlideBoxAt");
+    expect(webSrc).toContain('k === "b"');
+  });
 });

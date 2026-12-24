@@ -3153,6 +3153,13 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     if (hadAny && mode === "canvas") {
       for (const pageNum of pageNodes.keys()) renderPinsForPage(pageNum);
     }
+    if (hadAny && mode === "onlyoffice" && detail && isHtmlExt(detail.ext) && ooIframe?.contentWindow) {
+      try {
+        ooIframe.contentWindow.postMessage({ source: "dark-doc-editor-paseo", type: "clear-selection" }, "*");
+      } catch {
+        // ignore
+      }
+    }
   }
 
   function closePicker(): void {
@@ -3817,6 +3824,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     anchorTargets?: string[];
     anchorText?: string;
     timingStep?: number;
+    htmlHash?: string;
+    htmlPageSig?: string;
+    scrollRatio?: number;
     rects?: HighlightRect[];
     selectorHint?: string;
     selectedText?: string;
@@ -3892,6 +3902,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       anchorTargets: input.anchorTargets,
       anchorText: input.anchorText,
       timingStep: input.timingStep,
+      htmlHash: input.htmlHash,
+      htmlPageSig: input.htmlPageSig,
+      scrollRatio: input.scrollRatio,
       rects: resolvedRects,
       selectorHint: input.selectorHint,
       selectedText,
@@ -5327,7 +5340,11 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       overlay.appendChild(hit);
     }
 
-    // Right-click anywhere on page -> optional numbered pin annotation (Word docs only; keep browser right-click menu on visual media)
+    // Right-click behavior:
+    // - On Word docs: right-click drops a numbered pin annotation directly.
+    // - On Visual Media (PPT / Images / HTML Canvas): right-drag (>= 8px) box-selects directly without toggling any mode;
+    //   plain right-click (< 8px) preserves the normal browser context menu!
+    let suppressVisualCtxUntil = 0;
     if (!isVisual) {
       overlay.addEventListener("contextmenu", (e) => {
         e.preventDefault();
@@ -5349,6 +5366,63 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           clientY: e.clientY,
         });
       });
+    } else {
+      overlay.addEventListener("contextmenu", (e) => {
+        if (Date.now() < suppressVisualCtxUntil) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      });
+    }
+
+    // Visual media: Alt + hover highlights native PPTX shapes directly (Alt + click picks shape cleanly!)
+    let visualHoverEl: MinimalElement | null = null;
+    const clearVisualHover = () => {
+      if (visualHoverEl) {
+        visualHoverEl.remove();
+        visualHoverEl = null;
+      }
+    };
+    const findVisualBoxAt = (nx: number, ny: number): PageBox | null => {
+      let best: PageBox | null = null;
+      let bestArea = Infinity;
+      for (const b of page.boxes) {
+        if (nx >= b.x && nx <= b.x + b.w && ny >= b.y && ny <= b.y + b.h) {
+          const area = b.w * b.h;
+          if (area < bestArea && area < 0.88) {
+            bestArea = area;
+            best = b;
+          }
+        }
+      }
+      return best;
+    };
+    if (isVisual && page.boxes.length > 0) {
+      overlay.addEventListener("mousemove", (e) => {
+        if (!e.altKey) {
+          clearVisualHover();
+          return;
+        }
+        const rect = overlay.getBoundingClientRect();
+        if (!(rect.width > 10) || !(rect.height > 10)) return;
+        const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+        const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+        const hit = findVisualBoxAt(nx, ny);
+        if (!hit) {
+          clearVisualHover();
+          return;
+        }
+        if (!visualHoverEl) {
+          visualHoverEl = el("div", "dde-drag-rect");
+          visualHoverEl.style.pointerEvents = "none";
+          overlay.appendChild(visualHoverEl);
+        }
+        visualHoverEl.style.left = `${hit.x * 100}%`;
+        visualHoverEl.style.top = `${hit.y * 100}%`;
+        visualHoverEl.style.width = `${hit.w * 100}%`;
+        visualHoverEl.style.height = `${hit.h * 100}%`;
+      });
+      overlay.addEventListener("mouseleave", clearVisualHover);
     }
 
     const marqueeHitsBox = (b: PageBox, left: number, top: number, width: number, height: number): boolean => {
@@ -5360,22 +5434,102 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       return ix >= minW && iy >= minH;
     };
 
-    // Unified marquee box selection:
-    // - On Visual Media (HTML/PPT/Images): active ONLY when boxSelectMode is ON (drag anywhere — no Shift required; plain click does NOT pop up rewrite modals).
+    const commitVisualRegionSelection = (left: number, top: number, boxW: number, boxH: number) => {
+      const overlapped = sortedBoxes.filter((b) => marqueeHitsBox(b, left, top, boxW, boxH));
+      const matchedBlockIds: string[] = [];
+      const seenBlockIds = new Set<string>();
+      for (const b of overlapped) {
+        if (b.blockId && !seenBlockIds.has(b.blockId)) {
+          seenBlockIds.add(b.blockId);
+          matchedBlockIds.push(b.blockId);
+        }
+      }
+      const firstBlockId = matchedBlockIds[0] ?? null;
+      const firstBlock = firstBlockId ? blocksById.get(firstBlockId) ?? null : null;
+      const quote = joinCanvasSelectedText(overlapped.map((b) => b.text).join("\n"));
+      const paraParts = matchedBlockIds
+        .map((id) => blocksById.get(id)?.text.trim())
+        .filter((txt): txt is string => Boolean(txt));
+      const regionLabel = t("web.boxRegionLabel", {
+        x: Math.round(left * 100),
+        y: Math.round(top * 100),
+        w: Math.round(boxW * 100),
+        h: Math.round(boxH * 100),
+      });
+      const nativeMatch = matchRegionToNativeElements(page.boxes, {
+        x: left,
+        y: top,
+        w: boxW,
+        h: boxH,
+      });
+      const resolvedBlockId = firstBlockId ?? nativeMatch.blockId;
+      const resolvedBlock = resolvedBlockId ? blocksById.get(resolvedBlockId) ?? null : firstBlock;
+      const resolvedSelText = quote || nativeMatch.anchorText || nativeMatch.selectorHint || regionLabel;
+      const resolvedParaText =
+        paraParts.length > 0 ? paraParts.join("\n") : resolvedBlock?.text || resolvedSelText;
+      const regionRect: HighlightRect[] = [
+        { page: page.page, x: left, y: top, w: boxW, h: boxH, kind: "region" },
+      ];
+      selectTargetForComposer({
+        block: resolvedBlock,
+        blockId: resolvedBlockId,
+        page: page.page,
+        x: left,
+        y: top,
+        w: boxW,
+        h: boxH,
+        saveX: nativeMatch.normRect?.x,
+        saveY: nativeMatch.normRect?.y,
+        saveW: nativeMatch.normRect?.w,
+        saveH: nativeMatch.normRect?.h,
+        coordSpace: nativeMatch.primary ? nativeMatch.coordSpace : undefined,
+        anchorSelector: nativeMatch.anchorSelector,
+        anchorTargets: nativeMatch.anchorTargets,
+        anchorText: nativeMatch.anchorText,
+        timingStep: nativeMatch.timingStep,
+        selectorHint: nativeMatch.selectorHint,
+        rects: regionRect,
+        selectedText: resolvedSelText,
+        paragraphText: resolvedParaText,
+        focusInput: true,
+      });
+      if (!sideOpen) {
+        sideOpen = true;
+        renderSide();
+      }
+      // One-shot toolbar button auto-exits after completing a box
+      if (boxSelectMode) {
+        boxSelectMode = false;
+        for (const entry of pageNodes.values()) {
+          entry.overlay.className = "dde-page-overlay visual-browse";
+        }
+        renderToolbar();
+      }
+    };
+
+    // Unified modeless marquee box selection:
+    // - On Visual Media (PPT / Images / HTML Canvas):
+    //   Right-drag (button === 2) ALWAYS works (unified with Live HTML & PPT Slideshow!),
+    //   Left-drag (>= 8px) and Alt+click/drag ALSO work directly without clicking "Box Select"!
     // - On Word: Shift + drag or drag from blank margin.
     overlay.addEventListener("mousedown", (e) => {
-      if (e.button !== undefined && e.button !== 0) return;
+      const btn = e.button ?? 0;
+      const isRightDrag = isVisual && btn === 2;
+      const isLeftBtn = btn === 0;
+      if (!isLeftBtn && !isRightDrag) return;
       const onBlank = e.target === overlay;
-      if (isVisual) {
-        if (!boxSelectMode) return;
-      } else if (!onBlank && !e.shiftKey) {
+      if (!isVisual && !onBlank && !e.shiftKey) {
         closeSelPill();
         return;
       }
+      const isAltVisual = isVisual && isLeftBtn && Boolean(e.altKey);
       const curSel = window.getSelection?.();
       const hadSelectedTarget = Boolean(selectedTarget);
-      e.preventDefault();
+      if (!isRightDrag) {
+        e.preventDefault();
+      }
       closePopover();
+      clearVisualHover();
       if (curSel && !curSel.isCollapsed) {
         try {
           curSel.removeAllRanges();
@@ -5394,6 +5548,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         clientY: e.clientY,
         wasBlank: onBlank,
         hadSelectedTarget,
+        isRightDrag,
+        isAltVisual,
       };
       let dragEl: MinimalElement | null = null;
 
@@ -5405,7 +5561,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
 
       const onDragMove = (me: MinimalEvent) => {
         const distPx = Math.hypot(me.clientX - start.clientX, me.clientY - start.clientY);
-        if (!dragEl && distPx < 6) return;
+        if (!dragEl && distPx < 8) return;
         if (!dragEl) {
           dragEl = el("div", "dde-drag-rect");
           overlay.appendChild(dragEl);
@@ -5446,6 +5602,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       };
 
       const onDragUp = (ue: MinimalEvent) => {
+        const movedEnough = Boolean(dragEl) || Math.hypot(ue.clientX - start.clientX, ue.clientY - start.clientY) >= 8;
         const rect = overlay.getBoundingClientRect();
         const curX = Math.max(0, Math.min(1, (ue.clientX - rect.left) / Math.max(rect.width, 1)));
         const curY = Math.max(0, Math.min(1, (ue.clientY - rect.top) / Math.max(rect.height, 1)));
@@ -5455,14 +5612,32 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         const height = Math.abs(curY - start.y);
         cleanupDrag();
 
-        if (width >= 0.015 || height >= 0.012) {
+        // Alt + Click on a visual PPT shape picks the exact shape immediately
+        if (start.isAltVisual && !movedEnough) {
+          const hit = findVisualBoxAt(start.x, start.y);
+          if (hit) {
+            lastBoxDragAt = Date.now();
+            commitVisualRegionSelection(hit.x, hit.y, Math.max(0.015, hit.w), Math.max(0.012, hit.h));
+          }
+          return;
+        }
+
+        if (movedEnough && (width >= 0.015 || height >= 0.012)) {
           lastBoxDragAt = Date.now();
+          if (start.isRightDrag) {
+            suppressVisualCtxUntil = Date.now() + 450;
+          }
           if (clickTimer !== null) {
             window.clearTimeout(clickTimer);
             clickTimer = null;
           }
           const boxW = Math.max(0.015, width);
           const boxH = Math.max(0.012, height);
+          if (isVisual) {
+            commitVisualRegionSelection(left, top, boxW, boxH);
+            return;
+          }
+
           const overlapped = sortedBoxes.filter((b) => marqueeHitsBox(b, left, top, boxW, boxH));
           const matchedBlockIds: string[] = [];
           const seenBlockIds = new Set<string>();
@@ -5478,61 +5653,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           const paraParts = matchedBlockIds
             .map((id) => blocksById.get(id)?.text.trim())
             .filter((t): t is string => Boolean(t));
-          const regionLabel = t("web.boxRegionLabel", {
-            x: Math.round(left * 100),
-            y: Math.round(top * 100),
-            w: Math.round(boxW * 100),
-            h: Math.round(boxH * 100),
-          });
-          const fallbackLabel = isVisual ? regionLabel : t("block.pageBoxFallback", { page: page.page });
+          const fallbackLabel = t("block.pageBoxFallback", { page: page.page });
           const selectedText = quote || fallbackLabel;
           const paragraphText = paraParts.length > 0 ? paraParts.join("\n") : selectedText;
-
-          // Visual Media ALWAYS keeps the clean rectangular region outline (never replaces it with text-line stripes and never pops up floating rewrite pills!)
-          if (isVisual) {
-            const nativeMatch = matchRegionToNativeElements(page.boxes, {
-              x: left,
-              y: top,
-              w: boxW,
-              h: boxH,
-            });
-            const resolvedBlockId = firstBlockId ?? nativeMatch.blockId;
-            const resolvedBlock = resolvedBlockId ? blocksById.get(resolvedBlockId) ?? null : firstBlock;
-            const resolvedSelText = quote || nativeMatch.anchorText || nativeMatch.selectorHint || fallbackLabel;
-            const resolvedParaText =
-              paraParts.length > 0 ? paraParts.join("\n") : resolvedBlock?.text || resolvedSelText;
-            const regionRect: HighlightRect[] = [
-              { page: page.page, x: left, y: top, w: boxW, h: boxH, kind: "region" },
-            ];
-            selectTargetForComposer({
-              block: resolvedBlock,
-              blockId: resolvedBlockId,
-              page: page.page,
-              x: left,
-              y: top,
-              w: boxW,
-              h: boxH,
-              saveX: nativeMatch.normRect?.x,
-              saveY: nativeMatch.normRect?.y,
-              saveW: nativeMatch.normRect?.w,
-              saveH: nativeMatch.normRect?.h,
-              coordSpace: nativeMatch.primary ? nativeMatch.coordSpace : undefined,
-              anchorSelector: nativeMatch.anchorSelector,
-              anchorTargets: nativeMatch.anchorTargets,
-              anchorText: nativeMatch.anchorText,
-              timingStep: nativeMatch.timingStep,
-              selectorHint: nativeMatch.selectorHint,
-              rects: regionRect,
-              selectedText: resolvedSelText,
-              paragraphText: resolvedParaText,
-              focusInput: false,
-            });
-            if (!sideOpen) {
-              sideOpen = true;
-              renderSide();
-            }
-            return;
-          }
 
           const highlightRects: HighlightRect[] =
             overlapped.length > 0
@@ -5884,6 +6007,12 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
             // Non-fatal: box coordinates are already captured
           }
         }
+        // One-shot box mode auto-exits immediately so user never has to click "Exit Box"
+        if (boxSelectMode) {
+          boxSelectMode = false;
+          syncIframeBoxOverlay();
+          renderToolbar();
+        }
       };
 
       activeMarqueeCleanup = cleanup;
@@ -5970,7 +6099,16 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       renderToolbar();
     };
 
-    // Click navigation (when Box Select is OFF) + Box-Select drag directly on the projected slide (when ON)
+    // Unified modeless selection on PPT Slideshow:
+    // - Right-drag (button === 2) OR Left-drag (>= 8px) OR Alt+Click/Drag selects directly without toggling Box Select!
+    // - Plain left-click (< 8px) turns slides cleanly; plain right-click (< 8px) keeps normal menu!
+    let suppressSlideCtxUntil = 0;
+    overlay.addEventListener("contextmenu", (e) => {
+      if (Date.now() < suppressSlideCtxUntil) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    });
     const toLocalOverlayPt = (e: MinimalEvent, rect: MinimalRect) => {
       if (slideshowRotated) {
         const u = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
@@ -5984,56 +6122,28 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         h: rect.height,
       };
     };
-    let boxDragStart: { x: number; y: number } | null = null;
-    let boxRectEl: MinimalElement | null = null;
-    overlay.addEventListener("mousedown", (e) => {
-      if (e.button !== 0 || !boxSelectMode) return;
-      e.preventDefault();
-      e.stopPropagation();
-      closePopover();
-      closeSelPill();
-      const rect = overlay.getBoundingClientRect();
-      if (!(rect.width > 10) || !(rect.height > 10)) return;
-      const pt = toLocalOverlayPt(e, rect);
-      boxDragStart = { x: pt.x, y: pt.y };
-      if (boxRectEl) boxRectEl.remove();
-      boxRectEl = el("div", "dde-box-drag");
-      boxRectEl.style.left = `${boxDragStart.x}px`;
-      boxRectEl.style.top = `${boxDragStart.y}px`;
-      boxRectEl.style.width = "0px";
-      boxRectEl.style.height = "0px";
-      overlay.appendChild(boxRectEl);
-    });
-    overlay.addEventListener("mousemove", (e) => {
-      if (!boxDragStart || !boxRectEl) return;
-      const rect = overlay.getBoundingClientRect();
-      const pt = toLocalOverlayPt(e, rect);
-      boxRectEl.style.left = `${Math.min(boxDragStart.x, pt.x)}px`;
-      boxRectEl.style.top = `${Math.min(boxDragStart.y, pt.y)}px`;
-      boxRectEl.style.width = `${Math.abs(pt.x - boxDragStart.x)}px`;
-      boxRectEl.style.height = `${Math.abs(pt.y - boxDragStart.y)}px`;
-    });
-    overlay.addEventListener("mouseup", (e) => {
-      if (!boxDragStart) return;
-      const start = boxDragStart;
-      boxDragStart = null;
-      if (boxRectEl) {
-        boxRectEl.remove();
-        boxRectEl = null;
+    const findSlideBoxAt = (nx: number, ny: number): PageBox | null => {
+      let best: PageBox | null = null;
+      let bestArea = Infinity;
+      for (const b of page.boxes) {
+        if (nx >= b.x && nx <= b.x + b.w && ny >= b.y && ny <= b.y + b.h) {
+          const area = b.w * b.h;
+          if (area < bestArea && area < 0.88) {
+            bestArea = area;
+            best = b;
+          }
+        }
       }
-      const rect = overlay.getBoundingClientRect();
-      if (!(rect.width > 10) || !(rect.height > 10)) return;
-      const pt = toLocalOverlayPt(e, rect);
-      const leftPx = Math.min(start.x, pt.x);
-      const topPx = Math.min(start.y, pt.y);
-      const wPx = Math.abs(pt.x - start.x);
-      const hPx = Math.abs(pt.y - start.y);
-      if (wPx < 8 || hPx < 8) return;
-      lastBoxDragAt = Date.now();
-      const nx = leftPx / Math.max(1, pt.w);
-      const ny = topPx / Math.max(1, pt.h);
-      const nw = wPx / Math.max(1, pt.w);
-      const nh = hPx / Math.max(1, pt.h);
+      return best;
+    };
+    let slideHoverEl: MinimalElement | null = null;
+    const clearSlideHover = () => {
+      if (slideHoverEl) {
+        slideHoverEl.remove();
+        slideHoverEl = null;
+      }
+    };
+    const dispatchSlideSelection = (nx: number, ny: number, nw: number, nh: number, clientX: number, clientY: number) => {
       const matched = matchRegionToNativeElements(page.boxes, { x: nx, y: ny, w: nw, h: nh });
       const quote =
         matched?.anchorText ||
@@ -6044,22 +6154,157 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           .join(" ")
           .slice(0, 200) ||
         t("block.pageBoxFallback", { page: page.page });
-      openAnnotationPopover({
-        page: page.page,
-        x: matched?.normRect ? matched.normRect.x : nx,
-        y: matched?.normRect ? matched.normRect.y : ny,
-        w: matched?.normRect ? matched.normRect.w : nw,
-        h: matched?.normRect ? matched.normRect.h : nh,
-        blockId: matched?.blockId ?? null,
-        quote,
-        coordSpace: matched?.coordSpace,
-        anchorSelector: matched?.anchorSelector,
-        anchorTargets: matched?.anchorTargets,
-        anchorText: matched?.anchorText,
-        timingStep: matched?.timingStep,
-        clientX: e.clientX,
-        clientY: e.clientY,
-      });
+      if (boxSelectMode) {
+        boxSelectMode = false;
+        overlay.className = "dde-page-overlay visual-browse";
+        renderToolbar();
+      }
+      // In browser fullscreen (side panel hidden), pop up the quick note/chat popover right over the slide;
+      // when docked, load directly into the side composer (ready for Save Note / Edit / Ask) and focus input!
+      if (document.fullscreenElement) {
+        openAnnotationPopover({
+          page: page.page,
+          x: matched?.normRect ? matched.normRect.x : nx,
+          y: matched?.normRect ? matched.normRect.y : ny,
+          w: matched?.normRect ? matched.normRect.w : nw,
+          h: matched?.normRect ? matched.normRect.h : nh,
+          blockId: matched?.blockId ?? null,
+          quote,
+          coordSpace: matched?.coordSpace,
+          anchorSelector: matched?.anchorSelector,
+          anchorTargets: matched?.anchorTargets,
+          anchorText: matched?.anchorText,
+          timingStep: matched?.timingStep,
+          clientX,
+          clientY,
+        });
+      } else {
+        const resolvedBlock = matched?.blockId ? detail?.blocks.find((b) => b.id === matched.blockId) ?? null : null;
+        selectTargetForComposer({
+          block: resolvedBlock,
+          blockId: matched?.blockId ?? null,
+          page: page.page,
+          x: nx,
+          y: ny,
+          w: nw,
+          h: nh,
+          saveX: matched?.normRect?.x,
+          saveY: matched?.normRect?.y,
+          saveW: matched?.normRect?.w,
+          saveH: matched?.normRect?.h,
+          coordSpace: matched?.primary ? matched.coordSpace : undefined,
+          anchorSelector: matched?.anchorSelector,
+          anchorTargets: matched?.anchorTargets,
+          anchorText: matched?.anchorText,
+          timingStep: matched?.timingStep,
+          selectorHint: matched?.selectorHint,
+          rects: [{ page: page.page, x: nx, y: ny, w: nw, h: nh, kind: "region" }],
+          selectedText: quote,
+          paragraphText: resolvedBlock?.text || quote,
+          focusInput: true,
+        });
+        if (!sideOpen) {
+          sideOpen = true;
+          renderSide();
+          renderToolbar();
+          renderStage();
+        }
+      }
+    };
+
+    let boxDragStart: { x: number; y: number; clientX: number; clientY: number; isRight: boolean; isAlt: boolean } | null = null;
+    let boxRectEl: MinimalElement | null = null;
+    overlay.addEventListener("mousedown", (e) => {
+      const btn = e.button ?? 0;
+      if (btn !== 0 && btn !== 2) return;
+      const isRight = btn === 2;
+      const isAlt = btn === 0 && Boolean(e.altKey);
+      if (!isRight) e.preventDefault();
+      e.stopPropagation();
+      closePopover();
+      closeSelPill();
+      clearSlideHover();
+      const rect = overlay.getBoundingClientRect();
+      if (!(rect.width > 10) || !(rect.height > 10)) return;
+      const pt = toLocalOverlayPt(e, rect);
+      boxDragStart = { x: pt.x, y: pt.y, clientX: e.clientX, clientY: e.clientY, isRight, isAlt };
+    });
+    overlay.addEventListener("mousemove", (e) => {
+      const rect = overlay.getBoundingClientRect();
+      if (!(rect.width > 10) || !(rect.height > 10)) return;
+      const pt = toLocalOverlayPt(e, rect);
+      if (boxDragStart) {
+        if (!boxRectEl && Math.hypot(e.clientX - boxDragStart.clientX, e.clientY - boxDragStart.clientY) < 8) {
+          return;
+        }
+        if (!boxRectEl) {
+          boxRectEl = el("div", "dde-box-drag");
+          overlay.appendChild(boxRectEl);
+        }
+        boxRectEl.style.left = `${Math.min(boxDragStart.x, pt.x)}px`;
+        boxRectEl.style.top = `${Math.min(boxDragStart.y, pt.y)}px`;
+        boxRectEl.style.width = `${Math.abs(pt.x - boxDragStart.x)}px`;
+        boxRectEl.style.height = `${Math.abs(pt.y - boxDragStart.y)}px`;
+        return;
+      }
+      if (e.altKey && page.boxes.length > 0) {
+        const hit = findSlideBoxAt(pt.x / Math.max(1, pt.w), pt.y / Math.max(1, pt.h));
+        if (!hit) {
+          clearSlideHover();
+          return;
+        }
+        if (!slideHoverEl) {
+          slideHoverEl = el("div", "dde-drag-rect");
+          slideHoverEl.style.pointerEvents = "none";
+          overlay.appendChild(slideHoverEl);
+        }
+        slideHoverEl.style.left = `${hit.x * 100}%`;
+        slideHoverEl.style.top = `${hit.y * 100}%`;
+        slideHoverEl.style.width = `${hit.w * 100}%`;
+        slideHoverEl.style.height = `${hit.h * 100}%`;
+      } else if (slideHoverEl) {
+        clearSlideHover();
+      }
+    });
+    overlay.addEventListener("mouseleave", clearSlideHover);
+    overlay.addEventListener("mouseup", (e) => {
+      if (!boxDragStart) return;
+      const start = boxDragStart;
+      boxDragStart = null;
+      const hadBoxEl = Boolean(boxRectEl);
+      if (boxRectEl) {
+        boxRectEl.remove();
+        boxRectEl = null;
+      }
+      const rect = overlay.getBoundingClientRect();
+      if (!(rect.width > 10) || !(rect.height > 10)) return;
+      const pt = toLocalOverlayPt(e, rect);
+      const dist = Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY);
+
+      if (start.isAlt && dist < 8) {
+        const hit = findSlideBoxAt(pt.x / Math.max(1, pt.w), pt.y / Math.max(1, pt.h));
+        if (hit) {
+          lastBoxDragAt = Date.now();
+          dispatchSlideSelection(hit.x, hit.y, Math.max(0.015, hit.w), Math.max(0.012, hit.h), e.clientX, e.clientY);
+        }
+        return;
+      }
+
+      if (!hadBoxEl && dist < 8) return;
+      const leftPx = Math.min(start.x, pt.x);
+      const topPx = Math.min(start.y, pt.y);
+      const wPx = Math.abs(pt.x - start.x);
+      const hPx = Math.abs(pt.y - start.y);
+      if (wPx < 8 && hPx < 8) return;
+      lastBoxDragAt = Date.now();
+      if (start.isRight) {
+        suppressSlideCtxUntil = Date.now() + 450;
+      }
+      const nx = leftPx / Math.max(1, pt.w);
+      const ny = topPx / Math.max(1, pt.h);
+      const nw = Math.max(0.015, wPx / Math.max(1, pt.w));
+      const nh = Math.max(0.012, hPx / Math.max(1, pt.h));
+      dispatchSlideSelection(nx, ny, nw, nh, e.clientX, e.clientY);
     });
 
     wrap.addEventListener("click", (e) => {
@@ -7969,7 +8214,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     }
     if (fileIsImage) {
       mode = "canvas";
-      boxSelectMode = true;
+      boxSelectMode = false;
     } else if (fileIsHtml) {
       if (!modeUserPicked) mode = "onlyoffice";
       boxSelectMode = false;
@@ -8171,6 +8416,33 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         }
       }
     }
+    // Shortcut `B`: toggle one-shot box select on visual media when not typing in an input
+    if (
+      k === "b" &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      !popoverEl &&
+      !modalEl &&
+      !pickerEl &&
+      detail &&
+      isVisualMediaExt(detail.ext)
+    ) {
+      const activeTag = document.activeElement?.tagName?.toUpperCase() ?? "";
+      if (activeTag !== "INPUT" && activeTag !== "TEXTAREA") {
+        e.preventDefault();
+        boxSelectMode = !boxSelectMode;
+        if (mode === "canvas") {
+          for (const entry of pageNodes.values()) {
+            entry.overlay.className = `dde-page-overlay${boxSelectMode ? " box-mode" : " visual-browse"}`;
+          }
+        } else {
+          syncIframeBoxOverlay();
+        }
+        renderToolbar();
+        return;
+      }
+    }
   };
 
   const onMessage = (e: MinimalEvent) => {
@@ -8202,9 +8474,82 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       anchorTargets?: string[];
       anchorText?: string;
       scrollRatio?: number;
+      left?: number;
+      top?: number;
+      width?: number;
+      height?: number;
       normRect?: { x?: number; y?: number; w?: number; h?: number } | null;
     } | null;
     if (!data || data.source !== "dark-doc-editor-oo") return;
+
+    // Modeless direct right-drag or Alt+click/drag selection from inside Live HTML iframe
+    if (data.type === "quick-region-selected" && detail && isHtmlExt(detail.ext)) {
+      const left = typeof data.left === "number" && Number.isFinite(data.left) ? data.left : 0;
+      const top = typeof data.top === "number" && Number.isFinite(data.top) ? data.top : 0;
+      const boxW = typeof data.width === "number" && Number.isFinite(data.width) ? Math.max(0.015, data.width) : 0.1;
+      const boxH = typeof data.height === "number" && Number.isFinite(data.height) ? Math.max(0.012, data.height) : 0.05;
+      const cleanText = (data.text ?? "").trim();
+      const hint = (data.selectorHint ?? "").trim();
+      const evHash = typeof data.htmlHash === "string" && data.htmlHash.trim() ? data.htmlHash.trim() : undefined;
+      const evPageSig = typeof data.htmlPageSig === "string" && data.htmlPageSig.trim() ? data.htmlPageSig.trim() : undefined;
+      const evSr = typeof data.scrollRatio === "number" && Number.isFinite(data.scrollRatio) ? data.scrollRatio : undefined;
+      if (evHash) liveHtmlHash = evHash;
+      if (evSr !== undefined) liveHtmlScrollRatio = evSr;
+      const nr = data.normRect && typeof data.normRect === "object" ? data.normRect : null;
+      const saveX = nr && typeof nr.x === "number" && Number.isFinite(nr.x) ? nr.x : undefined;
+      const saveY = nr && typeof nr.y === "number" && Number.isFinite(nr.y) ? nr.y : undefined;
+      const saveW = nr && typeof nr.w === "number" && Number.isFinite(nr.w) && nr.w > 0.005 ? nr.w : undefined;
+      const saveH = nr && typeof nr.h === "number" && Number.isFinite(nr.h) && nr.h > 0.005 ? nr.h : undefined;
+      const coordSpace =
+        data.coordSpace === "stage" ||
+        data.coordSpace === "element" ||
+        data.coordSpace === "element_box" ||
+        data.coordSpace === "viewport"
+          ? data.coordSpace
+          : undefined;
+      const anchorSelector =
+        typeof data.anchorSelector === "string" && data.anchorSelector.trim() ? data.anchorSelector.trim() : undefined;
+      const anchorTargets = Array.isArray(data.anchorTargets)
+        ? data.anchorTargets.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 8)
+        : undefined;
+      const anchorText =
+        typeof data.anchorText === "string" && data.anchorText.trim() ? data.anchorText.trim() : undefined;
+      const regionLabel = t("web.boxRegionLabel", {
+        x: Math.round(left * 100),
+        y: Math.round(top * 100),
+        w: Math.round(boxW * 100),
+        h: Math.round(boxH * 100),
+      });
+      selectTargetForComposer({
+        blockId: null,
+        page: 1,
+        x: left,
+        y: top,
+        w: boxW,
+        h: boxH,
+        saveX,
+        saveY,
+        saveW,
+        saveH,
+        coordSpace,
+        anchorSelector,
+        anchorTargets: anchorTargets && anchorTargets.length > 0 ? anchorTargets : undefined,
+        anchorText,
+        selectorHint: hint || undefined,
+        htmlHash: evHash,
+        htmlPageSig: evPageSig,
+        scrollRatio: evSr,
+        selectedText: cleanText || anchorText || hint || regionLabel,
+        paragraphText: cleanText || anchorText || hint || regionLabel,
+        focusInput: true,
+      });
+      if (!sideOpen) {
+        sideOpen = true;
+        renderSide();
+        renderToolbar();
+      }
+      return;
+    }
 
     if (data.type === "region-info" && pendingHtmlRegionReq && data.requestId === pendingHtmlRegionReq.requestId) {
       const req = pendingHtmlRegionReq;

@@ -225,9 +225,10 @@ export const jaMessages: Record<MessageKey, string> = {
   "web.quickPinIdle": "📌 連続ピン",
   "web.boxModeIdle": "⬜ 範囲選択",
   "web.boxModeActive": "⬜ 範囲選択終了 (Esc)",
-  "web.boxModeIdleTitle": "範囲選択モードをオン（オフ時は HTML / PPT の通常操作を一切妨げません）",
-  "web.boxModeActiveTitle": "範囲選択中：ドラッグで枠を描いて指定。再クリックまたは Esc で通常操作に戻ります",
-  "web.boxModeBanner": "範囲選択モード：ドラッグで領域を指定 · Esc で通常操作に戻る",
+  "web.boxModeIdleTitle":
+    "右ドラッグや Alt+クリックでいつでも直接選択可能 · ボタン（または B）で単発の範囲選択（終了時に自動解除）",
+  "web.boxModeActiveTitle": "単発範囲選択中：ドラッグ完了で自動解除（Esc でキャンセル）",
+  "web.boxModeBanner": "単発範囲選択：ドラッグ後に自動解除 · ヒント：普段は右ドラッグや Alt+クリックが使えます",
   "web.boxRegionLabel": "選択領域 ({{x}}%, {{y}}% · {{w}}%×{{h}}%)",
   "web.quickPinActiveTitle": "連続ピン中：クリックや範囲選択で即メモ追加（Enter で保存）。再クリックで終了",
   "web.quickPinIdleTitle": "連続ピンを有効にして複数メモをまとめて Agent に送信",

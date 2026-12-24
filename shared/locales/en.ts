@@ -223,9 +223,10 @@ export const enMessages = {
   "web.quickPinIdle": "📌 Batch Pin",
   "web.boxModeIdle": "⬜ Box Select",
   "web.boxModeActive": "⬜ Exit Box (Esc)",
-  "web.boxModeIdleTitle": "Enable region box selection (when off, normal HTML / PPT clicks and interactions are completely untouched)",
-  "web.boxModeActiveTitle": "Box select active: drag a rectangle to mark any region; click again or press Esc to return to normal interaction",
-  "web.boxModeBanner": "Box Select mode: drag to mark any region · Press Esc to resume normal interaction",
+  "web.boxModeIdleTitle":
+    "Right-drag anywhere or Alt+click elements directly without toggling; click here (or press B) for one-shot box select",
+  "web.boxModeActiveTitle": "One-shot box select active: drag to mark any region (auto-exits on release), or press Esc to cancel",
+  "web.boxModeBanner": "One-shot Box Select: drag to mark any region (auto-exits on release) · Tip: Right-drag or Alt+click works anytime",
   "web.boxRegionLabel": "Region ({{x}}%, {{y}}% · {{w}}%×{{h}}%)",
   "web.quickPinActiveTitle": "Batch pinning active: click, select, or drag-box to add notes quickly (Enter saves). Click again to exit",
   "web.quickPinIdleTitle": "Enable batch pinning to collect multiple notes before sending to Agent",

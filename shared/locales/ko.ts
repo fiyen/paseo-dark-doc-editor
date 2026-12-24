@@ -225,9 +225,10 @@ export const koMessages: Record<MessageKey, string> = {
   "web.quickPinIdle": "📌 연속 메모",
   "web.boxModeIdle": "⬜ 영역 선택",
   "web.boxModeActive": "⬜ 영역 선택 종료 (Esc)",
-  "web.boxModeIdleTitle": "영역 박스 선택 켜기 (끄면 HTML / PPT의 일반 클릭·상호작용을 전혀 방해하지 않습니다)",
-  "web.boxModeActiveTitle": "영역 선택 중: 드래그하여 영역을 지정하세요. 다시 클릭하거나 Esc로 일반 조작 복귀",
-  "web.boxModeBanner": "영역 선택 모드: 드래그로 영역 지정 · Esc로 일반 조작 복귀",
+  "web.boxModeIdleTitle":
+    "평소 오른쪽 드래그 또는 Alt+클릭으로 모드 전환 없이 바로 선택 · 이 버튼(또는 B)은 1회 선택 후 자동 해제",
+  "web.boxModeActiveTitle": "1회 영역 선택 중: 드래그 완료 시 자동 해제 (Esc로 취소)",
+  "web.boxModeBanner": "1회 영역 선택: 드래그 후 자동 해제 · 팁: 평소에는 오른쪽 드래그나 Alt+클릭이 더 빠릅니다",
   "web.boxRegionLabel": "선택 영역 ({{x}}%, {{y}}% · {{w}}%×{{h}}%)",
   "web.quickPinActiveTitle": "연속 메모 활성: 클릭/드래그 시 바로 메모 입력(Enter 저장). 다시 클릭해 종료",
   "web.quickPinIdleTitle": "연속 메모를 켜고 여러 메모를 모은 뒤 Agent에 한 번에 전송",
