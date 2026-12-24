@@ -2206,6 +2206,61 @@ describe("Dark Doc Editor core engine", () => {
     quoteEl.innerText = "完全不同的另一阶段内容";
     onMsg!({ data: { source: "dark-doc-editor-paseo", type: "set-markers", markers: [marker] } });
     expect(createdChildren).toHaveLength(0);
+
+    // 6. Shared-header container swaps inner view across 3 states (Tree -> DAG -> 2D Table) while header stays identical:
+    // dual-end & multi-segment content check must keep marker strictly on the matching state only!
+    const sharedHeader = "搜索树 → 有向无环图 → 二维表格 同一份计算换一种排法 ";
+    const state1Body = "越往下层，重复出现的（剩余件数，剩余容量）越多 第 1 步（展开搜索树）：标绿的两个 (2, 4) 面临完全相同的剩余问题。";
+    const state2Body = "多条路径汇聚到同一状态节点，节点数大幅缩减、不再翻倍 第 2 步（合并同状态成图）：树坍缩为有向无环图。";
+    const state3Body = "剩余件数 剩余容量 j=0 j=1 j=2 第 3 步（对齐成二维表）：每格只看下一行两格。";
+    parentCard.innerText = sharedHeader + state1Body;
+    quoteEl.innerText = "其他无关子块";
+    // Box the whole parentCard on State 1
+    onMsg!({
+      data: {
+        source: "dark-doc-editor-paseo",
+        type: "inspect-region",
+        requestId: "swap1",
+        left: 438 / 880,
+        top: 258 / 900,
+        width: 384 / 880,
+        height: 404 / 900,
+      },
+    });
+    const swapReply = posted.find((m) => m.type === "region-info" && m.requestId === "swap1");
+    expect(swapReply?.anchorSelector).toBe("#cardR");
+    // Child semantic target [data-e="r12e"] inside #cardR must be retained in anchorTargets (not discarded!)
+    expect(swapReply?.anchorTargets).toContain('[data-e="r12e"]');
+    const swapMarker = {
+      id: "m-swap",
+      number: 8,
+      status: "open",
+      x: 0,
+      y: 0,
+      w: 1,
+      h: 1,
+      coordSpace: "element",
+      anchorSelector: "#cardR",
+      anchorTargets: swapReply?.anchorTargets,
+      anchorText: swapReply?.anchorText,
+      htmlHash: "#1-2",
+      body: "Check tree diagram",
+    };
+    // Visible on State 1
+    onMsg!({ data: { source: "dark-doc-editor-paseo", type: "set-markers", markers: [swapMarker] } });
+    expect(createdChildren.length).toBeGreaterThanOrEqual(2);
+    // Swaps to State 2 (same header, different body!) -> MUST HIDE
+    parentCard.innerText = sharedHeader + state2Body;
+    onMsg!({ data: { source: "dark-doc-editor-paseo", type: "set-markers", markers: [swapMarker] } });
+    expect(createdChildren).toHaveLength(0);
+    // Swaps to State 3 (same header, table body!) -> MUST HIDE
+    parentCard.innerText = sharedHeader + state3Body;
+    onMsg!({ data: { source: "dark-doc-editor-paseo", type: "set-markers", markers: [swapMarker] } });
+    expect(createdChildren).toHaveLength(0);
+    // Returns to State 1 -> APPEARS AGAIN!
+    parentCard.innerText = sharedHeader + state1Body;
+    onMsg!({ data: { source: "dark-doc-editor-paseo", type: "set-markers", markers: [swapMarker] } });
+    expect(createdChildren.length).toBeGreaterThanOrEqual(2);
   });
 
   it("23. PPTX OOXML extractor parses slideId, shape geometry with group transforms, <p:timing> click steps, region matching, dynamic projection, and prompt metadata", async () => {
