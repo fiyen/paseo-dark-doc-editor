@@ -5,7 +5,7 @@ import {
   useTranslation,
 } from "@getpaseo/plugin/client";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { Pressable, ScrollView, Text, View } from "react-native";
 import {
   createTranslator,
   resolveUiLocale,
@@ -21,6 +21,7 @@ import {
 } from "../shared/settings";
 import type { EngineStatus, FontSyncStatus, PreferredMode } from "../shared/types";
 import { pluginMessages } from "./i18n";
+import { ImeSafeTextInput } from "./ime-safe-input";
 
 export function DocEditorSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(editorSettings);
@@ -30,6 +31,7 @@ export function DocEditorSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const syncFonts = useRpc(syncFontsRpc);
 
   const [draft, setDraft] = useState<EditorSettings>(DEFAULT_SETTINGS);
+  const [formResetSeq, setFormResetSeq] = useState(0);
   const syncedRevisionRef = useRef<string | null>(null);
   const [engine, setEngine] = useState<EngineStatus | null>(null);
   const [fontStatus, setFontStatus] = useState<FontSyncStatus | null>(null);
@@ -52,6 +54,7 @@ export function DocEditorSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     ) {
       syncedRevisionRef.current = readyRevision;
       setDraft(readyValues);
+      setFormResetSeq((n) => n + 1);
     }
   }, [settings.status, readyRevision, readyValues]);
 
@@ -125,6 +128,7 @@ export function DocEditorSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     const ok = await settings.save(toSave, settings.revision);
     if (ok) {
       setDraft(toSave);
+      setFormResetSeq((n) => n + 1);
       setNotice(t("settings.savedNotice"));
       void checkEngines();
     }
@@ -136,6 +140,7 @@ export function DocEditorSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     if (ok) {
       syncedRevisionRef.current = null;
       setDraft(DEFAULT_SETTINGS);
+      setFormResetSeq((n) => n + 1);
       setNotice(t("settings.resetNotice"));
       void checkEngines();
     }
@@ -385,10 +390,11 @@ export function DocEditorSettingsScreen({ theme, layout }: PluginSurfaceProps) {
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
           {t("settings.ooUrlLabel")}
         </Text>
-        <TextInput
+        <ImeSafeTextInput
           style={inputStyle}
-          value={draft.onlyofficeUrl}
-          onChangeText={(onlyofficeUrl) => setDraft((prev) => ({ ...prev, onlyofficeUrl }))}
+          initialValue={draft.onlyofficeUrl}
+          resetKey={`ooUrl:${formResetSeq}`}
+          onValueChange={(onlyofficeUrl) => setDraft((prev) => ({ ...prev, onlyofficeUrl }))}
           placeholder="http://127.0.0.1:8088"
           placeholderTextColor={theme.colors.foregroundMuted}
         />
@@ -396,10 +402,11 @@ export function DocEditorSettingsScreen({ theme, layout }: PluginSurfaceProps) {
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, marginTop: 10 }}>
           {t("settings.ooUserLabel")}
         </Text>
-        <TextInput
+        <ImeSafeTextInput
           style={inputStyle}
-          value={draft.onlyofficeUserName}
-          onChangeText={(onlyofficeUserName) =>
+          initialValue={draft.onlyofficeUserName}
+          resetKey={`ooUser:${formResetSeq}`}
+          onValueChange={(onlyofficeUserName) =>
             setDraft((prev) => ({ ...prev, onlyofficeUserName }))
           }
           placeholder="Reviewer"
@@ -412,10 +419,11 @@ export function DocEditorSettingsScreen({ theme, layout }: PluginSurfaceProps) {
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, marginTop: 10 }}>
           {t("settings.ooJwtLabel")}
         </Text>
-        <TextInput
+        <ImeSafeTextInput
           style={inputStyle}
-          value={draft.onlyofficeJwtSecret}
-          onChangeText={(onlyofficeJwtSecret) =>
+          initialValue={draft.onlyofficeJwtSecret}
+          resetKey={`ooJwt:${formResetSeq}`}
+          onValueChange={(onlyofficeJwtSecret) =>
             setDraft((prev) => ({ ...prev, onlyofficeJwtSecret }))
           }
           placeholder={t("settings.ooJwtPlaceholder")}
@@ -426,10 +434,11 @@ export function DocEditorSettingsScreen({ theme, layout }: PluginSurfaceProps) {
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, marginTop: 10 }}>
           {t("settings.ooContainerHostLabel")}
         </Text>
-        <TextInput
+        <ImeSafeTextInput
           style={inputStyle}
-          value={draft.onlyofficeHostForContainer}
-          onChangeText={(onlyofficeHostForContainer) =>
+          initialValue={draft.onlyofficeHostForContainer}
+          resetKey={`ooHost:${formResetSeq}`}
+          onValueChange={(onlyofficeHostForContainer) =>
             setDraft((prev) => ({ ...prev, onlyofficeHostForContainer }))
           }
           placeholder={t("settings.ooContainerHostPlaceholder")}

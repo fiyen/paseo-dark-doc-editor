@@ -8,6 +8,25 @@ Dual-mode Word & WPS document editor and AI collaboration workspace plugin for [
 
 ---
 
+## Screenshots / 界面预览
+
+### Desktop / Web — ONLYOFFICE + Native `AgentChat` Split Workspace
+![Desktop ONLYOFFICE & AgentChat workspace](assets/screenshot-desktop-workspace.jpg)
+
+### Desktop — Targeted Paragraph Selection & Instant Edit / Q&A
+![Targeted paragraph edit and Q&A](assets/screenshot-desktop-targeted-edit.jpg)
+
+### Mobile (Android / iOS) — Document Pages, Native `AgentChat`, and Pin Annotations
+<table>
+  <tr>
+    <td align="center" width="33%"><img src="assets/screenshot-mobile-doc.jpg" alt="Mobile document page viewer" /><br/><sub>Paginated Document View</sub></td>
+    <td align="center" width="33%"><img src="assets/screenshot-mobile-chat.jpg" alt="Mobile native AgentChat" /><br/><sub>Native AgentChat</sub></td>
+    <td align="center" width="33%"><img src="assets/screenshot-mobile-notes.jpg" alt="Mobile pin annotations" /><br/><sub>Annotations & Resolution</sub></td>
+  </tr>
+</table>
+
+---
+
 ## Install via AI Agent / 让 AI 帮你一键安装
 
 This repository ships with a deterministic, machine-readable installation playbook ([`INSTALL_FOR_AI.md`](INSTALL_FOR_AI.md)) and [`llms.txt`](llms.txt) for Antigravity, Claude Code, Codex, Cursor, and Paseo Agents.

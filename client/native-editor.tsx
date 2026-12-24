@@ -64,6 +64,7 @@ import {
 } from "../shared/mobile-reader-html";
 import { isChineseLocale } from "../shared/i18n";
 import { type AgentOption, listWorkspaceAgents, sendMessageToAgent } from "./agents";
+import { ImeSafeTextInput } from "./ime-safe-input";
 import { usePluginI18n } from "./i18n";
 import { useMobileInsets } from "./native-insets";
 import {
@@ -152,11 +153,17 @@ export function NativeDocEditor({
   const [docPickerOpen, setDocPickerOpen] = useState(false);
   const [agentPickerOpen, setAgentPickerOpen] = useState(false);
 
-  // Selected paragraph action modal & direct lossless edit state
+  // Selected paragraph action modal & direct lossless edit state (uncontrolled refs for Android CJK IME safety)
   const [actionBlock, setActionBlock] = useState<DocBlock | null>(null);
   const [inlineEditing, setInlineEditing] = useState(false);
-  const [editingBlockText, setEditingBlockText] = useState("");
+  const [editingBlockDraft, setEditingBlockDraft] = useState({ text: "", seq: 0 });
+  const editingBlockTextRef = useRef("");
   const [savingBlock, setSavingBlock] = useState(false);
+
+  const resetEditingBlock = useCallback((text: string) => {
+    editingBlockTextRef.current = text;
+    setEditingBlockDraft((prev) => ({ text, seq: prev.seq + 1 }));
+  }, []);
 
   // Draft pin modal (文档 pages view)
   const [draftPin, setDraftPin] = useState<{
@@ -166,7 +173,15 @@ export function NativeDocEditor({
     blockId: string | null;
     quote: string;
   } | null>(null);
-  const [draftPinBody, setDraftPinBody] = useState("");
+  const [draftPinDraft, setDraftPinDraft] = useState({ text: "", seq: 0 });
+  const draftPinBodyRef = useRef("");
+  const [draftPinHasText, setDraftPinHasText] = useState(false);
+
+  const resetDraftPinBody = useCallback((text: string) => {
+    draftPinBodyRef.current = text;
+    setDraftPinHasText(text.trim().length > 0);
+    setDraftPinDraft((prev) => ({ text, seq: prev.seq + 1 }));
+  }, []);
 
   // Direct tap-to-select & native long-press free selection state on the Word page
   const [pageSelection, setPageSelection] = useState<{
@@ -180,7 +195,12 @@ export function NativeDocEditor({
     isFree?: boolean;
   } | null>(null);
   const [quoteTrimOpen, setQuoteTrimOpen] = useState(false);
-  const [quoteTrimDraft, setQuoteTrimDraft] = useState("");
+  const [quoteTrimDraft, setQuoteTrimDraft] = useState({ text: "", seq: 0 });
+  const quoteTrimDraftRef = useRef("");
+  const resetQuoteTrimDraft = useCallback((text: string) => {
+    quoteTrimDraftRef.current = text;
+    setQuoteTrimDraft((prev) => ({ text, seq: prev.seq + 1 }));
+  }, []);
   const pinTappedAtRef = useRef(0);
 
   // Word native comment popup
@@ -209,8 +229,16 @@ export function NativeDocEditor({
   const [composerMode, setComposerMode] = useState<MobileComposerMode>("edit");
   const [selectedNativeIds, setSelectedNativeIds] = useState<string[]>([]);
   const [selectedEditIds, setSelectedEditIds] = useState<string[]>([]);
-  const [extraInstruction, setExtraInstruction] = useState("");
+  const [extraInstructionDraft, setExtraInstructionDraft] = useState({ text: "", seq: 0 });
+  const extraInstructionRef = useRef("");
+  const [extraInstructionHasText, setExtraInstructionHasText] = useState(false);
   const [sending, setSending] = useState(false);
+
+  const resetExtraInstruction = useCallback((text: string) => {
+    extraInstructionRef.current = text;
+    setExtraInstructionHasText(text.trim().length > 0);
+    setExtraInstructionDraft((prev) => ({ text, seq: prev.seq + 1 }));
+  }, []);
 
   const mobileComposerSelector = useMemo(
     () => (selectedAgentId ? { agentId: selectedAgentId } : { focused: true as const }),
@@ -505,7 +533,7 @@ export function NativeDocEditor({
           blockId: hit?.blockId ?? null,
           quote: block?.text || hit?.box.text || "",
         });
-        setDraftPinBody("");
+        resetDraftPinBody("");
         return;
       }
 
@@ -766,7 +794,7 @@ export function NativeDocEditor({
           blockId: bid,
           quote: block?.text || hit?.box.text || "",
         });
-        setDraftPinBody("");
+        resetDraftPinBody("");
         return;
       }
       if (ev.type === "free-selection") {
@@ -865,7 +893,8 @@ export function NativeDocEditor({
   };
 
   const handleSavePin = async () => {
-    if (!selectedPath || !draftPin || !draftPinBody.trim()) return;
+    const cleanBody = draftPinBodyRef.current.trim();
+    if (!selectedPath || !draftPin || !cleanBody) return;
     try {
       const res = await callAddAnn({
         workspaceId,
@@ -875,11 +904,11 @@ export function NativeDocEditor({
         y: draftPin.y,
         blockId: draftPin.blockId,
         quote: draftPin.quote,
-        body: draftPinBody.trim(),
+        body: cleanBody,
       });
       setDetail((prev) => (prev ? { ...prev, annotations: [...prev.annotations, res.annotation] } : prev));
       setDraftPin(null);
-      setDraftPinBody("");
+      resetDraftPinBody("");
       setPinMode(false);
       notify(t("mobile.pinAdded", { num: res.annotation.number }), "success");
     } catch (err) {
@@ -895,7 +924,7 @@ export function NativeDocEditor({
         workspaceId,
         relPath: selectedPath,
         blockId: actionBlock.id,
-        newText: editingBlockText,
+        newText: editingBlockTextRef.current,
         expectedVersion: detail.version,
       });
       setActionBlock(null);
@@ -923,7 +952,7 @@ export function NativeDocEditor({
       const zh = isChineseLocale(locale);
 
       if (isAsk) {
-        const cleanInst = extraInstruction.trim();
+        const cleanInst = extraInstructionRef.current.trim();
         if (!cleanInst) throw new Error(t("mobile.needAskInput"));
         if (selectedTarget && selectedPath && detail) {
           const loc = selectedTarget.blockId ? blockPageMap.get(selectedTarget.blockId) : null;
@@ -957,7 +986,7 @@ export function NativeDocEditor({
               : `[DarkDocAsk] (Read-only Q&A mode: do NOT modify any document files.)\n\n${cleanInst}`;
           await sendMessageToAgent(paseo, targetAgentId, askPrompt);
         }
-        setExtraInstruction("");
+        resetExtraInstruction("");
         setTab("chat");
         notify(t("mobile.askedNotice", { title: chosen?.title ?? targetAgentId.slice(0, 8) }), "info");
         return;
@@ -965,7 +994,7 @@ export function NativeDocEditor({
 
       if (!selectedPath || !detail) return;
       if (!forceBatch && selectedTarget) {
-        const cleanInst = extraInstruction.trim();
+        const cleanInst = extraInstructionRef.current.trim();
         if (!cleanInst) throw new Error(t("mobile.needEditInput"));
         const loc = selectedTarget.blockId ? blockPageMap.get(selectedTarget.blockId) : null;
         const res = await callDispatchBlock({
@@ -991,7 +1020,7 @@ export function NativeDocEditor({
           setDetail((prev) => (prev ? { ...prev, annotations: [...prev.annotations, res.annotation!] } : prev));
         }
         setSelectedTarget(null);
-        setExtraInstruction("");
+        resetExtraInstruction("");
         setTab("chat");
         notify(t("mobile.dispatchedNotice", { title: chosen?.title ?? targetAgentId.slice(0, 8) }), "success");
         return;
@@ -1005,12 +1034,12 @@ export function NativeDocEditor({
         includeNativeComments: selectedNativeIds.length > 0,
         includeTrackedChanges: false,
         includeUserEdits: selectedEditIds.length > 0,
-        extraInstruction: extraInstruction.trim() || undefined,
+        extraInstruction: extraInstructionRef.current.trim() || undefined,
         markSent: true,
         locale,
       });
       await sendMessageToAgent(paseo, targetAgentId, prepared.prompt);
-      setExtraInstruction("");
+      resetExtraInstruction("");
       setTab("chat");
       notify(t("mobile.batchSentNotice", { title: chosen?.title ?? "Agent" }), "success");
       await loadListAndDoc(selectedPath);
@@ -1035,11 +1064,11 @@ export function NativeDocEditor({
   ) => {
     setSelectedTarget(target);
     setComposerMode(mode);
-    if (prefill) setExtraInstruction(prefill);
+    if (prefill) resetExtraInstruction(prefill);
     setActionBlock(null);
     setInlineEditing(false);
     setDraftPin(null);
-    setDraftPinBody("");
+    resetDraftPinBody("");
     setPageSelection(null);
     setInspectComments(null);
     setQuoteTrimOpen(false);
@@ -1449,10 +1478,12 @@ export function NativeDocEditor({
                     gap: 6,
                   }}
                 >
-                  <TextInput
+                  <ImeSafeTextInput
                     multiline
-                    value={extraInstruction}
-                    onChangeText={setExtraInstruction}
+                    initialValue={extraInstructionDraft.text}
+                    resetKey={extraInstructionDraft.seq}
+                    valueRef={extraInstructionRef}
+                    onNonEmptyChange={setExtraInstructionHasText}
                     placeholder={
                       composerMode === "ask"
                         ? t("mobile.askSelectedPlaceholder")
@@ -1511,7 +1542,7 @@ export function NativeDocEditor({
                     </View>
 
                     <Pressable
-                      disabled={sending || agents.length === 0 || !extraInstruction.trim()}
+                      disabled={sending || agents.length === 0 || !extraInstructionHasText}
                       onPress={() => void handleSendToAgent(false)}
                       style={{
                         height: 34,
@@ -1522,7 +1553,7 @@ export function NativeDocEditor({
                         justifyContent: "center",
                         gap: 4,
                         backgroundColor: composerMode === "ask" ? ASK_BLUE : colors.accent,
-                        opacity: sending || agents.length === 0 || !extraInstruction.trim() ? 0.4 : 1,
+                        opacity: sending || agents.length === 0 || !extraInstructionHasText ? 0.4 : 1,
                       }}
                     >
                       <Icon
@@ -1741,7 +1772,7 @@ export function NativeDocEditor({
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                   <Pressable
                     onPress={() => {
-                      setQuoteTrimDraft(pageSelection.selectedText || pageSelection.quote);
+                      resetQuoteTrimDraft(pageSelection.selectedText || pageSelection.quote);
                       setQuoteTrimOpen(true);
                     }}
                     style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 5 }}
@@ -1875,7 +1906,7 @@ export function NativeDocEditor({
                             blockId: pageSelection.blockIds[0] ?? null,
                             quote: pageSelection.selectedText || pageSelection.quote,
                           });
-                          setDraftPinBody("");
+                          resetDraftPinBody("");
                         }}
                         style={{
                           flex: 0.9,
@@ -1897,7 +1928,7 @@ export function NativeDocEditor({
                         const blk = detail.blocks.find((b) => b.id === pageSelection.blockIds[0]);
                         if (!blk) return;
                         setActionBlock(blk);
-                        setEditingBlockText(blk.text);
+                        resetEditingBlock(blk.text);
                         setInlineEditing(true);
                       }}
                       style={{
@@ -2316,13 +2347,16 @@ export function NativeDocEditor({
                     {t("mobile.preserveMathImg")}
                   </Text>
                 ) : null}
-                <TextInput
+                <ImeSafeTextInput
                   multiline
                   autoFocus
-                  value={editingBlockText}
-                  onChangeText={setEditingBlockText}
+                  scrollEnabled
+                  initialValue={editingBlockDraft.text}
+                  resetKey={`${actionBlock.id}:${editingBlockDraft.seq}`}
+                  valueRef={editingBlockTextRef}
                   style={{
                     minHeight: 120,
+                    maxHeight: 280,
                     backgroundColor: colors.surface1,
                     color: colors.foreground,
                     borderColor: colors.border,
@@ -2467,7 +2501,10 @@ export function NativeDocEditor({
                 <View style={{ flexDirection: "row", gap: 8 }}>
                   {detail?.canDirectEditBlocks ? (
                     <Pressable
-                      onPress={() => setInlineEditing(true)}
+                      onPress={() => {
+                        resetEditingBlock(actionBlock.text);
+                        setInlineEditing(true);
+                      }}
                       style={{
                         flex: 1,
                         paddingVertical: 10,
@@ -2540,15 +2577,18 @@ export function NativeDocEditor({
                   “{draftPin.quote}”
                 </Text>
               ) : null}
-              <TextInput
+              <ImeSafeTextInput
                 multiline
                 autoFocus
-                value={draftPinBody}
-                onChangeText={setDraftPinBody}
+                initialValue={draftPinDraft.text}
+                resetKey={draftPinDraft.seq}
+                valueRef={draftPinBodyRef}
+                onNonEmptyChange={setDraftPinHasText}
                 placeholder={t("mobile.pinInputPlaceholder")}
                 placeholderTextColor={colors.foregroundMuted}
                 style={{
                   minHeight: 80,
+                  maxHeight: 220,
                   backgroundColor: colors.surface1,
                   color: colors.foreground,
                   borderColor: colors.border,
@@ -2561,7 +2601,7 @@ export function NativeDocEditor({
               />
               <View style={{ flexDirection: "row", gap: 8 }}>
                 <Pressable
-                  onPress={() => attachTargetAndGoChat(draftPin, "ask", draftPinBody.trim() || undefined)}
+                  onPress={() => attachTargetAndGoChat(draftPin, "ask", draftPinBodyRef.current.trim() || undefined)}
                   style={{
                     flex: 1,
                     paddingVertical: 10,
@@ -2575,7 +2615,7 @@ export function NativeDocEditor({
                   </Text>
                 </Pressable>
                 <Pressable
-                  onPress={() => attachTargetAndGoChat(draftPin, "edit", draftPinBody.trim() || undefined)}
+                  onPress={() => attachTargetAndGoChat(draftPin, "edit", draftPinBodyRef.current.trim() || undefined)}
                   style={{
                     flex: 1,
                     paddingVertical: 10,
@@ -2589,7 +2629,7 @@ export function NativeDocEditor({
                   </Text>
                 </Pressable>
                 <Pressable
-                  disabled={!draftPinBody.trim()}
+                  disabled={!draftPinHasText}
                   onPress={() => void handleSavePin()}
                   style={{
                     flex: 1,
@@ -2597,7 +2637,7 @@ export function NativeDocEditor({
                     borderRadius: 8,
                     backgroundColor: colors.accent,
                     alignItems: "center",
-                    opacity: draftPinBody.trim() ? 1 : 0.45,
+                    opacity: draftPinHasText ? 1 : 0.45,
                   }}
                 >
                   <Text style={{ color: colors.accentForeground, fontWeight: "700", fontSize: 12.5 }}>
@@ -2729,12 +2769,14 @@ export function NativeDocEditor({
               <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
                 {t("mobile.excerptModalHint")}
               </Text>
-              <TextInput
+              <ImeSafeTextInput
                 multiline
-                value={quoteTrimDraft}
-                onChangeText={setQuoteTrimDraft}
+                initialValue={quoteTrimDraft.text}
+                resetKey={quoteTrimDraft.seq}
+                valueRef={quoteTrimDraftRef}
                 style={{
                   minHeight: 110,
+                  maxHeight: 240,
                   backgroundColor: colors.surface1,
                   color: colors.foreground,
                   borderColor: colors.border,
@@ -2755,7 +2797,7 @@ export function NativeDocEditor({
                         page: pageSelection.page,
                         x: pageSelection.x,
                         y: pageSelection.y,
-                        selectedText: quoteTrimDraft.trim() || undefined,
+                        selectedText: quoteTrimDraftRef.current.trim() || undefined,
                         quote: pageSelection.quote,
                       },
                       "ask",
@@ -2781,7 +2823,7 @@ export function NativeDocEditor({
                         page: pageSelection.page,
                         x: pageSelection.x,
                         y: pageSelection.y,
-                        selectedText: quoteTrimDraft.trim() || undefined,
+                        selectedText: quoteTrimDraftRef.current.trim() || undefined,
                         quote: pageSelection.quote,
                       },
                       "edit",

@@ -5,7 +5,14 @@
   "translations": {
     "zh-CN": {
       "name": "Dark Doc Editor 文档编辑器",
-      "description": "双模式 Word/WPS 文档编辑器（ONLYOFFICE 所见即所得 + 零 Docker 依赖的高保真分页批注与无损改字），原生融合 Paseo 会话与 Agent 协同改稿工具。"
+      "description": "双模式 Word/WPS 文档编辑器（ONLYOFFICE 所见即所得 + 零 Docker 依赖的高保真分页批注与无损改字），原生融合 Paseo 会话与 Agent 协同改稿工具。",
+      "media": [
+        "assets/screenshot-desktop-workspace.jpg",
+        "assets/screenshot-desktop-targeted-edit.jpg",
+        "assets/screenshot-mobile-doc.jpg",
+        "assets/screenshot-mobile-chat.jpg",
+        "assets/screenshot-mobile-notes.jpg"
+      ]
     },
     "zh-TW": {
       "name": "Dark Doc Editor 文件編輯器",
@@ -20,7 +27,13 @@
       "description": "듀얼 모드 Word/WPS 문서 편집기(ONLYOFFICE WYSIWYG + Docker 없는 Canvas 무손실 편집) 및 네이티브 AgentChat 협업 도구."
     }
   },
-  "media": [],
+  "media": [
+    "assets/screenshot-desktop-workspace.jpg",
+    "assets/screenshot-desktop-targeted-edit.jpg",
+    "assets/screenshot-mobile-doc.jpg",
+    "assets/screenshot-mobile-chat.jpg",
+    "assets/screenshot-mobile-notes.jpg"
+  ],
   "build": [
     ["npm", "ci", "--omit=dev", "--ignore-scripts"]
   ],

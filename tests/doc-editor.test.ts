@@ -52,6 +52,7 @@ import {
   stripAiCommentPrefix,
 } from "../shared/types";
 import { sendMessageToAgent } from "../client/agents";
+import { computeNonEmptyTransition } from "../shared/ime-input";
 import { LocalBridgeServer, signJwtHs256 } from "../server/bridge";
 import { computeBlockDiffs, parseDocxBuffer, patchDocxBuffer } from "../server/ooxml";
 import { renderDocumentPages } from "../server/renderer";
@@ -1078,5 +1079,25 @@ describe("Dark Doc Editor core engine", () => {
     } finally {
       await bridge.close();
     }
+  });
+
+  it("keeps Android multiline draft inputs uncontrolled (IME-safe) and transitions non-empty state cleanly", async () => {
+    // 1. Pure non-empty transition helper only fires on empty <-> non-empty flips
+    expect(computeNonEmptyTransition(false, "")).toBeNull();
+    expect(computeNonEmptyTransition(false, "   ")).toBeNull();
+    expect(computeNonEmptyTransition(false, "中")).toBe(true);
+    expect(computeNonEmptyTransition(true, "中文编辑测试")).toBeNull();
+    expect(computeNonEmptyTransition(true, "   ")).toBe(false);
+
+    // 2. Verify native-editor.tsx uses ImeSafeTextInput for all multiline editors and never binds controlled value=
+    const nativeSrc = await readFile(path.resolve("client/native-editor.tsx"), "utf8");
+    const imeMatches = nativeSrc.match(/<ImeSafeTextInput\b/g) ?? [];
+    expect(imeMatches.length).toBe(4);
+    expect(nativeSrc).not.toMatch(/<TextInput[^>]*\bmultiline\b[^>]*\bvalue=/s);
+
+    // 3. Verify ImeSafeTextInput itself never passes controlled value= to HostTextInput
+    const imeSrc = await readFile(path.resolve("client/ime-safe-input.tsx"), "utf8");
+    expect(imeSrc).toContain("defaultValue={initialValue}");
+    expect(imeSrc).not.toMatch(/<HostTextInput[^>]*\bvalue=/s);
   });
 });
