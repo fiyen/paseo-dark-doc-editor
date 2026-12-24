@@ -555,6 +555,10 @@ export async function prepareTargetedBlockDispatch(input: {
   w?: number;
   h?: number;
   htmlHash?: string;
+  htmlPageSig?: string;
+  coordSpace?: "viewport" | "stage" | "element" | "element_box";
+  anchorSelector?: string;
+  anchorText?: string;
   scrollRatio?: number;
   selectorHint?: string;
   selectedText?: string;
@@ -616,6 +620,10 @@ export async function prepareTargetedBlockDispatch(input: {
       w: input.w,
       h: input.h,
       htmlHash: input.htmlHash,
+      htmlPageSig: input.htmlPageSig,
+      coordSpace: input.coordSpace,
+      anchorSelector: input.anchorSelector,
+      anchorText: input.anchorText,
       scrollRatio: input.scrollRatio,
       blockId: resolvedBlockId,
       quote: quoteSource,

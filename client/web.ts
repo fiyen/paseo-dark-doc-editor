@@ -344,6 +344,12 @@ export interface DocEditorApi {
       y: number;
       w?: number;
       h?: number;
+      htmlHash?: string;
+      htmlPageSig?: string;
+      coordSpace?: "viewport" | "stage" | "element" | "element_box";
+      anchorSelector?: string;
+      anchorText?: string;
+      scrollRatio?: number;
       blockId: string | null;
       quote: string;
       body: string;
@@ -387,6 +393,12 @@ export interface DocEditorApi {
       y?: number;
       w?: number;
       h?: number;
+      htmlHash?: string;
+      htmlPageSig?: string;
+      coordSpace?: "viewport" | "stage" | "element" | "element_box";
+      anchorSelector?: string;
+      anchorText?: string;
+      scrollRatio?: number;
       selectedText?: string;
       paragraphText?: string;
       prevText?: string;
@@ -1807,6 +1819,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   let boxSelectMode = false;
   let iframeBoxOverlayEl: MinimalElement | null = null;
   let iframeBoxRectEl: MinimalElement | null = null;
+  let liveHtmlHash = "";
+  let liveHtmlScrollRatio = 0;
   let pendingHtmlRegionReq: { requestId: string; left: number; top: number; width: number; height: number } | null = null;
   let selectedTarget: {
     blockId: string | null;
@@ -1815,6 +1829,16 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     y?: number;
     w?: number;
     h?: number;
+    saveX?: number;
+    saveY?: number;
+    saveW?: number;
+    saveH?: number;
+    htmlHash?: string;
+    htmlPageSig?: string;
+    coordSpace?: "viewport" | "stage" | "element" | "element_box";
+    anchorSelector?: string;
+    anchorText?: string;
+    scrollRatio?: number;
     rects?: HighlightRect[];
     selectorHint?: string;
     selectedText: string;
@@ -3436,6 +3460,12 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     y?: number;
     w?: number;
     h?: number;
+    htmlHash?: string;
+    htmlPageSig?: string;
+    coordSpace?: "viewport" | "stage" | "element" | "element_box";
+    anchorSelector?: string;
+    anchorText?: string;
+    scrollRatio?: number;
     selectorHint?: string;
     selectedText?: string;
     paragraphText?: string;
@@ -3492,6 +3522,12 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         y,
         w,
         h,
+        ...(input.htmlHash ? { htmlHash: input.htmlHash } : {}),
+        ...(input.htmlPageSig ? { htmlPageSig: input.htmlPageSig } : {}),
+        ...(input.coordSpace ? { coordSpace: input.coordSpace } : {}),
+        ...(input.anchorSelector ? { anchorSelector: input.anchorSelector } : {}),
+        ...(input.anchorText ? { anchorText: input.anchorText } : {}),
+        ...(input.scrollRatio !== undefined ? { scrollRatio: input.scrollRatio } : {}),
         selectorHint: input.selectorHint,
         selectedText: input.selectedText,
         paragraphText: input.paragraphText,
@@ -3873,11 +3909,47 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     }
   }
 
+  function syncLiveHtmlMarkersToIframe(): void {
+    if (mode !== "onlyoffice" || !detail || !isHtmlExt(detail.ext) || !ooIframe?.contentWindow) return;
+    const markers = detail.annotations
+      .filter((a) => showResolvedPins || a.status !== "resolved")
+      .map((a) => ({
+        id: a.id,
+        number: a.number,
+        status: a.status,
+        x: a.x,
+        y: a.y,
+        w: a.w,
+        h: a.h,
+        body: a.body,
+        quote: a.quote,
+        htmlHash: a.htmlHash,
+        htmlPageSig: a.htmlPageSig,
+        coordSpace: a.coordSpace,
+        anchorSelector: a.anchorSelector,
+        anchorText: a.anchorText,
+        scrollRatio: a.scrollRatio,
+      }));
+    try {
+      ooIframe.contentWindow.postMessage(
+        {
+          source: "dark-doc-editor-paseo",
+          type: "set-markers",
+          markers,
+        },
+        "*",
+      );
+    } catch {
+      // ignore postMessage before iframe is ready
+    }
+  }
+
   /** Lightweight incremental refresh: updates pins, side panel, toolbar badge, and status bar without touching page <img> elements or scroll position. */
   function refreshAnnotationUi(): void {
     for (const pageNum of pageNodes.keys()) {
       renderPinsForPage(pageNum);
     }
+    syncLiveHtmlMarkersToIframe();
     renderToolbar();
     renderSide();
     renderStatusBar();
@@ -5510,6 +5582,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     ooIframe = null;
     ooIframeToken = null;
     ooPluginReady = false;
+    liveHtmlHash = "";
+    liveHtmlScrollRatio = 0;
     stage.innerHTML = "";
     stage.className = `dde-stage${mode === "onlyoffice" ? " oo-mode" : ""}`;
 
@@ -5566,6 +5640,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
               ooLoadingBanner.remove();
               ooLoadingBanner = null;
             }
+            syncLiveHtmlMarkersToIframe();
           });
           stage.appendChild(iframe);
           syncIframeBoxOverlay();
@@ -6079,6 +6154,25 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       const jumpBtn = el("button", "dde-btn subtle", t("common.locate"));
       jumpBtn.addEventListener("click", () => {
         highlightedAnnId = ann.id;
+        if (mode === "onlyoffice" && detail && isHtmlExt(detail.ext) && ooIframe?.contentWindow) {
+          try {
+            ooIframe.contentWindow.postMessage(
+              {
+                source: "dark-doc-editor-paseo",
+                type: "restore-position",
+                ...(ann.htmlHash ? { hash: ann.htmlHash } : {}),
+                ...(ann.anchorSelector ? { anchorSelector: ann.anchorSelector } : {}),
+                ...(ann.anchorText ? { anchorText: ann.anchorText } : {}),
+                ...(typeof ann.scrollRatio === "number" ? { scrollRatio: ann.scrollRatio } : {}),
+              },
+              "*",
+            );
+          } catch {
+            // ignore
+          }
+          renderSide();
+          return;
+        }
         locateBlock(ann.blockId, {
           fallbackQuote: ann.quote,
           fallbackPage: ann.page,
@@ -6715,12 +6809,21 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     renderToolbar();
     renderSideFooter();
     try {
+      const isLiveHtml = mode === "onlyoffice" && isHtmlExt(detail.ext);
+      const effectiveHash = target.htmlHash || (isLiveHtml && liveHtmlHash ? liveHtmlHash : undefined);
+      const effectiveSr = target.scrollRatio ?? (isLiveHtml ? liveHtmlScrollRatio : undefined);
       const created = await options.api.addAnnotation(selectedRelPath, {
         page: target.page ?? 1,
-        x: target.x ?? 0.5,
-        y: target.y ?? 0.5,
-        w: target.w,
-        h: target.h,
+        x: target.saveX ?? target.x ?? 0.5,
+        y: target.saveY ?? target.y ?? 0.5,
+        w: target.saveW ?? target.w,
+        h: target.saveH ?? target.h,
+        ...(effectiveHash ? { htmlHash: effectiveHash } : {}),
+        ...(target.htmlPageSig ? { htmlPageSig: target.htmlPageSig } : {}),
+        ...(target.coordSpace ? { coordSpace: target.coordSpace } : {}),
+        ...(target.anchorSelector ? { anchorSelector: target.anchorSelector } : {}),
+        ...(target.anchorText ? { anchorText: target.anchorText } : {}),
+        ...(effectiveSr !== undefined ? { scrollRatio: effectiveSr } : {}),
         blockId: target.blockId,
         quote: target.selectedText || target.paragraphText,
         body,
@@ -6779,13 +6882,22 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         const media = await buildOutgoingMediaPayload();
         const effectiveInstruction = instruction || t("web.defaultAskWithMedia");
         if (selectedTarget && detail && selectedRelPath) {
+          const isLiveHtml = mode === "onlyoffice" && isHtmlExt(detail.ext);
+          const effectiveHash = selectedTarget.htmlHash || (isLiveHtml && liveHtmlHash ? liveHtmlHash : undefined);
+          const effectiveSr = selectedTarget.scrollRatio ?? (isLiveHtml ? liveHtmlScrollRatio : undefined);
           await executeTargetedDispatch({
             blockId: selectedTarget.blockId,
             page: selectedTarget.page ?? undefined,
-            x: selectedTarget.x,
-            y: selectedTarget.y,
-            w: selectedTarget.w,
-            h: selectedTarget.h,
+            x: selectedTarget.saveX ?? selectedTarget.x,
+            y: selectedTarget.saveY ?? selectedTarget.y,
+            w: selectedTarget.saveW ?? selectedTarget.w,
+            h: selectedTarget.saveH ?? selectedTarget.h,
+            htmlHash: effectiveHash,
+            htmlPageSig: selectedTarget.htmlPageSig,
+            coordSpace: selectedTarget.coordSpace,
+            anchorSelector: selectedTarget.anchorSelector,
+            anchorText: selectedTarget.anchorText,
+            scrollRatio: effectiveSr,
             selectorHint: selectedTarget.selectorHint,
             selectedText: selectedTarget.selectedText || undefined,
             paragraphText: selectedTarget.paragraphText,
@@ -6851,13 +6963,22 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       try {
         const media = await buildOutgoingMediaPayload();
         const effectiveInstruction = instruction || t("web.defaultEditWithMedia");
+        const isLiveHtml = mode === "onlyoffice" && isHtmlExt(detail.ext);
+        const effectiveHash = selectedTarget.htmlHash || (isLiveHtml && liveHtmlHash ? liveHtmlHash : undefined);
+        const effectiveSr = selectedTarget.scrollRatio ?? (isLiveHtml ? liveHtmlScrollRatio : undefined);
         await executeTargetedDispatch({
           blockId: selectedTarget.blockId,
           page: selectedTarget.page ?? undefined,
-          x: selectedTarget.x,
-          y: selectedTarget.y,
-          w: selectedTarget.w,
-          h: selectedTarget.h,
+          x: selectedTarget.saveX ?? selectedTarget.x,
+          y: selectedTarget.saveY ?? selectedTarget.y,
+          w: selectedTarget.saveW ?? selectedTarget.w,
+          h: selectedTarget.saveH ?? selectedTarget.h,
+          htmlHash: effectiveHash,
+          htmlPageSig: selectedTarget.htmlPageSig,
+          coordSpace: selectedTarget.coordSpace,
+          anchorSelector: selectedTarget.anchorSelector,
+          anchorText: selectedTarget.anchorText,
+          scrollRatio: effectiveSr,
           selectorHint: selectedTarget.selectorHint,
           selectedText: selectedTarget.selectedText || undefined,
           paragraphText: selectedTarget.paragraphText,
@@ -7351,6 +7472,15 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       requestId?: string;
       text?: string;
       selectorHint?: string;
+      id?: string;
+      hash?: string;
+      htmlHash?: string;
+      htmlPageSig?: string;
+      coordSpace?: "viewport" | "stage" | "element" | "element_box";
+      anchorSelector?: string;
+      anchorText?: string;
+      scrollRatio?: number;
+      normRect?: { x?: number; y?: number; w?: number; h?: number } | null;
     } | null;
     if (!data || data.source !== "dark-doc-editor-oo") return;
 
@@ -7359,6 +7489,23 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       pendingHtmlRegionReq = null;
       const cleanText = (data.text ?? "").trim();
       const hint = (data.selectorHint ?? "").trim();
+      const evHash = typeof data.htmlHash === "string" && data.htmlHash.trim() ? data.htmlHash.trim() : undefined;
+      const evPageSig = typeof data.htmlPageSig === "string" && data.htmlPageSig.trim() ? data.htmlPageSig.trim() : undefined;
+      const evSr = typeof data.scrollRatio === "number" && Number.isFinite(data.scrollRatio) ? data.scrollRatio : undefined;
+      if (evHash) liveHtmlHash = evHash;
+      if (evSr !== undefined) liveHtmlScrollRatio = evSr;
+      const nr = data.normRect && typeof data.normRect === "object" ? data.normRect : null;
+      const saveX = nr && typeof nr.x === "number" && Number.isFinite(nr.x) ? nr.x : undefined;
+      const saveY = nr && typeof nr.y === "number" && Number.isFinite(nr.y) ? nr.y : undefined;
+      const saveW = nr && typeof nr.w === "number" && Number.isFinite(nr.w) && nr.w > 0.005 ? nr.w : undefined;
+      const saveH = nr && typeof nr.h === "number" && Number.isFinite(nr.h) && nr.h > 0.005 ? nr.h : undefined;
+      const coordSpace =
+        data.coordSpace === "stage" || data.coordSpace === "element" || data.coordSpace === "element_box" || data.coordSpace === "viewport"
+          ? data.coordSpace
+          : undefined;
+      const anchorSelector =
+        typeof data.anchorSelector === "string" && data.anchorSelector.trim() ? data.anchorSelector.trim() : undefined;
+      const anchorText = typeof data.anchorText === "string" && data.anchorText.trim() ? data.anchorText.trim() : undefined;
       if (selectedTarget && detail && isHtmlExt(detail.ext)) {
         const regionLabel = t("web.boxRegionLabel", {
           x: Math.round(req.left * 100),
@@ -7371,6 +7518,16 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           selectedText: cleanText || regionLabel,
           paragraphText: cleanText || regionLabel,
           selectorHint: hint || undefined,
+          saveX,
+          saveY,
+          saveW,
+          saveH,
+          coordSpace,
+          anchorSelector,
+          anchorText,
+          htmlHash: evHash,
+          htmlPageSig: evPageSig,
+          scrollRatio: evSr,
         };
         renderSideFooter();
       }
@@ -7404,11 +7561,28 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
 
     if (data.sessionToken && ooIframeToken && data.sessionToken !== ooIframeToken) return;
 
+    if (data.type === "pin-tap" && typeof data.id === "string") {
+      highlightedAnnId = data.id;
+      sideOpen = true;
+      sideTab = "notes";
+      refreshAnnotationUi();
+      return;
+    }
+
+    if (data.type === "position-change") {
+      if (typeof data.hash === "string") liveHtmlHash = data.hash.trim();
+      if (typeof data.scrollRatio === "number" && Number.isFinite(data.scrollRatio)) {
+        liveHtmlScrollRatio = data.scrollRatio;
+      }
+      return;
+    }
+
     if (data.type === "ready") {
       if (ooLoadingBanner) {
         ooLoadingBanner.remove();
         ooLoadingBanner = null;
       }
+      syncLiveHtmlMarkersToIframe();
     } else if (data.type === "plugin-ready") {
       ooPluginReady = true;
       renderToolbar();

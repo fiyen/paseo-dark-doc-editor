@@ -1857,14 +1857,76 @@ describe("Dark Doc Editor core engine", () => {
       expect(res.html).toContain('src="../../../etc/passwd"');
       expect(res.html).toContain('data-dde-shim="1"');
       expect(res.html).toContain('data-dde-mobile-live="1"');
+      expect(res.html).toContain('data-dde-bridge="1"');
       expect(res.html).toContain("selectionchange");
       expect(res.html).toContain("free-selection");
       expect(res.html).toContain("restore-position");
       expect(res.html).toContain("position-change");
       expect(res.html).toContain("set-markers");
       expect(res.html).toContain("__dde-live-markers__");
+      expect(res.html).toContain("findStageInfo");
+      expect(res.html).toContain("computePageSig");
+      expect(res.html).toContain("MutationObserver");
+      expect(res.html).toContain("coordSpace");
+      expect(res.html).toContain("anchorSelector");
+      expect(res.html).toContain("element_box");
       expect(res.resourceDomains).toContain("https://fonts.googleapis.com/");
       expect(res.resourceDomains).toContain("https://fonts.gstatic.com/");
+
+      // Desktop Live HTML preview shares the exact same scale-invariant marker & pagination bridge
+      const bridge = new LocalBridgeServer(async () => DEFAULT_SETTINGS);
+      try {
+        await bridge.ensureStarted();
+        const preview = bridge.createHtmlPreviewSession({
+          workspaceRoot: ws,
+          relPath: "deck.html",
+          absPath: htmlPath,
+          version: "v1",
+        });
+        const servedHtml = await (await fetch(preview.previewUrl)).text();
+        expect(servedHtml).toContain('data-dde-bridge="1"');
+        expect(servedHtml).toContain("findStageInfo");
+        expect(servedHtml).toContain("set-markers");
+        expect(servedHtml).toContain("pin-tap");
+      } finally {
+        await bridge.close();
+      }
+
+      // Cross-device scale-invariant anchor metadata persists in annotation state
+      const { addAnnotation, readDocState } = await import("../server/store");
+      const savedAnn = await addAnnotation(ws, "deck.html", {
+        page: 1,
+        x: 0.25,
+        y: 0.3,
+        w: 0.4,
+        h: 0.2,
+        htmlHash: "#s1-b1",
+        htmlPageSig: "h:#s1-b1|a:§1",
+        coordSpace: "stage",
+        anchorSelector: "#canvas",
+        anchorText: "Interactive Slide",
+        scrollRatio: 0,
+        blockId: null,
+        quote: "Interactive Slide",
+        body: "Keep aligned across desktop and mobile",
+      });
+      expect(savedAnn.coordSpace).toBe("stage");
+      expect(savedAnn.anchorSelector).toBe("#canvas");
+      expect(savedAnn.htmlHash).toBe("#s1-b1");
+      expect(savedAnn.htmlPageSig).toBe("h:#s1-b1|a:§1");
+
+      const loadedState = await readDocState(ws, "deck.html");
+      expect(loadedState.annotations[0]).toMatchObject({
+        coordSpace: "stage",
+        anchorSelector: "#canvas",
+        anchorText: "Interactive Slide",
+        htmlHash: "#s1-b1",
+        htmlPageSig: "h:#s1-b1|a:§1",
+      });
+
+      const webSrc = await readFile(path.join(process.cwd(), "client/web.ts"), "utf8");
+      expect(webSrc).toContain("function syncLiveHtmlMarkersToIframe(");
+      expect(webSrc).toContain('data.type === "pin-tap"');
     } finally {
       await rm(ws, { recursive: true, force: true });
     }

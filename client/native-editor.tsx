@@ -259,6 +259,12 @@ export function NativeDocEditor({
     h?: number;
     blockId: string | null;
     quote: string;
+    coordSpace?: "viewport" | "stage" | "element" | "element_box";
+    anchorSelector?: string;
+    anchorText?: string;
+    htmlHash?: string;
+    htmlPageSig?: string;
+    scrollRatio?: number;
   } | null>(null);
   const [draftPinDraft, setDraftPinDraft] = useState({ text: "", seq: 0 });
   const draftPinBodyRef = useRef("");
@@ -277,6 +283,16 @@ export function NativeDocEditor({
     y: number;
     w?: number;
     h?: number;
+    saveX?: number;
+    saveY?: number;
+    saveW?: number;
+    saveH?: number;
+    coordSpace?: "viewport" | "stage" | "element" | "element_box";
+    anchorSelector?: string;
+    anchorText?: string;
+    htmlHash?: string;
+    htmlPageSig?: string;
+    scrollRatio?: number;
     blockIds: string[];
     boxes: PageBox[];
     selectedText?: string;
@@ -1331,7 +1347,12 @@ export function NativeDocEditor({
         w: a.w,
         h: a.h,
         body: a.body,
+        quote: a.quote,
         htmlHash: a.htmlHash,
+        htmlPageSig: a.htmlPageSig,
+        coordSpace: a.coordSpace,
+        anchorSelector: a.anchorSelector,
+        anchorText: a.anchorText,
         scrollRatio: a.scrollRatio,
       }));
   }, [detail, isLiveHtmlActive]);
@@ -1393,12 +1414,38 @@ export function NativeDocEditor({
         const text = typeof ev.text === "string" ? ev.text.trim() : "";
         const selectorHint = typeof ev.selectorHint === "string" ? ev.selectorHint.trim() : "";
         const quote = selectorHint ? (text ? `${text}\n[${selectorHint}]` : `[${selectorHint}]`) : text;
+        const coordSpace =
+          ev.coordSpace === "stage" || ev.coordSpace === "element" || ev.coordSpace === "element_box" || ev.coordSpace === "viewport"
+            ? ev.coordSpace
+            : undefined;
+        const anchorSelector = typeof ev.anchorSelector === "string" && ev.anchorSelector.trim() ? ev.anchorSelector.trim() : undefined;
+        const anchorText = typeof ev.anchorText === "string" && ev.anchorText.trim() ? ev.anchorText.trim() : undefined;
+        const evHash = typeof ev.htmlHash === "string" && ev.htmlHash.trim() ? ev.htmlHash.trim() : undefined;
+        const evPageSig = typeof ev.htmlPageSig === "string" && ev.htmlPageSig.trim() ? ev.htmlPageSig.trim() : undefined;
+        const evSr = typeof ev.scrollRatio === "number" && Number.isFinite(ev.scrollRatio) ? ev.scrollRatio : undefined;
+        if (evHash) htmlHashRef.current = evHash;
+        if (evSr !== undefined) scrollRatioRef.current = evSr;
+        const nr = ev.normRect && typeof ev.normRect === "object" ? (ev.normRect as Record<string, unknown>) : null;
+        const saveX = nr && typeof nr.x === "number" && Number.isFinite(nr.x) ? nr.x : undefined;
+        const saveY = nr && typeof nr.y === "number" && Number.isFinite(nr.y) ? nr.y : undefined;
+        const saveW = nr && typeof nr.w === "number" && Number.isFinite(nr.w) && nr.w > 0.005 ? nr.w : undefined;
+        const saveH = nr && typeof nr.h === "number" && Number.isFinite(nr.h) && nr.h > 0.005 ? nr.h : undefined;
         setPageSelection((prev) => {
           if (!prev || !prev.isRegion) return prev;
           return {
             ...prev,
             selectedText: text || prev.selectedText,
             quote: quote || prev.quote,
+            saveX: saveX ?? prev.saveX,
+            saveY: saveY ?? prev.saveY,
+            saveW: saveW ?? prev.saveW,
+            saveH: saveH ?? prev.saveH,
+            coordSpace: coordSpace ?? prev.coordSpace,
+            anchorSelector: anchorSelector ?? prev.anchorSelector,
+            anchorText: anchorText ?? prev.anchorText,
+            htmlHash: evHash ?? prev.htmlHash,
+            htmlPageSig: evPageSig ?? prev.htmlPageSig,
+            scrollRatio: evSr ?? prev.scrollRatio,
           };
         });
         return;
@@ -1423,6 +1470,17 @@ export function NativeDocEditor({
         const sy = typeof ev.y === "number" && Number.isFinite(ev.y) ? ev.y : 0.5;
         const sw = typeof ev.w === "number" && Number.isFinite(ev.w) && ev.w > 0.005 ? ev.w : undefined;
         const sh = typeof ev.h === "number" && Number.isFinite(ev.h) && ev.h > 0.005 ? ev.h : undefined;
+        const coordSpace =
+          ev.coordSpace === "stage" || ev.coordSpace === "element" || ev.coordSpace === "element_box" || ev.coordSpace === "viewport"
+            ? ev.coordSpace
+            : undefined;
+        const anchorSelector = typeof ev.anchorSelector === "string" && ev.anchorSelector.trim() ? ev.anchorSelector.trim() : undefined;
+        const anchorText = typeof ev.anchorText === "string" && ev.anchorText.trim() ? ev.anchorText.trim() : undefined;
+        const evHash = typeof ev.htmlHash === "string" && ev.htmlHash.trim() ? ev.htmlHash.trim() : undefined;
+        const evPageSig = typeof ev.htmlPageSig === "string" && ev.htmlPageSig.trim() ? ev.htmlPageSig.trim() : undefined;
+        const evSr = typeof ev.scrollRatio === "number" && Number.isFinite(ev.scrollRatio) ? ev.scrollRatio : undefined;
+        if (evHash) htmlHashRef.current = evHash;
+        if (evSr !== undefined) scrollRatioRef.current = evSr;
         setRecentSentBanner(null);
         setPageSelection({
           page: 1,
@@ -1430,6 +1488,16 @@ export function NativeDocEditor({
           y: sy,
           w: sw,
           h: sh,
+          saveX: sx,
+          saveY: sy,
+          saveW: sw,
+          saveH: sh,
+          coordSpace,
+          anchorSelector,
+          anchorText,
+          htmlHash: evHash,
+          htmlPageSig: evPageSig,
+          scrollRatio: evSr,
           blockIds: matchedBlock ? [matchedBlock.id] : [],
           boxes: [],
           selectedText,
@@ -1610,6 +1678,8 @@ export function NativeDocEditor({
     const cleanBody = draftPinBodyRef.current.trim();
     if (!selectedPath || !draftPin || !cleanBody) return;
     try {
+      const effectiveHash = draftPin.htmlHash || (isLiveHtmlActive ? htmlHashRef.current || undefined : undefined);
+      const effectiveSr = draftPin.scrollRatio ?? (isLiveHtmlActive ? scrollRatioRef.current : undefined);
       const res = await callAddAnn({
         workspaceId,
         relPath: selectedPath,
@@ -1618,8 +1688,12 @@ export function NativeDocEditor({
         y: draftPin.y,
         w: draftPin.w,
         h: draftPin.h,
-        ...(isLiveHtmlActive && htmlHashRef.current ? { htmlHash: htmlHashRef.current } : {}),
-        ...(isLiveHtmlActive ? { scrollRatio: scrollRatioRef.current } : {}),
+        ...(effectiveHash ? { htmlHash: effectiveHash } : {}),
+        ...(draftPin.htmlPageSig ? { htmlPageSig: draftPin.htmlPageSig } : {}),
+        ...(draftPin.coordSpace ? { coordSpace: draftPin.coordSpace } : {}),
+        ...(draftPin.anchorSelector ? { anchorSelector: draftPin.anchorSelector } : {}),
+        ...(draftPin.anchorText ? { anchorText: draftPin.anchorText } : {}),
+        ...(effectiveSr !== undefined ? { scrollRatio: effectiveSr } : {}),
         blockId: draftPin.blockId,
         quote: draftPin.quote,
         body: cleanBody,
@@ -1797,17 +1871,23 @@ export function NativeDocEditor({
     try {
       const primaryBlockId = pageSelection.blockIds[0] ?? null;
       const loc = primaryBlockId ? blockPageMap.get(primaryBlockId) : null;
+      const effectiveHash = pageSelection.htmlHash || (isLiveHtmlActive ? htmlHashRef.current || undefined : undefined);
+      const effectiveSr = pageSelection.scrollRatio ?? (isLiveHtmlActive ? scrollRatioRef.current : undefined);
       const res = await callDispatchBlock({
         workspaceId,
         relPath: selectedPath,
         blockId: primaryBlockId,
         page: pageSelection.page ?? loc?.page ?? 1,
-        x: pageSelection.x ?? loc?.centerX ?? 0.5,
-        y: pageSelection.y ?? loc?.centerY ?? 0.5,
-        w: pageSelection.w ?? loc?.rect.w,
-        h: pageSelection.h ?? loc?.rect.h,
-        ...(isLiveHtmlActive && htmlHashRef.current ? { htmlHash: htmlHashRef.current } : {}),
-        ...(isLiveHtmlActive ? { scrollRatio: scrollRatioRef.current } : {}),
+        x: pageSelection.saveX ?? pageSelection.x ?? loc?.centerX ?? 0.5,
+        y: pageSelection.saveY ?? pageSelection.y ?? loc?.centerY ?? 0.5,
+        w: pageSelection.saveW ?? pageSelection.w ?? loc?.rect.w,
+        h: pageSelection.saveH ?? pageSelection.h ?? loc?.rect.h,
+        ...(effectiveHash ? { htmlHash: effectiveHash } : {}),
+        ...(pageSelection.htmlPageSig ? { htmlPageSig: pageSelection.htmlPageSig } : {}),
+        ...(pageSelection.coordSpace ? { coordSpace: pageSelection.coordSpace } : {}),
+        ...(pageSelection.anchorSelector ? { anchorSelector: pageSelection.anchorSelector } : {}),
+        ...(pageSelection.anchorText ? { anchorText: pageSelection.anchorText } : {}),
+        ...(effectiveSr !== undefined ? { scrollRatio: effectiveSr } : {}),
         selectedText: pageSelection.selectedText,
         paragraphText: pageSelection.quote,
         instruction: cleanInst,
@@ -3190,12 +3270,18 @@ export function NativeDocEditor({
                     onPress={() => {
                       setDraftPin({
                         page: pageSelection.page,
-                        x: pageSelection.x,
-                        y: pageSelection.y,
-                        w: pageSelection.w,
-                        h: pageSelection.h,
+                        x: pageSelection.saveX ?? pageSelection.x,
+                        y: pageSelection.saveY ?? pageSelection.y,
+                        w: pageSelection.saveW ?? pageSelection.w,
+                        h: pageSelection.saveH ?? pageSelection.h,
                         blockId: pageSelection.blockIds[0] ?? null,
                         quote: pageSelection.selectedText || pageSelection.quote,
+                        coordSpace: pageSelection.coordSpace,
+                        anchorSelector: pageSelection.anchorSelector,
+                        anchorText: pageSelection.anchorText,
+                        htmlHash: pageSelection.htmlHash,
+                        htmlPageSig: pageSelection.htmlPageSig,
+                        scrollRatio: pageSelection.scrollRatio,
                       });
                       resetDraftPinBody("");
                     }}
@@ -3599,12 +3685,18 @@ export function NativeDocEditor({
                           onPress={() => {
                             setDraftPin({
                               page: pageSelection.page,
-                              x: pageSelection.x,
-                              y: pageSelection.y,
-                              w: pageSelection.w,
-                              h: pageSelection.h,
+                              x: pageSelection.saveX ?? pageSelection.x,
+                              y: pageSelection.saveY ?? pageSelection.y,
+                              w: pageSelection.saveW ?? pageSelection.w,
+                              h: pageSelection.saveH ?? pageSelection.h,
                               blockId: pageSelection.blockIds[0] ?? null,
                               quote: pageSelection.selectedText || pageSelection.quote,
+                              coordSpace: pageSelection.coordSpace,
+                              anchorSelector: pageSelection.anchorSelector,
+                              anchorText: pageSelection.anchorText,
+                              htmlHash: pageSelection.htmlHash,
+                              htmlPageSig: pageSelection.htmlPageSig,
+                              scrollRatio: pageSelection.scrollRatio,
                             });
                             resetDraftPinBody("");
                           }}
@@ -3886,11 +3978,18 @@ export function NativeDocEditor({
                         onPress={() => {
                           if (isLiveHtmlActive) {
                             setTab("pages");
-                            if (ann.htmlHash || (typeof ann.scrollRatio === "number" && ann.scrollRatio > 0)) {
+                            if (
+                              ann.htmlHash ||
+                              ann.anchorSelector ||
+                              ann.anchorText ||
+                              (typeof ann.scrollRatio === "number" && ann.scrollRatio > 0)
+                            ) {
                               setTimeout(() => {
                                 postToLiveHtml({
                                   type: "restore-position",
                                   ...(ann.htmlHash ? { hash: ann.htmlHash } : {}),
+                                  ...(ann.anchorSelector ? { anchorSelector: ann.anchorSelector } : {}),
+                                  ...(ann.anchorText ? { anchorText: ann.anchorText } : {}),
                                   ...(typeof ann.scrollRatio === "number" ? { scrollRatio: ann.scrollRatio } : {}),
                                 });
                               }, 60);

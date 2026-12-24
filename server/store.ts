@@ -149,6 +149,10 @@ export async function addAnnotation(
     w?: number;
     h?: number;
     htmlHash?: string;
+    htmlPageSig?: string;
+    coordSpace?: "viewport" | "stage" | "element" | "element_box";
+    anchorSelector?: string;
+    anchorText?: string;
     scrollRatio?: number;
     blockId: string | null;
     quote: string;
@@ -171,6 +175,10 @@ export async function addAnnotation(
     ...(input.w !== undefined ? { w: input.w } : {}),
     ...(input.h !== undefined ? { h: input.h } : {}),
     ...(input.htmlHash ? { htmlHash: input.htmlHash.startsWith("#") ? input.htmlHash : `#${input.htmlHash}` } : {}),
+    ...(input.htmlPageSig ? { htmlPageSig: input.htmlPageSig.slice(0, 260) } : {}),
+    ...(input.coordSpace ? { coordSpace: input.coordSpace } : {}),
+    ...(input.anchorSelector ? { anchorSelector: input.anchorSelector.slice(0, 400) } : {}),
+    ...(input.anchorText ? { anchorText: input.anchorText.slice(0, 200) } : {}),
     ...(typeof input.scrollRatio === "number" && Number.isFinite(input.scrollRatio)
       ? { scrollRatio: Math.max(0, Math.min(1, input.scrollRatio)) }
       : {}),

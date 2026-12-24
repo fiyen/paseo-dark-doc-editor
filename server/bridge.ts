@@ -21,6 +21,7 @@ import {
   getOnlyOfficeDocumentType,
   isEditableOoxmlExt,
 } from "../shared/types";
+import { buildLiveHtmlBridgeScript, buildLiveHtmlStorageShim } from "./html";
 import { computeBlockDiffs, parseOoxmlBuffer } from "./ooxml";
 import * as store from "./store";
 import { makeFileVersion } from "./workspace";
@@ -68,24 +69,30 @@ function getAssetContentType(filePath: string): string {
   return ASSET_MIME_MAP[ext] ?? "application/octet-stream";
 }
 
-function buildHtmlSelectionBridgeScript(token: string): string {
-  const safeToken = JSON.stringify(token);
-  // Zero-interference HTML bridge: NEVER intercepts normal clicks, hovers, scrolling, or widget operations.
-  // Only responds to explicit parent "inspect-region" queries when the user finishes drawing a marquee box.
-  return `\n<script data-dde-bridge="1">(function(){var T=${safeToken};function send(p){try{if(window.parent&&window.parent!==window){window.parent.postMessage(Object.assign({source:"dark-doc-editor-oo",sessionToken:T},p),"*");}}catch(e){}}window.addEventListener("load",function(){send({type:"ready"});});window.addEventListener("message",function(ev){var d=ev.data;if(!d||d.source!=="dark-doc-editor-paseo"||d.type!=="inspect-region")return;try{var vw=Math.max(1,window.innerWidth||document.documentElement.clientWidth||1);var vh=Math.max(1,window.innerHeight||document.documentElement.clientHeight||1);var rx1=Number(d.left||0)*vw,ry1=Number(d.top||0)*vh,rx2=rx1+Number(d.width||0)*vw,ry2=ry1+Number(d.height||0)*vh;var nodes=document.querySelectorAll("h1,h2,h3,h4,h5,h6,p,li,td,th,figcaption,button,a,label,canvas,svg,img,section,article,div");var texts=[],sels=[],seenT={},seenS={};for(var i=0;i<nodes.length;i++){var el=nodes[i];if(!el||!el.getBoundingClientRect)continue;var tag=el.tagName?el.tagName.toLowerCase():"";if(tag==="script"||tag==="style"||tag==="noscript")continue;var cs=window.getComputedStyle?window.getComputedStyle(el):null;if(cs&&(cs.display==="none"||cs.visibility==="hidden"||parseFloat(cs.opacity)<0.05))continue;var r=el.getBoundingClientRect();if(r.width<2||r.height<2)continue;var ix=Math.min(r.right,rx2)-Math.max(r.left,rx1);var iy=Math.min(r.bottom,ry2)-Math.max(r.top,ry1);if(ix<=2||iy<=2)continue;var areaRatio=(ix*iy)/Math.max(1,Math.min(r.width*r.height,Math.max(1,(rx2-rx1)*(ry2-ry1))));if(areaRatio<0.15)continue;if(sels.length<6&&(el.id||el.className||tag==="svg"||tag==="canvas"||tag==="img"||/^h[1-6]$/.test(tag))){var cls=typeof el.className==="string"?el.className.trim().split(/\\s+/).filter(Boolean).slice(0,2).join("."):"";var desc=tag+(el.id?"#"+el.id:"")+(cls?"."+cls:"");if(desc&&!seenS[desc]){seenS[desc]=1;sels.push(desc);}}if(el.children.length===0||/^(h[1-6]|p|li|td|th|figcaption|button|a|label)$/.test(tag)){var t=String(el.innerText||el.textContent||"").replace(/\\s+/g," ").trim();if(t&&!seenT[t]&&texts.join(" ").length<600){seenT[t]=1;texts.push(t.slice(0,220));}}}send({type:"region-info",requestId:d.requestId||"",text:texts.join("\\n").slice(0,600),selectorHint:sels.join(", ").slice(0,300)});}catch(e){send({type:"region-info",requestId:d.requestId||"",text:"",selectorHint:""});}});send({type:"ready"});})();</script>\n`;
-}
-
 function injectHtmlBridge(html: string, token: string): string {
-  const script = buildHtmlSelectionBridgeScript(token);
-  const bodyClose = html.search(/<\/body\s*>/i);
+  const shim = buildLiveHtmlStorageShim();
+  const script = buildLiveHtmlBridgeScript({
+    sourceTag: "dark-doc-editor-oo",
+    sessionToken: token,
+    enableTextSelection: false,
+  });
+  let out = html;
+  const headMatch = /<head\b[^>]*>/i.exec(out);
+  if (headMatch) {
+    const idx = headMatch.index + headMatch[0].length;
+    out = out.slice(0, idx) + shim + out.slice(idx);
+  } else {
+    out = shim + out;
+  }
+  const bodyClose = out.search(/<\/body\s*>/i);
   if (bodyClose >= 0) {
-    return html.slice(0, bodyClose) + script + html.slice(bodyClose);
+    return out.slice(0, bodyClose) + script + out.slice(bodyClose);
   }
-  const htmlClose = html.search(/<\/html\s*>/i);
+  const htmlClose = out.search(/<\/html\s*>/i);
   if (htmlClose >= 0) {
-    return html.slice(0, htmlClose) + script + html.slice(htmlClose);
+    return out.slice(0, htmlClose) + script + out.slice(htmlClose);
   }
-  return html + script;
+  return out + script;
 }
 
 interface OnlyOfficeSession {
