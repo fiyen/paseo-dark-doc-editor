@@ -39,7 +39,7 @@ import {
   tr,
   type UiLocale,
 } from "../shared/i18n";
-import { isAiNativeComment, isAnnotationOpen, stripAiCommentPrefix } from "../shared/types";
+import { isAiNativeComment, isAnnotationOpen, isSlideExt, stripAiCommentPrefix } from "../shared/types";
 import { extractOriginHost, normalizeOrigin, probeFastestBridgeOrigin } from "../shared/bridge-probe";
 import type { AgentOption } from "./agents";
 
@@ -3845,13 +3845,14 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       toolbar.appendChild(fontBtn);
     }
 
-    // Convert legacy .doc/.wps to .docx if applicable
+    // Convert legacy .doc/.wps -> .docx or .ppt/.dps/.odp -> .pptx if applicable
     if (detail && !detail.canDirectEditBlocks) {
-      const convBtn = el("button", "dde-btn subtle", t("web.convertDocxBtn"));
-      convBtn.title = t("web.convertDocxTitle");
+      const slide = isSlideExt(detail.ext);
+      const convBtn = el("button", "dde-btn subtle", t(slide ? "web.convertPptxBtn" : "web.convertDocxBtn"));
+      convBtn.title = t(slide ? "web.convertPptxTitle" : "web.convertDocxTitle");
       convBtn.addEventListener("click", async () => {
         if (!selectedRelPath) return;
-        showToast(t("web.convertingDocx"));
+        showToast(t(slide ? "web.convertingPptx" : "web.convertingDocx"));
         try {
           const { newRelPath } = await options.api.convertToDocx(selectedRelPath);
           showToast(t("web.convertedDocx", { path: newRelPath }));
@@ -5994,7 +5995,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   function renderOutlineTab(container: MinimalElement): void {
     if (!detail) return;
     if (!detail.canDirectEditBlocks) {
-      container.appendChild(el("div", "dde-modal-hint", t("web.outlineNeedDocx", { ext: detail.ext })));
+      const key = isSlideExt(detail.ext) ? "web.outlineNeedPptx" : "web.outlineNeedDocx";
+      container.appendChild(el("div", "dde-modal-hint", t(key, { ext: detail.ext })));
       return;
     }
 

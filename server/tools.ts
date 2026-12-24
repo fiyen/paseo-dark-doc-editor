@@ -1,8 +1,8 @@
 import { readFile } from "node:fs/promises";
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { isAnnotationOpen } from "../shared/types";
-import { parseDocxBuffer } from "./ooxml";
+import { isAnnotationOpen, isEditableOoxmlExt } from "../shared/types";
+import { parseOoxmlBuffer } from "./ooxml";
 import { editDocumentBlocks, listWorkspaceDocSummaries } from "./service";
 import * as store from "./store";
 import { resolveDocPath } from "./workspace";
@@ -18,14 +18,14 @@ function fail(message: string) {
 export function createDocEditorTools(): AgentToolDefinition[] {
   const listTool = defineAgentTool({
     name: "doc_editor_list",
-    title: "List workspace Word/WPS documents",
+    title: "List workspace Word, WPS, and PowerPoint documents",
     description:
-      "List Word/WPS documents (.docx, .doc, .wps, .rtf, .odt) in the current workspace along with open annotation counts, native Word comments, and pending user direct edits.",
+      "List Word/WPS documents (.docx, .doc, .wps, .rtf, .odt) and PowerPoint/WPS presentations (.pptx, .ppt, .dps, .odp) in the current workspace along with open annotation counts, native comments, and pending user direct edits.",
     input: z.object({}),
     async execute(_input, { agent }) {
       const { documents } = await listWorkspaceDocSummaries(agent.cwd);
       if (documents.length === 0) {
-        return ok("No Word/WPS documents found in this workspace.", { documents: [] });
+        return ok("No Word/WPS/PowerPoint documents found in this workspace.", { documents: [] });
       }
       const lines = documents.map(
         (d) =>
@@ -53,8 +53,8 @@ export function createDocEditorTools(): AgentToolDefinition[] {
 
         let nativeComments: ReturnType<typeof Array.prototype.slice> = [];
         let trackedChanges: ReturnType<typeof Array.prototype.slice> = [];
-        if (ext === "docx") {
-          const parsed = await parseDocxBuffer(await readFile(absPath));
+        if (isEditableOoxmlExt(ext)) {
+          const parsed = await parseOoxmlBuffer(ext, await readFile(absPath));
           nativeComments = parsed.nativeComments
             .map((c) => {
               const ov = state.nativeCommentResolutions[c.id];
@@ -105,20 +105,20 @@ export function createDocEditorTools(): AgentToolDefinition[] {
 
   const readStructureTool = defineAgentTool({
     name: "doc_editor_read_structure",
-    title: "Read DOCX paragraph and table structure",
+    title: "Read DOCX or PPTX block structure",
     description:
-      "Read indexed paragraphs and table cells (blockId like p:0 or t:0:r1:c2:p0) of a .docx document so you can inspect or patch exact blocks losslessly.",
+      "Read indexed paragraphs, table cells, and slide text/notes (blockId like p:0, t:0:r1:c2:p0, s:1:sh:0:p:0, s:2:t:0:r0:c1:p0, or s:1:note:p:0) of a .docx or .pptx file so you can inspect or patch exact blocks losslessly.",
     input: z.object({
-      relPath: z.string().min(1).describe("Workspace-relative path to a .docx file"),
+      relPath: z.string().min(1).describe("Workspace-relative path to a .docx or .pptx file"),
       offset: z.number().int().min(0).optional().describe("Starting block index (default 0)"),
       limit: z.number().int().min(1).max(300).optional().describe("Max blocks to return (default 120)"),
-      query: z.string().optional().describe("Optional substring filter to locate specific paragraphs"),
+      query: z.string().optional().describe("Optional substring filter to locate specific paragraphs or slides"),
     }),
     async execute({ relPath, offset = 0, limit = 120, query }, { agent }) {
       try {
         const { absPath, relPath: cleanRel, ext } = await resolveDocPath(agent.cwd, relPath);
-        if (ext !== "docx") return fail(`Only .docx supports structure inspection (got .${ext}).`);
-        const parsed = await parseDocxBuffer(await readFile(absPath));
+        if (!isEditableOoxmlExt(ext)) return fail(`Only .docx and .pptx support structure inspection (got .${ext}).`);
+        const parsed = await parseOoxmlBuffer(ext, await readFile(absPath));
         const filtered = query?.trim()
           ? parsed.blocks.filter((b) => b.text.toLowerCase().includes(query.trim().toLowerCase()))
           : parsed.blocks;
@@ -126,7 +126,14 @@ export function createDocEditorTools(): AgentToolDefinition[] {
         const lines = [
           `Document ${cleanRel}: ${filtered.length} matching blocks (showing ${offset}..${offset + slice.length})`,
           ...slice.map((b) => {
-            const flags = [b.kind, b.hasMath ? "MATH" : null, b.hasImage ? "IMG" : null].filter(Boolean).join(",");
+            const flags = [
+              b.slideNumber ? `Slide ${b.slideNumber}` : null,
+              b.kind,
+              b.hasMath ? "MATH" : null,
+              b.hasImage ? "IMG" : null,
+            ]
+              .filter(Boolean)
+              .join(",");
             return `[${b.id}] (${flags}) ${b.text.replace(/\n/g, " \\n ")}`;
           }),
         ];
@@ -139,11 +146,11 @@ export function createDocEditorTools(): AgentToolDefinition[] {
 
   const patchTool = defineAgentTool({
     name: "doc_editor_patch_paragraphs",
-    title: "Losslessly patch DOCX paragraphs or table cells (one-shot edit & resolve)",
+    title: "Losslessly patch DOCX or PPTX text blocks (one-shot edit & resolve)",
     description:
-      "Update specific paragraph/table-cell text in a .docx file by blockId while preserving paragraph styles, run formatting, table borders, images, and OMML math equations. Automatically backs up the original file first. Supports optional resolveAnnotationNumber + resolution to mark the note resolved in the SAME single tool call (no need to call doc_editor_resolve_notes separately), and optional workspacePath for cross-workspace edits.",
+      "Update specific paragraph, table-cell, slide text-box, or speaker-note text in a .docx or .pptx file by blockId while preserving styles, typography, layouts, animations, table borders, images, and math equations. Automatically backs up the original file first. Supports optional resolveAnnotationNumber + resolution to mark the note resolved in the SAME single tool call, and optional workspacePath for cross-workspace edits.",
     input: z.object({
-      relPath: z.string().min(1).describe("Workspace-relative path to a .docx file"),
+      relPath: z.string().min(1).describe("Workspace-relative path to a .docx or .pptx file"),
       workspacePath: z
         .string()
         .min(1)

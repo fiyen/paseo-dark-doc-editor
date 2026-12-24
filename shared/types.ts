@@ -1,8 +1,29 @@
 import { z } from "zod";
 
-export const DOC_EXTENSIONS = ["docx", "doc", "wps", "rtf", "odt"] as const;
+export const WORD_EXTENSIONS = ["docx", "doc", "wps", "rtf", "odt"] as const;
+export const SLIDE_EXTENSIONS = ["pptx", "ppt", "dps", "odp"] as const;
+export const DOC_EXTENSIONS = [...WORD_EXTENSIONS, ...SLIDE_EXTENSIONS] as const;
 export const docExtSchema = z.enum(DOC_EXTENSIONS);
 export type DocExt = z.infer<typeof docExtSchema>;
+
+const SLIDE_EXT_SET = new Set<string>(SLIDE_EXTENSIONS);
+
+export function isSlideExt(ext: string): boolean {
+  return SLIDE_EXT_SET.has(ext.toLowerCase());
+}
+
+export function isEditableOoxmlExt(ext: string): boolean {
+  const low = ext.toLowerCase();
+  return low === "docx" || low === "pptx";
+}
+
+export function getOnlyOfficeDocumentType(ext: string): "word" | "slide" {
+  return isSlideExt(ext) ? "slide" : "word";
+}
+
+export function getConvertTargetExt(ext: string): "docx" | "pptx" {
+  return isSlideExt(ext) ? "pptx" : "docx";
+}
 
 export const editorModeSchema = z.enum(["onlyoffice", "canvas"]);
 export type EditorMode = z.infer<typeof editorModeSchema>;
@@ -30,8 +51,10 @@ export type DocSummary = z.infer<typeof docSummarySchema>;
 
 export const docBlockSchema = z.object({
   id: z.string(),
-  kind: z.enum(["heading", "paragraph", "table_cell"]),
+  kind: z.enum(["heading", "paragraph", "table_cell", "slide_note"]),
   level: z.number().int().optional(),
+  slideNumber: z.number().int().optional(),
+  shapeIndex: z.number().int().optional(),
   tableIndex: z.number().int().optional(),
   rowIndex: z.number().int().optional(),
   colIndex: z.number().int().optional(),

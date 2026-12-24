@@ -21,13 +21,15 @@ import {
   type NativeComment,
   type TrackedChange,
   type UserEditRecord,
+  getConvertTargetExt,
   isAiNativeComment,
   isAnnotationOpen,
+  isEditableOoxmlExt,
 } from "../shared/types";
 import type { LocalBridgeServer } from "./bridge";
 import { checkOnlyofficeHealth } from "./bridge";
-import { computeBlockDiffs, parseDocxBuffer, patchDocxBuffer, type BlockPatch } from "./ooxml";
-import { attachPageUrls, convertLegacyDocToDocx, renderDocumentPages } from "./renderer";
+import { computeBlockDiffs, parseOoxmlBuffer, patchOoxmlBuffer, type BlockPatch } from "./ooxml";
+import { attachPageUrls, convertLegacyDocument, renderDocumentPages } from "./renderer";
 import * as store from "./store";
 import { makeFileVersion, resolveDocPath, scanWorkspaceDocs } from "./workspace";
 
@@ -59,10 +61,10 @@ export async function listWorkspaceDocSummaries(root: string): Promise<{ documen
 
       let nativeComments = 0;
       let trackedChanges = 0;
-      if (doc.ext === "docx" && doc.size <= 32 * 1024 * 1024) {
+      if (isEditableOoxmlExt(doc.ext) && doc.size <= 32 * 1024 * 1024) {
         try {
           const buf = await readFile(doc.absPath);
-          const parsed = await parseDocxBuffer(buf);
+          const parsed = await parseOoxmlBuffer(doc.ext, buf);
           const merged = mergeNativeCommentResolutions(parsed.nativeComments, state.nativeCommentResolutions);
           // Only @ai-prefixed comments count as pending Agent items in document badges; normal comments are for client review.
           nativeComments = merged.filter((c) => !c.resolved && isAiNativeComment(c.text)).length;
@@ -114,9 +116,9 @@ export async function loadDocumentDetail(input: {
   let nativeComments: NativeComment[] = [];
   let trackedChanges: TrackedChange[] = [];
 
-  if (ext === "docx") {
+  if (isEditableOoxmlExt(ext)) {
     const buf = await readFile(absPath);
-    const parsed = await parseDocxBuffer(buf);
+    const parsed = await parseOoxmlBuffer(ext, buf);
     blocks = parsed.blocks;
 
     // Record/sync baseline blocks whenever the disk file version changed externally
@@ -179,7 +181,7 @@ export async function loadDocumentDetail(input: {
     size: st.size,
     mtimeMs: st.mtimeMs,
     version,
-    canDirectEditBlocks: ext === "docx",
+    canDirectEditBlocks: isEditableOoxmlExt(ext),
     blocks,
     annotations: state.annotations,
     nativeComments,
@@ -204,9 +206,9 @@ export async function getDocumentVersionInfo(
   const st = await stat(absPath);
   const state = await store.readDocState(root, relPath);
   let nativeComments = 0;
-  if (ext === "docx" && st.size <= 32 * 1024 * 1024) {
+  if (isEditableOoxmlExt(ext) && st.size <= 32 * 1024 * 1024) {
     try {
-      const parsed = await parseDocxBuffer(await readFile(absPath));
+      const parsed = await parseOoxmlBuffer(ext, await readFile(absPath));
       nativeComments = mergeNativeCommentResolutions(parsed.nativeComments, state.nativeCommentResolutions).filter(
         (c) => !c.resolved,
       ).length;
@@ -250,18 +252,19 @@ export async function editDocumentBlocks(input: {
   applied: Array<{ blockId: string; before: string; after: string }>;
 }> {
   const { absPath, relPath, ext } = await resolveDocPath(input.root, input.relPath);
-  if (ext !== "docx") {
-    throw new Error(`仅 .docx 支持无损段内直接编辑，当前格式为 .${ext}（可先点击“转换为 .docx”）。`);
+  if (!isEditableOoxmlExt(ext)) {
+    const targetExt = getConvertTargetExt(ext);
+    throw new Error(`Only .docx and .pptx support lossless direct block editing (got .${ext}; convert to .${targetExt} first).`);
   }
   const stBefore = await stat(absPath);
   const curFileVer = makeFileVersion(stBefore.size, stBefore.mtimeMs);
   if (input.expectedVersion && !input.expectedVersion.startsWith(curFileVer)) {
-    throw new Error("文档在磁盘上已被外部修改，请先刷新后再保存。");
+    throw new Error("Document was modified externally on disk. Please refresh before saving.");
   }
 
   const originalBytes = await readFile(absPath);
-  const parsedBefore = await parseDocxBuffer(originalBytes);
-  const { buffer: nextBytes, applied } = await patchDocxBuffer(originalBytes, input.patches);
+  const parsedBefore = await parseOoxmlBuffer(ext, originalBytes);
+  const { buffer: nextBytes, applied } = await patchOoxmlBuffer(ext, originalBytes, input.patches);
 
   if (applied.length === 0) {
     return { version: curFileVer, edits: [], appliedCount: 0, applied: [] };
@@ -273,7 +276,7 @@ export async function editDocumentBlocks(input: {
   await store.atomicWriteFile(absPath, nextBytes);
   const stAfter = await stat(absPath);
   const nextVersion = makeFileVersion(stAfter.size, stAfter.mtimeMs);
-  const parsedAfter = await parseDocxBuffer(nextBytes);
+  const parsedAfter = await parseOoxmlBuffer(ext, nextBytes);
 
   if (input.source === "canvas") {
     const diffs = computeBlockDiffs(parsedBefore.blocks, parsedAfter.blocks, "canvas", Date.now());
@@ -312,8 +315,8 @@ export async function editDocumentBlocks(input: {
 
 export async function convertDocumentToDocx(root: string, relPathInput: string): Promise<string> {
   const { absPath, ext } = await resolveDocPath(root, relPathInput);
-  if (ext === "docx") return relPathInput;
-  const convertedAbs = await convertLegacyDocToDocx(absPath);
+  if (isEditableOoxmlExt(ext)) return relPathInput;
+  const convertedAbs = await convertLegacyDocument(absPath, getConvertTargetExt(ext));
   return path.relative(root, convertedAbs).split(path.sep).join("/");
 }
 
@@ -335,8 +338,8 @@ export async function prepareAgentFeedback(input: {
 
   let nativeComments: NativeComment[] = [];
   let trackedChanges: TrackedChange[] = [];
-  if (ext === "docx") {
-    const parsed = await parseDocxBuffer(await readFile(absPath));
+  if (isEditableOoxmlExt(ext)) {
+    const parsed = await parseOoxmlBuffer(ext, await readFile(absPath));
     nativeComments = mergeNativeCommentResolutions(
       parsed.nativeComments,
       state.nativeCommentResolutions,
@@ -418,9 +421,9 @@ export async function prepareTargetedBlockDispatch(input: {
   const { absPath, relPath, ext } = await resolveDocPath(input.root, input.relPath);
   let blocks: DocBlock[] = [];
   let trackedBlockIds = new Set<string>();
-  if (ext === "docx") {
+  if (isEditableOoxmlExt(ext)) {
     try {
-      const parsed = await parseDocxBuffer(await readFile(absPath));
+      const parsed = await parseOoxmlBuffer(ext, await readFile(absPath));
       blocks = parsed.blocks;
       trackedBlockIds = new Set(
         parsed.trackedChanges.map((tc) => tc.blockId).filter((id): id is string => Boolean(id)),

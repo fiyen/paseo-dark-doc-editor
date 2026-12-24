@@ -2,10 +2,10 @@ Dark Doc Editor 为 Paseo 提供双模式 Word 与 WPS 文档阅读、审阅批�
 
 ## 功能概览
 
-- 支持在 Paseo 桌面端、网页端、iOS 与 Android 上并排查看与处理 `.docx`、`.doc`、`.wps`、`.rtf`、`.odt` 文档。
+- 支持在 Paseo 桌面端、网页端、iOS 与 Android 上并排查看与处理 Word、WPS 与 PowerPoint 文件（`.docx`、`.doc`、`.wps`、`.rtf`、`.odt`、`.pptx`、`.ppt`、`.dps`、`.odp`）。
 - 提供两种互补编辑模式，共享同一套标记、差异记录与 Agent 协同管线：
-  - **ONLYOFFICE 模式**：嵌入本机部署的 ONLYOFFICE Document Server（社区版），提供完整的 Word/WPS 版式还原、所见即所得编辑、原生批注与审阅修订，并支持 Agent 改稿后的局部原地更新。
-  - **Canvas 审阅与无损改字模式**：无需 Docker，基于本机 LibreOffice 与 Poppler 高保真分页渲染，支持划词、框选高亮、编号图钉标记以及直接回写 `.docx` OOXML 的无损段落与表格单元格编辑。
+  - **ONLYOFFICE 模式**：嵌入本机部署的 ONLYOFFICE Document Server（社区版），提供完整的 Word/WPS/PPT 版式还原、所见即所得编辑、原生批注与审阅修订，并支持 Agent 改稿后的局部原地更新。
+  - **Canvas 审阅与无损改字模式**：无需 Docker，基于本机 LibreOffice 与 Poppler 高保真分页渲染文档与幻灯片，支持划词、框选高亮、编号图钉标记以及直接回写 `.docx` 与 `.pptx` OOXML 的无损局部编辑。
 - 在文档旁原生融合 Paseo `AgentChat` 会话面板（支持文本、图片及文件附件），清晰区分改文（`[DarkDoc快改]` / `[DarkDocFastEdit]`）与只读问答（`[DarkDoc提问]` / `[DarkDocAsk]`）两种工作流。
 - 内置五语种国际化（`English`、`简体中文`、`繁體中文`、`日本語`、`한국어`），覆盖桌面端、网页端、移动端与内嵌 ONLYOFFICE 工具栏，默认自动跟随 Paseo 语言设置并支持按宿主机手动切换。
 - 区分普通审阅批注与 AI 指令批注：仅以 `@ai` 开头的 Word 原生批注自动进入待发队列，普通审阅批注不会误触发改稿；用户手动直接修改默认需显式勾选才会发给 Agent。
@@ -35,4 +35,4 @@ Dark Doc Editor 为 Paseo 提供双模式 Word 与 WPS 文档阅读、审阅批�
 
 - **注册能力**：注册文档首页与编辑全屏页面、侧栏顶部入口、Agent 侧边面板（`Doc Editor`）、常见 Word/WPS 文件面板、`/docedit` 斜杠命令、命令中心入口、输入框上方状态胶囊、插件设置页，以及在交互式 Agent 启动时注入 5 个文档工具与极速改稿/问答规则的 `agent.open.before` 钩子。
 - **数据读取与流向**：文档读写、自动备份、冲突快照及伴生审阅状态（`.paseo-doc-editor/`）均保存在当前工作区本地目录内。当你主动将选定段落、标记批注、修改差异或聊天附件发送给 Agent，或 Agent 调用 `doc_editor_*` 工具读取与修改文档时，相关文档片段与附件内容会发送至该 Paseo Agent 所配置的模型服务商。桥接流量仅在 Paseo 客户端、守护进程宿主机与本机 ONLYOFFICE 容器（如启用）之间传输。
-- **权限与限制**：本插件作为受信任的非沙箱 Paseo 插件运行于守护进程宿主机。无损 XML 局部改字直接支持 `.docx`；`.doc`、`.wps`、`.rtf`、`.odt` 可通过 Canvas 模式预览或经由 ONLYOFFICE 编辑。移动端（iOS 与 Android）默认使用 Canvas 分页视图与原生 `AgentChat`，不依赖外部浏览器。`scripts/` 中的字体自动同步提权脚本需由宿主机管理员手动确认执行，插件不会未经授权自动执行提权操作。
+- **权限与限制**：本插件作为受信任的非沙箱 Paseo 插件运行于守护进程宿主机。无损 XML 局部改字直接支持 `.docx` 与 `.pptx`；`.doc`、`.wps`、`.rtf`、`.odt`、`.ppt`、`.dps`、`.odp` 可通过 Canvas 模式预览、经由 LibreOffice 转换或通过 ONLYOFFICE 编辑。移动端（iOS 与 Android）默认使用 Canvas 分页视图与原生 `AgentChat`，不依赖外部浏览器。`scripts/` 中的字体自动同步提权脚本需由宿主机管理员手动确认执行，插件不会未经授权自动执行提权操作。

@@ -1,11 +1,11 @@
 {
   "id": "dark-doc-editor",
   "name": "Dark Doc Editor",
-  "description": "Dual-mode Word and WPS document editor (ONLYOFFICE WYSIWYG + Canvas lossless review) with native AgentChat collaboration and agent editing tools.",
+  "description": "Dual-mode Word, WPS, and PowerPoint editor (ONLYOFFICE WYSIWYG + Canvas lossless review) with native AgentChat collaboration and agent editing tools.",
   "translations": {
     "zh-CN": {
       "name": "Dark Doc Editor 文档编辑器",
-      "description": "双模式 Word/WPS 文档编辑器（ONLYOFFICE 所见即所得 + 零 Docker 依赖的高保真分页批注与无损改字），原生融合 Paseo 会话与 Agent 协同改稿工具。",
+      "description": "双模式 Word/WPS/PPT 文档与演示编辑器（ONLYOFFICE 所见即所得 + 零 Docker 高保真分页批注与无损改字），原生融合 Paseo 会话与 Agent 协同改稿工具。",
       "media": [
         "assets/screenshot-desktop-workspace.jpg",
         "assets/screenshot-desktop-targeted-edit.jpg",

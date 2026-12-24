@@ -102,8 +102,10 @@ paseo plugin ls dark-doc-editor
 
 | Format | Canvas Preview & Annotations | Lossless XML Patching | ONLYOFFICE WYSIWYG Editing |
 | --- | :---: | :---: | :---: |
-| `.docx` | Yes | Yes | Yes |
-| `.doc`, `.wps`, `.rtf`, `.odt` | Yes | Convert / ONLYOFFICE | Yes |
+| `.docx` | Yes | Yes (paragraphs & tables) | Yes (Word) |
+| `.pptx` | Yes | Yes (slides, grouped shapes, tables & speaker notes) | Yes (Presentation) |
+| `.doc`, `.wps`, `.rtf`, `.odt` | Yes | Convert to `.docx` / ONLYOFFICE | Yes (Word) |
+| `.ppt`, `.dps`, `.odp` | Yes | Convert to `.pptx` / ONLYOFFICE | Yes (Presentation) |
 
 ---
 
@@ -113,10 +115,10 @@ When an interactive Paseo agent opens, Dark Doc Editor registers five tools auto
 
 | Tool | Purpose |
 | --- | --- |
-| `doc_editor_list` | List Word/WPS documents in the workspace with annotation, comment, revision, and edit counts |
-| `doc_editor_read_feedback` | Read open pin annotations, native Word comments, tracked changes, and user edit diffs |
-| `doc_editor_read_structure` | Inspect indexed `.docx` paragraphs and table cells (`p:N`, `t:T:rR:cC:pP`) |
-| `doc_editor_patch_paragraphs` | Losslessly patch `.docx` blocks (preserving styles, borders, images, OMML math) with optional one-shot annotation resolution |
+| `doc_editor_list` | List Word, WPS, and PowerPoint files in the workspace with annotation, comment, revision, and edit counts |
+| `doc_editor_read_feedback` | Read open pin annotations, native Word/PowerPoint comments, tracked changes, and user edit diffs |
+| `doc_editor_read_structure` | Inspect indexed `.docx` paragraphs/tables (`p:N`, `t:T:rR:cC:pP`) and `.pptx` slides/tables/notes (`s:S:sh:H:p:P`, `s:S:t:T:rR:cC:pP`, `s:S:note:p:P`) |
+| `doc_editor_patch_paragraphs` | Losslessly patch `.docx` or `.pptx` blocks (preserving styles, layouts, animations, borders, images, and math) with optional one-shot annotation resolution |
 | `doc_editor_resolve_notes` | Mark handled annotations, native comments, and direct-edit diffs as resolved |
 
 ---

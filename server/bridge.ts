@@ -14,8 +14,13 @@ import os from "node:os";
 import path from "node:path";
 import { isChineseLocale, toOnlyOfficeLang } from "../shared/i18n";
 import type { EditorSettings } from "../shared/settings";
-import type { DocBlock } from "../shared/types";
-import { computeBlockDiffs, parseDocxBuffer } from "./ooxml";
+import {
+  type DocBlock,
+  type DocExt,
+  getOnlyOfficeDocumentType,
+  isEditableOoxmlExt,
+} from "../shared/types";
+import { computeBlockDiffs, parseOoxmlBuffer } from "./ooxml";
 import * as store from "./store";
 import { makeFileVersion } from "./workspace";
 
@@ -476,9 +481,9 @@ export class LocalBridgeServer {
         const [st, bytes] = await Promise.all([stat(session.absPath), readFile(session.absPath)]);
         const servedVer = makeFileVersion(st.size, st.mtimeMs);
         session.diskVersion = servedVer;
-        if (session.ext === "docx") {
+        if (isEditableOoxmlExt(session.ext)) {
           try {
-            const parsed = await parseDocxBuffer(bytes);
+            const parsed = await parseOoxmlBuffer(session.ext as DocExt, bytes);
             session.servedBlocks = parsed.blocks;
             session.servedCommentKeys = new Set(
               parsed.nativeComments.map((c) => `${c.author}|${c.text.trim()}`),
@@ -775,13 +780,13 @@ export class LocalBridgeServer {
       if (isStaleDisk || isSupersededKey) {
         let droppedComments: string[] = [];
         let hadTextChanges = false;
-        if (session.ext === "docx") {
+        if (isEditableOoxmlExt(session.ext)) {
           try {
             const [diskBytes, staleParsed] = await Promise.all([
               readFile(session.absPath),
-              parseDocxBuffer(nextBytes),
+              parseOoxmlBuffer(session.ext as DocExt, nextBytes),
             ]);
-            const diskParsed = await parseDocxBuffer(diskBytes);
+            const diskParsed = await parseOoxmlBuffer(session.ext as DocExt, diskBytes);
             const diskCommentKeys = new Set(
               diskParsed.nativeComments.map((c) => `${c.author}|${c.text.trim()}`),
             );
@@ -831,11 +836,11 @@ export class LocalBridgeServer {
       const prevState = await store.readDocState(session.workspaceRoot, session.relPath);
       let beforeBlocks = prevState.baselineBlocks;
       let diskCommentsSig: string | null = null;
-      let parsedNext: Awaited<ReturnType<typeof parseDocxBuffer>> | null = null;
-      if (session.ext === "docx") {
+      let parsedNext: Awaited<ReturnType<typeof parseOoxmlBuffer>> | null = null;
+      if (isEditableOoxmlExt(session.ext)) {
         try {
           const oldBytes = await readFile(session.absPath);
-          const diskParsed = await parseDocxBuffer(oldBytes);
+          const diskParsed = await parseOoxmlBuffer(session.ext as DocExt, oldBytes);
           // ALWAYS diff against the file currently on disk right before this ONLYOFFICE save —
           // never against an older stale baselineBlocks, or external/Agent disk edits get falsely
           // attributed to ONLYOFFICE as pending user edits!
@@ -844,7 +849,7 @@ export class LocalBridgeServer {
             .map((c) => `${c.id}:${c.resolved ? 1 : 0}:${c.text}`)
             .sort()
             .join("|");
-          parsedNext = await parseDocxBuffer(nextBytes);
+          parsedNext = await parseOoxmlBuffer(session.ext as DocExt, nextBytes);
           const nextCommentsSig = parsedNext.nativeComments
             .map((c) => `${c.id}:${c.resolved ? 1 : 0}:${c.text}`)
             .sort()
@@ -885,9 +890,9 @@ export class LocalBridgeServer {
         at: Date.now(),
       });
 
-      if (session.ext === "docx") {
+      if (isEditableOoxmlExt(session.ext)) {
         try {
-          const parsed = parsedNext ?? (await parseDocxBuffer(nextBytes));
+          const parsed = parsedNext ?? (await parseOoxmlBuffer(session.ext as DocExt, nextBytes));
           const diffs = computeBlockDiffs(beforeBlocks, parsed.blocks, "onlyoffice", Date.now());
           if (diffs.length > 0) {
             await store.appendUserEdits(session.workspaceRoot, session.relPath, diffs, newVersion, parsed.blocks);
@@ -912,11 +917,11 @@ export class LocalBridgeServer {
       version: "1.0.0",
       variations: [
         {
-          description: "Locate paragraph and send targeted edit to Paseo agent session",
+          description: "Locate paragraph or slide text and send targeted edit to Paseo agent session",
           url: "index.html",
           icons: [],
           isViewer: true,
-          editors: ["word"],
+          editors: ["word", "slide"],
           isVisual: false,
           isSystem: true,
           type: "system",
@@ -973,6 +978,7 @@ export class LocalBridgeServer {
       window.Asc.plugin.callCommand(function() {
         var res = { paragraphText: "", prevText: "", nextText: "" };
         try {
+          if (typeof Api !== "undefined" && typeof Api.GetDocument === "function") {
           var doc = Api.GetDocument();
           var cur = null;
           if (doc && typeof doc.GetCurrentParagraph === "function") {
@@ -1017,6 +1023,29 @@ export class LocalBridgeServer {
               for (var n = hitIdx + 1; n < all.length; n++) {
                 var nt = ((all[n] && all[n].GetText ? all[n].GetText() : "") || "").trim();
                 if (nt) { res.nextText = nt.slice(0, 300); break; }
+              }
+            }
+          }
+          } else if (typeof Api !== "undefined" && typeof Api.GetPresentation === "function") {
+            var pres = Api.GetPresentation();
+            var slide = pres && typeof pres.GetCurrentSlide === "function" ? pres.GetCurrentSlide() : null;
+            if (slide && typeof slide.GetAllShapes === "function") {
+              var shapes = slide.GetAllShapes() || [];
+              var slideTexts = [];
+              for (var si = 0; si < shapes.length; si++) {
+                var sh = shapes[si];
+                var dc = sh && typeof sh.GetDocContent === "function" ? sh.GetDocContent() : null;
+                if (!dc || typeof dc.GetElementsCount !== "function") continue;
+                var ec = dc.GetElementsCount();
+                for (var ei = 0; ei < ec; ei++) {
+                  var elObj = dc.GetElement(ei);
+                  var et = (elObj && typeof elObj.GetText === "function" ? elObj.GetText() : "") || "";
+                  if (et.trim()) slideTexts.push(et.trim());
+                }
+              }
+              if (slideTexts.length > 0 && !res.paragraphText) {
+                res.paragraphText = slideTexts[0];
+                if (slideTexts.length > 1) res.nextText = slideTexts[1].slice(0, 300);
               }
             }
           }
@@ -1148,6 +1177,9 @@ export class LocalBridgeServer {
             .toLowerCase();
         }
         try {
+          if (typeof Api === "undefined" || typeof Api.GetDocument !== "function") {
+            return { ok: false, version: ver, reason: "slide-reload" };
+          }
           var doc = Api.GetDocument();
           if (!doc || typeof doc.GetAllParagraphs !== "function") {
             return { ok: false, version: ver, reason: "no-api" };
@@ -1292,7 +1324,7 @@ export class LocalBridgeServer {
   window.Asc.plugin.attachEvent("onContextMenuShow", function(options) {
     var t = options && options.type;
     var items = [];
-    if (t === "Selection" || t === "Target" || t === "Table" || !t) {
+    if (t === "Selection" || t === "Target" || t === "Table" || t === "Shape" || !t) {
       items.push({
         id: "dde_send_paragraph",
         text: {
@@ -1343,7 +1375,7 @@ export class LocalBridgeServer {
       // ONLYOFFICE Community Edition blocks `type: "mobile"` editing with a commercial license prompt;
       // mobile browsers launch with `?compact=1` which keeps `type: "desktop"` + compact toolbar for free editing.
       type: isMobile ? "mobile" : "desktop",
-      documentType: "word",
+      documentType: getOnlyOfficeDocumentType(session.ext),
       document: {
         fileType: session.ext,
         key: session.sessionKey,

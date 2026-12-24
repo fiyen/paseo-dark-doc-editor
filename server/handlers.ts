@@ -25,7 +25,7 @@ import {
   uploadChatAttachmentRpc,
   uploadFontFileRpc,
 } from "../shared/rpc";
-import { sanitizeUploadFileName } from "../shared/types";
+import { isEditableOoxmlExt, sanitizeUploadFileName } from "../shared/types";
 import type { EditorSettings } from "../shared/settings";
 import {
   checkOnlyofficeHealth,
@@ -33,7 +33,7 @@ import {
   type LocalBridgeServer,
 } from "./bridge";
 import { inspectFontSyncStatus, runFontSync, saveUploadedFontFile } from "./fonts";
-import { parseDocxBuffer } from "./ooxml";
+import { parseOoxmlBuffer } from "./ooxml";
 import { detectLibreOffice, renderDocumentPages } from "./renderer";
 import {
   convertDocumentToDocx,
@@ -111,7 +111,7 @@ export function registerHandlers(
     const { absPath, ext } = await resolveDocPath(root, relPath);
     const st = await stat(absPath);
     const version = makeFileVersion(st.size, st.mtimeMs);
-    const blocks = ext === "docx" ? (await parseDocxBuffer(await readFile(absPath))).blocks : [];
+    const blocks = isEditableOoxmlExt(ext) ? (await parseOoxmlBuffer(ext, await readFile(absPath))).blocks : [];
     const rendered = await renderDocumentPages(absPath, version, settings.renderDpi, blocks);
     const target = rendered.pages.find((p) => p.page === page);
     if (!target) {

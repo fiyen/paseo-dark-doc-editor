@@ -67,14 +67,22 @@ function normalizeMatchText(s: string): string {
   return s.replace(/\s+/g, "").toLowerCase();
 }
 
-function matchBlockForLine(lineText: string, blocks: readonly DocBlock[]): string | null {
+function matchBlockForLine(lineText: string, blocks: readonly DocBlock[], pageNumber?: number): string | null {
   const normLine = normalizeMatchText(lineText);
   if (normLine.length < 2) return null;
+
+  // For slide presentations (.pptx), prefer matching only blocks belonging to the current slide
+  // (excluding speaker notes which are not rendered on the slide page).
+  const hasSlides = blocks.some((b) => b.slideNumber !== undefined);
+  const candidates =
+    hasSlides && pageNumber !== undefined
+      ? blocks.filter((b) => b.slideNumber === pageNumber && b.kind !== "slide_note")
+      : blocks;
 
   let bestId: string | null = null;
   let bestScore = 0;
 
-  for (const block of blocks) {
+  for (const block of candidates) {
     const normBlock = normalizeMatchText(block.text);
     if (!normBlock) continue;
     if (normBlock === normLine) return block.id;
@@ -100,8 +108,10 @@ function parseBboxXml(xml: string, blocks: readonly DocBlock[]): Array<{ width: 
   const pages: Array<{ width: number; height: number; boxes: PageBox[] }> = [];
   const pageRe = /<page\b([^>]*)>([\s\S]*?)<\/page>/g;
   let pm: RegExpExecArray | null;
+  let pageIdx = 0;
 
   while ((pm = pageRe.exec(xml)) !== null) {
+    pageIdx += 1;
     const attrs = pm[1] ?? "";
     const inner = pm[2] ?? "";
     const widthMatch = /width="([\d.]+)"/.exec(attrs);
@@ -140,7 +150,7 @@ function parseBboxXml(xml: string, blocks: readonly DocBlock[]): Array<{ width: 
         w,
         h,
         text,
-        blockId: matchBlockForLine(text, blocks),
+        blockId: matchBlockForLine(text, blocks, pageIdx),
       });
     }
 
@@ -269,7 +279,10 @@ async function doRender(
   return result;
 }
 
-export async function convertLegacyDocToDocx(absPath: string): Promise<string> {
+export async function convertLegacyDocument(
+  absPath: string,
+  targetExt: "docx" | "pptx" = "docx",
+): Promise<string> {
   const lo = await detectLibreOffice();
   if (!lo.available || !lo.path) {
     throw new Error("未检测到 LibreOffice (soffice)，无法转换旧版文档。");
@@ -286,7 +299,7 @@ export async function convertLegacyDocToDocx(absPath: string): Promise<string> {
       "--nofirststartwizard",
       `-env:UserInstallation=file://${loProfile}`,
       "--convert-to",
-      "docx",
+      targetExt,
       "--outdir",
       dir,
       absPath,
@@ -294,7 +307,11 @@ export async function convertLegacyDocToDocx(absPath: string): Promise<string> {
     { timeout: 90_000, env: { ...process.env, HOME: os.homedir() } },
   );
   const baseName = path.basename(absPath, path.extname(absPath));
-  return path.join(dir, `${baseName}.docx`);
+  return path.join(dir, `${baseName}.${targetExt}`);
+}
+
+export async function convertLegacyDocToDocx(absPath: string): Promise<string> {
+  return convertLegacyDocument(absPath, "docx");
 }
 
 export function attachPageUrls(

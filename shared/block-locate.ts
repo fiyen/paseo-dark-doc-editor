@@ -28,35 +28,42 @@ export function normalizeForLocate(text: string): string {
 }
 
 export function formatBlockKindLabel(
-  block: Pick<DocBlock, "kind" | "level" | "tableIndex" | "rowIndex" | "colIndex">,
+  block: Pick<DocBlock, "kind" | "level" | "slideNumber" | "tableIndex" | "rowIndex" | "colIndex">,
   locale: UiLocale | string = "zh-CN",
 ): string {
+  const prefix =
+    block.slideNumber !== undefined ? tr(locale, "block.slidePrefix", { slide: block.slideNumber }) : "";
+  if (block.kind === "slide_note") {
+    return `${prefix}${tr(locale, "block.slideNote")}`;
+  }
   if (block.kind === "heading") {
-    return tr(locale, "block.heading", { level: block.level ?? 1 });
+    return `${prefix}${tr(locale, "block.heading", { level: block.level ?? 1 })}`;
   }
   if (block.kind === "table_cell") {
-    return tr(locale, "block.tableCell", {
+    return `${prefix}${tr(locale, "block.tableCell", {
       table: (block.tableIndex ?? 0) + 1,
       row: (block.rowIndex ?? 0) + 1,
       col: (block.colIndex ?? 0) + 1,
-    });
+    })}`;
   }
-  return tr(locale, "block.paragraph");
+  return `${prefix}${tr(locale, "block.paragraph")}`;
 }
 
 export function formatBlockShortTag(
-  block: Pick<DocBlock, "kind" | "level" | "tableIndex" | "rowIndex" | "colIndex">,
+  block: Pick<DocBlock, "kind" | "level" | "slideNumber" | "tableIndex" | "rowIndex" | "colIndex">,
   locale: UiLocale | string = "zh-CN",
 ): string {
-  if (block.kind === "heading") return `H${block.level ?? 1}`;
+  const sPrefix = block.slideNumber !== undefined ? `S${block.slideNumber}·` : "";
+  if (block.kind === "slide_note") return `${sPrefix}${tr(locale, "block.slideNoteShort")}`;
+  if (block.kind === "heading") return `${sPrefix}H${block.level ?? 1}`;
   if (block.kind === "table_cell") {
-    return tr(locale, "block.tableCellShort", {
+    return `${sPrefix}${tr(locale, "block.tableCellShort", {
       table: (block.tableIndex ?? 0) + 1,
       row: (block.rowIndex ?? 0) + 1,
       col: (block.colIndex ?? 0) + 1,
-    });
+    })}`;
   }
-  return tr(locale, "block.paragraphShort");
+  return `${sPrefix}${tr(locale, "block.paragraphShort")}`;
 }
 
 export function buildBlockPageIndex(pages: readonly RenderedPage[]): Map<string, BlockLocationInfo> {

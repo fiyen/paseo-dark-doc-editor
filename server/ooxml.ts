@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import JSZip from "jszip";
-import type { DocBlock, NativeComment, TrackedChange, UserEditRecord } from "../shared/types";
+import type { DocBlock, DocExt, NativeComment, TrackedChange, UserEditRecord } from "../shared/types";
+import { parsePptxBuffer, patchPptxBuffer } from "./pptx";
 
 export interface ParsedDocx {
   blocks: DocBlock[];
@@ -52,7 +53,7 @@ export function encodeXml(text: string): string {
     .replace(/'/g, "&apos;");
 }
 
-function getAttr(tag: string, name: string): string {
+export function getAttr(tag: string, name: string): string {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const re = new RegExp(`\\b${escaped}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`);
   const m = re.exec(tag);
@@ -60,7 +61,7 @@ function getAttr(tag: string, name: string): string {
 }
 
 /** Find balanced direct children with a given tag name inside an XML slice. */
-function findTopLevelElements(
+export function findTopLevelElements(
   xml: string,
   baseStart: number,
   baseEnd: number,
@@ -166,7 +167,7 @@ function findTopLevelElements(
   return results;
 }
 
-function innerBounds(xml: string, start: number, end: number): [number, number] {
+export function innerBounds(xml: string, start: number, end: number): [number, number] {
   const openGt = xml.indexOf(">", start);
   const closeLt = xml.lastIndexOf("<", end - 1);
   if (openGt < 0 || closeLt <= openGt) return [end, end];
@@ -558,6 +559,22 @@ export async function patchDocxBuffer(
   zip.file("word/document.xml", updatedXml);
   const out = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
   return { buffer: out, applied };
+}
+
+/** Unified OOXML parser supporting both .docx and .pptx losslessly. */
+export async function parseOoxmlBuffer(ext: DocExt, buffer: Buffer): Promise<ParsedDocx> {
+  if (ext === "pptx") return parsePptxBuffer(buffer);
+  return parseDocxBuffer(buffer);
+}
+
+/** Unified OOXML lossless patcher supporting both .docx and .pptx. */
+export async function patchOoxmlBuffer(
+  ext: DocExt,
+  buffer: Buffer,
+  patches: readonly BlockPatch[],
+): Promise<{ buffer: Buffer; applied: Array<{ blockId: string; before: string; after: string }> }> {
+  if (ext === "pptx") return patchPptxBuffer(buffer, patches);
+  return patchDocxBuffer(buffer, patches);
 }
 
 /**

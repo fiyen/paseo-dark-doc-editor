@@ -47,14 +47,19 @@ import {
   type DocBlock,
   type DocSummary,
   type RenderedPage,
+  getConvertTargetExt,
+  getOnlyOfficeDocumentType,
   isAiNativeComment,
+  isEditableOoxmlExt,
+  isSlideExt,
   sanitizeUploadFileName,
   stripAiCommentPrefix,
 } from "../shared/types";
 import { sendMessageToAgent } from "../client/agents";
 import { computeNonEmptyTransition } from "../shared/ime-input";
 import { LocalBridgeServer, signJwtHs256 } from "../server/bridge";
-import { computeBlockDiffs, parseDocxBuffer, patchDocxBuffer } from "../server/ooxml";
+import { extractPptxFontNames } from "../server/fonts";
+import { computeBlockDiffs, parseDocxBuffer, parseOoxmlBuffer, patchDocxBuffer, patchOoxmlBuffer } from "../server/ooxml";
 import { renderDocumentPages } from "../server/renderer";
 import {
   editDocumentBlocks,
@@ -1100,4 +1105,264 @@ describe("Dark Doc Editor core engine", () => {
     expect(imeSrc).toContain("defaultValue={initialValue}");
     expect(imeSrc).not.toMatch(/<HostTextInput[^>]*\bvalue=/s);
   });
+
+  it("parses, losslessly patches, renders, extracts fonts, and serves ONLYOFFICE slide mode for .pptx presentations", async () => {
+    // Verify extension classification helpers
+    expect(isSlideExt("pptx")).toBe(true);
+    expect(isSlideExt("ppt")).toBe(true);
+    expect(isSlideExt("dps")).toBe(true);
+    expect(isSlideExt("odp")).toBe(true);
+    expect(isSlideExt("docx")).toBe(false);
+    expect(isEditableOoxmlExt("pptx")).toBe(true);
+    expect(isEditableOoxmlExt("ppt")).toBe(false);
+    expect(getOnlyOfficeDocumentType("pptx")).toBe("slide");
+    expect(getOnlyOfficeDocumentType("docx")).toBe("word");
+    expect(getConvertTargetExt("ppt")).toBe("pptx");
+    expect(getConvertTargetExt("doc")).toBe("docx");
+
+    // Build a realistic 2-slide PPTX where presentation.xml orders slide2.xml BEFORE slide1.xml
+    const zip = new JSZip();
+    zip.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+  <Override PartName="/ppt/slides/slide2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+  <Override PartName="/ppt/notesSlides/notesSlide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"/>
+  <Override PartName="/ppt/comments/comment1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.comments+xml"/>
+  <Override PartName="/ppt/commentAuthors.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.commentAuthors+xml"/>
+</Types>`,
+    );
+    zip.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "ppt/presentation.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldIdLst>
+    <p:sldId id="256" r:id="rIdSlideFirst"/>
+    <p:sldId id="257" r:id="rIdSlideSecond"/>
+  </p:sldIdLst>
+  <p:sldSz cx="9144000" cy="5143500"/>
+</p:presentation>`,
+    );
+    zip.file(
+      "ppt/_rels/presentation.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdSlideFirst" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+  <Relationship Id="rIdSlideSecond" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "ppt/slides/_rels/slide2.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdN1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/>
+  <Relationship Id="rIdC1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments/comment1.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "ppt/commentAuthors.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:cmAuthorLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cmAuthor id="0" name="Reviewer"/>
+</p:cmAuthorLst>`,
+    );
+    zip.file(
+      "ppt/comments/comment1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:cmLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cm authorId="0" dt="2026-12-24T03:00:00.000" idx="1"><p:pos x="100" y="100"/><p:text>@ai tighten the opening title</p:text></p:cm>
+</p:cmLst>`,
+    );
+    zip.file(
+      "ppt/notesSlides/notesSlide1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:notes xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="Notes"/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+      <p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="zh-CN" sz="1200"/><a:t>开场演讲备注：强调核心架构</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="3" name="SlideNum"/><p:nvPr><p:ph type="sldNum"/></p:nvPr></p:nvSpPr>
+      <p:txBody><a:bodyPr/><a:p><a:r><a:t>1</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:notes>`,
+    );
+    // Slide 1 in presentation order (slide2.xml): title, styled body, grouped shape, animation timing
+    zip.file(
+      "ppt/slides/slide2.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:nvPr><p:ph type="ctrTitle"/></p:nvPr></p:nvSpPr>
+      <p:spPr><a:xfrm><a:off x="457200" y="274638"/><a:ext cx="8229600" cy="1143000"/></a:xfrm></p:spPr>
+      <p:txBody>
+        <a:bodyPr/>
+        <a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="zh-CN" sz="3600" b="1"><a:solidFill><a:srgbClr val="1F4E79"/></a:solidFill><a:latin typeface="+mj-lt"/><a:ea typeface="微软雅黑"/></a:rPr><a:t>系统总体架构汇报</a:t></a:r><a:endParaRPr lang="zh-CN"/></a:p>
+      </p:txBody>
+    </p:sp>
+    <p:grpSp>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="4" name="Card 1"/><p:nvPr/></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="457200" y="1600200"/><a:ext cx="8229600" cy="1200000"/></a:xfrm></p:spPr>
+        <p:txBody>
+          <a:bodyPr/>
+          <a:p><a:r><a:rPr sz="2000"/><a:t>支持分组图形中的文本框无损修改</a:t></a:r></a:p>
+        </p:txBody>
+      </p:sp>
+    </p:grpSp>
+  </p:spTree></p:cSld>
+  <p:timing><p:tnLst><p:par><p:cTn id="1" dur="indefinite"/></p:par></p:tnLst></p:timing>
+</p:sld>`,
+    );
+    // Slide 2 in presentation order (slide1.xml): table inside graphicFrame
+    zip.file(
+      "ppt/slides/slide1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree>
+    <p:graphicFrame>
+      <p:nvGraphicFramePr><p:cNvPr id="5" name="Table 1"/><p:nvPr/></p:nvGraphicFramePr>
+      <p:xfrm><a:off x="457200" y="900000"/><a:ext cx="8229600" cy="2000000"/></p:xfrm>
+      <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">
+        <a:tbl>
+          <a:tblGrid><a:gridCol w="4114800"/><a:gridCol w="4114800"/></a:tblGrid>
+          <a:tr h="500000">
+            <a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>方案</a:t></a:r></a:p></a:txBody></a:tc>
+            <a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>延迟</a:t></a:r></a:p></a:txBody></a:tc>
+          </a:tr>
+          <a:tr h="500000">
+            <a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>双引擎版</a:t></a:r></a:p></a:txBody></a:tc>
+            <a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1600" b="1"/><a:t>120ms</a:t></a:r></a:p></a:txBody></a:tc>
+          </a:tr>
+        </a:tbl>
+      </a:graphicData></a:graphic>
+    </p:graphicFrame>
+  </p:spTree></p:cSld>
+</p:sld>`,
+    );
+
+    const pptxBuf = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+
+    // 1. Parse PPTX and verify slide ordering, grouped shape, speaker notes, table, and native comments
+    const parsed = await parseOoxmlBuffer("pptx", pptxBuf);
+    expect(parsed.blocks.find((b) => b.id === "s:1:sh:0:p:0")).toMatchObject({
+      kind: "heading",
+      level: 1,
+      slideNumber: 1,
+      text: "系统总体架构汇报",
+    });
+    expect(parsed.blocks.find((b) => b.id === "s:1:sh:1:p:0")).toMatchObject({
+      kind: "paragraph",
+      slideNumber: 1,
+      text: "支持分组图形中的文本框无损修改",
+    });
+    expect(parsed.blocks.find((b) => b.id === "s:1:note:p:0")).toMatchObject({
+      kind: "slide_note",
+      slideNumber: 1,
+      text: "开场演讲备注：强调核心架构",
+    });
+    expect(parsed.blocks.find((b) => b.id === "s:2:t:0:r1:c1:p0")).toMatchObject({
+      kind: "table_cell",
+      slideNumber: 2,
+      text: "120ms",
+    });
+    expect(parsed.nativeComments).toHaveLength(1);
+    expect(parsed.nativeComments[0]).toMatchObject({
+      id: "s1-c1",
+      author: "Reviewer",
+      text: "@ai tighten the opening title",
+      blockId: "s:1:sh:0:p:0",
+    });
+    expect(isAiNativeComment(parsed.nativeComments[0]!.text)).toBe(true);
+
+    // Verify localized slide block labels
+    expect(formatBlockKindLabel(parsed.blocks.find((b) => b.id === "s:1:note:p:0")!, "en")).toBe("Slide 1 · Speaker Note");
+    expect(formatBlockKindLabel(parsed.blocks.find((b) => b.id === "s:1:note:p:0")!, "zh-CN")).toBe("第 1 页 · 演讲者备注");
+
+    // 2. Lossless multi-slide patch preserving typography, alignment, and <p:timing> animations
+    const { buffer: patchedBuf, applied } = await patchOoxmlBuffer("pptx", pptxBuf, [
+      { blockId: "s:1:sh:0:p:0", newText: "新一代系统架构总览" },
+      { blockId: "s:1:sh:1:p:0", newText: "分组文本框已无损更新" },
+      { blockId: "s:1:note:p:0", newText: "开场备注已更新" },
+      { blockId: "s:2:t:0:r1:c1:p0", newText: "45ms" },
+    ]);
+    expect(applied).toHaveLength(4);
+
+    const reparsed = await parseOoxmlBuffer("pptx", patchedBuf);
+    expect(reparsed.blocks.find((b) => b.id === "s:1:sh:0:p:0")?.text).toBe("新一代系统架构总览");
+    expect(reparsed.blocks.find((b) => b.id === "s:1:sh:1:p:0")?.text).toBe("分组文本框已无损更新");
+    expect(reparsed.blocks.find((b) => b.id === "s:1:note:p:0")?.text).toBe("开场备注已更新");
+    expect(reparsed.blocks.find((b) => b.id === "s:2:t:0:r1:c1:p0")?.text).toBe("45ms");
+
+    const patchedZip = await JSZip.loadAsync(patchedBuf);
+    const s1Xml = await patchedZip.file("ppt/slides/slide2.xml")!.async("string");
+    expect(s1Xml).toContain('<a:pPr algn="ctr"/>');
+    expect(s1Xml).toContain('sz="3600"');
+    expect(s1Xml).toContain('val="1F4E79"');
+    expect(s1Xml).toContain('typeface="微软雅黑"');
+    expect(s1Xml).toContain("<p:timing>");
+
+    // 3. End-to-end workspace editDocumentBlocks + font extraction + LibreOffice render + ONLYOFFICE slide mode
+    const tmpWorkspace = await mkdtemp(path.join(os.tmpdir(), "dde-pptx-"));
+    const pptxPath = path.join(tmpWorkspace, "deck.pptx");
+    await writeFile(pptxPath, patchedBuf);
+
+    const fonts = await extractPptxFontNames(pptxPath);
+    expect(fonts).toContain("微软雅黑");
+    expect(fonts).not.toContain("+mj-lt");
+
+    const editRes = await editDocumentBlocks({
+      root: tmpWorkspace,
+      relPath: "deck.pptx",
+      patches: [{ blockId: "s:2:t:0:r1:c1:p0", newText: "38ms" }],
+      source: "canvas",
+      autoBackup: true,
+    });
+    expect(editRes.appliedCount).toBe(1);
+    expect(editRes.edits[0]).toMatchObject({ before: "45ms", after: "38ms" });
+
+    const st = await stat(pptxPath);
+    const afterBlocks = (await parseOoxmlBuffer("pptx", await readFile(pptxPath))).blocks;
+    const rendered = await renderDocumentPages(pptxPath, `${st.mtimeMs}:${st.size}`, 110, afterBlocks);
+    expect(rendered.pages.length).toBe(2);
+    expect((await stat(rendered.pages[0]!.pngPath)).size).toBeGreaterThan(1000);
+
+    const bridge = new LocalBridgeServer(async () => DEFAULT_SETTINGS);
+    try {
+      await bridge.ensureStarted();
+      const sess = bridge.createOnlyOfficeSession({
+        workspaceRoot: tmpWorkspace,
+        relPath: "deck.pptx",
+        absPath: pptxPath,
+        ext: "pptx",
+        version: `${st.mtimeMs}:${st.size}`,
+        darkTheme: true,
+        darkPaper: false,
+        locale: "en",
+      });
+      const editorHtml = await (await fetch(sess.editorUrl)).text();
+      expect(editorHtml).toContain('"documentType":"slide"');
+      expect(editorHtml).toContain('"fileType":"pptx"');
+
+      const pluginCfgUrl = sess.editorUrl.replace("/__dde__/oo/editor/", "/__dde__/oo-plugin/") + "/config.json";
+      const pluginCfg = (await (await fetch(pluginCfgUrl)).json()) as { variations: Array<{ editors: string[] }> };
+      expect(pluginCfg.variations[0]?.editors).toEqual(["word", "slide"]);
+    } finally {
+      await bridge.close();
+    }
+  }, 45_000);
 });
