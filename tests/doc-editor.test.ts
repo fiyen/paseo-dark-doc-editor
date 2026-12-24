@@ -1728,7 +1728,8 @@ describe("Dark Doc Editor core engine", () => {
       await bridge.close();
     }
 
-    // 4. Mobile reader HTML supports explicit boxMode dragging & guards casual taps in visualMode
+    // 4. Mobile reader HTML uses mature adjustable crop-frame (handles + move interior, outside pans natively!)
+    //    and focal-point pinch-zoom (never snaps back to center), while NativeDocEditor exposes doc switcher on leftmost Doc tab
     const mobileHtml = buildMobilePageFrameHtml(
       {
         surface0: "#111",
@@ -1746,8 +1747,20 @@ describe("Dark Doc Editor core engine", () => {
       "zh-CN",
     );
     expect(mobileHtml).toContain("box-select");
-    expect(mobileHtml).toContain("box-drag-rect");
+    expect(mobileHtml).toContain("crop-frame");
+    expect(mobileHtml).toContain("data-crop-handle");
+    expect(mobileHtml).toContain("crop-move-area");
+    expect(mobileHtml).toContain("center-crop-box");
+    expect(mobileHtml).toContain("placeCropBoxInViewport");
+    expect(mobileHtml).toContain("findAnchorUnderPoint");
+    expect(mobileHtml).toContain("translate3d(");
+    expect(mobileHtml).not.toContain("applyLayout(true, true)");
     expect(mobileHtml).toContain("set-box-mode");
     expect(mobileHtml).toContain("visualMode");
+
+    const nativeSrc = await readFile(path.join(process.cwd(), "client/native-editor.tsx"), "utf8");
+    expect(nativeSrc).toContain("renderDocSwitcherPill(true)");
+    expect(nativeSrc).toContain("stableOnPageFrameMessage");
+    expect(nativeSrc).toContain('type: "center-crop-box"');
   });
 });

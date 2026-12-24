@@ -94,6 +94,7 @@ export type MobilePageHostMessage =
   | { type: "set-zoom"; zoom: number; center?: boolean }
   | { type: "set-pin-mode"; pinMode: boolean }
   | { type: "set-box-mode"; boxMode: boolean }
+  | { type: "center-crop-box" }
   | { type: "set-highlight"; page?: number; blockIds: string[]; boxes?: PageBox[] }
   | { type: "clear-selection" };
 
@@ -294,6 +295,94 @@ export function buildMobilePageFrameHtml(
     pointer-events: none;
     z-index: 8;
   }
+  /* Mature mobile adjustable crop-frame (WeChat / iOS Photos style):
+     handles & interior move cleanly; everything OUTSIDE passes straight through to native scroll/pan! */
+  .crop-frame {
+    position: absolute;
+    z-index: 8;
+    border: 2px solid #ffffff;
+    box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.95), 0 0 0 9999px rgba(15, 23, 42, 0.34);
+    border-radius: 3px;
+    pointer-events: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .crop-grid {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background-image:
+      linear-gradient(to right, transparent 33.2%, rgba(255,255,255,0.28) 33.3%, rgba(255,255,255,0.28) 33.7%, transparent 33.8%, transparent 66.5%, rgba(255,255,255,0.28) 66.6%, rgba(255,255,255,0.28) 67%, transparent 67.1%),
+      linear-gradient(to bottom, transparent 33.2%, rgba(255,255,255,0.28) 33.3%, rgba(255,255,255,0.28) 33.7%, transparent 33.8%, transparent 66.5%, rgba(255,255,255,0.28) 66.6%, rgba(255,255,255,0.28) 67%, transparent 67.1%);
+  }
+  .crop-move-area {
+    position: absolute;
+    inset: 14px;
+    z-index: 1;
+    pointer-events: auto;
+    touch-action: none;
+    cursor: move;
+  }
+  .crop-size-pill {
+    position: absolute;
+    left: 4px;
+    top: -24px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: rgba(15, 23, 42, 0.84);
+    color: #ffffff;
+    font-size: 10.5px;
+    font-weight: 700;
+    font-family: -apple-system, sans-serif;
+    white-space: nowrap;
+    pointer-events: none;
+    z-index: 3;
+  }
+  .crop-size-pill.inside { top: 4px; }
+  .crop-handle {
+    position: absolute;
+    z-index: 2;
+    pointer-events: auto;
+    touch-action: none;
+  }
+  .crop-handle::after {
+    content: "";
+    position: absolute;
+    pointer-events: none;
+    filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.65));
+  }
+  .crop-handle-nw, .crop-handle-ne, .crop-handle-sw, .crop-handle-se {
+    width: 42px;
+    height: 42px;
+  }
+  .crop-handle-nw { left: -14px; top: -14px; }
+  .crop-handle-ne { right: -14px; top: -14px; }
+  .crop-handle-sw { left: -14px; bottom: -14px; }
+  .crop-handle-se { right: -14px; bottom: -14px; }
+  .crop-handle-nw::after { left: 14px; top: 14px; width: 16px; height: 16px; border-top: 3.5px solid #ffffff; border-left: 3.5px solid #ffffff; border-top-left-radius: 2px; }
+  .crop-handle-ne::after { right: 14px; top: 14px; width: 16px; height: 16px; border-top: 3.5px solid #ffffff; border-right: 3.5px solid #ffffff; border-top-right-radius: 2px; }
+  .crop-handle-sw::after { left: 14px; bottom: 14px; width: 16px; height: 16px; border-bottom: 3.5px solid #ffffff; border-left: 3.5px solid #ffffff; border-bottom-left-radius: 2px; }
+  .crop-handle-se::after { right: 14px; bottom: 14px; width: 16px; height: 16px; border-bottom: 3.5px solid #ffffff; border-right: 3.5px solid #ffffff; border-bottom-right-radius: 2px; }
+  .crop-handle-n, .crop-handle-s {
+    left: 50%;
+    width: 48px;
+    height: 28px;
+    margin-left: -24px;
+  }
+  .crop-handle-n { top: -8px; }
+  .crop-handle-s { bottom: -8px; }
+  .crop-handle-n::after { left: 12px; top: 8px; width: 24px; height: 4px; border-radius: 2px; background: #ffffff; }
+  .crop-handle-s::after { left: 12px; bottom: 8px; width: 24px; height: 4px; border-radius: 2px; background: #ffffff; }
+  .crop-handle-w, .crop-handle-e {
+    top: 50%;
+    width: 28px;
+    height: 48px;
+    margin-top: -24px;
+  }
+  .crop-handle-w { left: -8px; }
+  .crop-handle-e { right: -8px; }
+  .crop-handle-w::after { left: 8px; top: 12px; width: 4px; height: 24px; border-radius: 2px; background: #ffffff; }
+  .crop-handle-e::after { right: 8px; top: 12px; width: 4px; height: 24px; border-radius: 2px; background: #ffffff; }
   .pin-box {
     position: absolute;
     border: 1.5px dashed #f59e0b;
@@ -442,6 +531,7 @@ export function buildMobilePageFrameHtml(
     pinMode: false,
     boxMode: false,
     visualMode: false,
+    cropBox: null,
     zoom: 1,
     highlightPage: 0,
     highlightBlockIds: [],
@@ -452,10 +542,7 @@ export function buildMobilePageFrameHtml(
   };
 
   function syncModeBadges() {
-    if (state.boxMode) {
-      pinBadge.textContent = L.boxBadge;
-      pinBadge.className = "show";
-    } else if (state.pinMode) {
+    if (state.pinMode && !state.boxMode) {
       pinBadge.textContent = L.pinBadge;
       pinBadge.className = "show";
     } else {
@@ -540,6 +627,7 @@ export function buildMobilePageFrameHtml(
 
   function renderPageHighlights(entry) {
     entry.hlEl.innerHTML = "";
+    if (state.boxMode && state.cropBox && state.cropBox.page === entry.page) return;
     if (state.highlightPage !== entry.page) return;
     var list = [];
     if (state.highlightBoxes && state.highlightBoxes.length > 0) {
@@ -745,6 +833,7 @@ export function buildMobilePageFrameHtml(
     state.pinMode = Boolean(msg.pinMode);
     state.boxMode = Boolean(msg.boxMode);
     state.visualMode = Boolean(msg.visualMode);
+    state.cropBox = null;
     if (typeof msg.zoom === "number" && isFinite(msg.zoom)) state.zoom = msg.zoom;
     state.highlightPage = Number(msg.highlightPage || 0);
     state.highlightBlockIds = Array.isArray(msg.highlightBlockIds) ? msg.highlightBlockIds : [];
@@ -927,152 +1016,332 @@ export function buildMobilePageFrameHtml(
     selTimer = setTimeout(collectFreeSelection, 75);
   });
 
-  // Two-finger pinch-to-zoom + single-finger drag Box Select when state.boxMode is ON
-  var pinchStartDist = 0;
-  var pinchStartZoom = 1;
-  var pinching = false;
+  // True focal-point two-finger pinch-to-zoom + mature adjustable crop-frame (handles & interior only;
+  // touching outside the crop box ALWAYS scrolls/pans natively without ever trapping the user!)
+  var pinch = null;
   var lastPinchEndAt = 0;
-  var boxDrag = null;
+  var cropEl = null;
+  var cropSizeEl = null;
+  var cropDrag = null;
   var lastBoxEndAt = 0;
 
-  function clearBoxDrag() {
-    if (boxDrag && boxDrag.el && boxDrag.el.parentNode) {
-      boxDrag.el.parentNode.removeChild(boxDrag.el);
+  function clamp01(v) {
+    return Math.max(0, Math.min(1, v));
+  }
+
+  function removeCropEl() {
+    if (cropEl && cropEl.parentNode) {
+      cropEl.parentNode.removeChild(cropEl);
     }
-    boxDrag = null;
+    cropEl = null;
+    cropSizeEl = null;
+    cropDrag = null;
+  }
+
+  function clearCropBox() {
+    removeCropEl();
+    state.cropBox = null;
+    renderAllHighlights();
+  }
+
+  function syncCropElRect() {
+    if (!cropEl || !state.cropBox) return;
+    var b = state.cropBox;
+    cropEl.style.left = (b.x * 100).toFixed(3) + "%";
+    cropEl.style.top = (b.y * 100).toFixed(3) + "%";
+    cropEl.style.width = (b.w * 100).toFixed(3) + "%";
+    cropEl.style.height = (b.h * 100).toFixed(3) + "%";
+    if (cropSizeEl) {
+      cropSizeEl.textContent = Math.round(b.w * 100) + "% × " + Math.round(b.h * 100) + "%";
+      cropSizeEl.className = "crop-size-pill" + (b.y < 0.06 ? " inside" : "");
+    }
+  }
+
+  function mountCropEl() {
+    removeCropEl();
+    if (!state.cropBox) return;
+    var entry = state.pageMap[state.cropBox.page];
+    if (!entry) return;
+    var frame = document.createElement("div");
+    frame.className = "crop-frame";
+
+    var grid = document.createElement("div");
+    grid.className = "crop-grid";
+    frame.appendChild(grid);
+
+    var moveArea = document.createElement("div");
+    moveArea.className = "crop-move-area";
+    moveArea.dataset.cropRole = "move";
+    frame.appendChild(moveArea);
+
+    var sizePill = document.createElement("div");
+    sizePill.className = "crop-size-pill";
+    frame.appendChild(sizePill);
+
+    var handles = ["nw", "ne", "sw", "se", "n", "s", "w", "e"];
+    for (var i = 0; i < handles.length; i++) {
+      var h = document.createElement("div");
+      h.className = "crop-handle crop-handle-" + handles[i];
+      h.dataset.cropHandle = handles[i];
+      frame.appendChild(h);
+    }
+
+    entry.cardEl.appendChild(frame);
+    cropEl = frame;
+    cropSizeEl = sizePill;
+    syncCropElRect();
+    renderAllHighlights();
+  }
+
+  function emitCropBoxSelection() {
+    if (!state.cropBox) return;
+    var b = state.cropBox;
+    var entry = state.pageMap[b.page];
+    var texts = [];
+    var blockIds = [];
+    var seenBid = {};
+    if (entry && Array.isArray(entry.boxes)) {
+      for (var i = 0; i < entry.boxes.length; i++) {
+        var bx = entry.boxes[i];
+        var ix = Math.min(bx.x + bx.w, b.x + b.w) - Math.max(bx.x, b.x);
+        var iy = Math.min(bx.y + bx.h, b.y + b.h) - Math.max(bx.y, b.y);
+        if (ix > 0 && iy > 0) {
+          if (bx.text) texts.push(bx.text);
+          if (bx.blockId && !seenBid[bx.blockId]) {
+            seenBid[bx.blockId] = true;
+            blockIds.push(bx.blockId);
+          }
+        }
+      }
+    }
+    post({
+      type: "box-select",
+      page: b.page,
+      x: b.x,
+      y: b.y,
+      w: b.w,
+      h: b.h,
+      selectedText: joinSelectedText(texts.join("\\n")),
+      blockIds: blockIds,
+    });
+  }
+
+  function placeCropBoxInViewport() {
+    if (state.pages.length === 0) return;
+    var sRect = scroller.getBoundingClientRect();
+    var usableTop = sRect.top + 8;
+    var usableBottom = Math.max(usableTop + 80, sRect.bottom - 108);
+    var usableLeft = sRect.left + 8;
+    var usableRight = Math.max(usableLeft + 80, sRect.right - 8);
+
+    var bestEntry = state.pageMap[state.currentPage] || state.pages[0];
+    var bestArea = -1;
+    for (var i = 0; i < state.pages.length; i++) {
+      var candidate = state.pages[i];
+      var cr = candidate.cardEl.getBoundingClientRect();
+      var ox = Math.min(cr.right, usableRight) - Math.max(cr.left, usableLeft);
+      var oy = Math.min(cr.bottom, usableBottom) - Math.max(cr.top, usableTop);
+      if (ox > 0 && oy > 0 && ox * oy > bestArea) {
+        bestArea = ox * oy;
+        bestEntry = candidate;
+      }
+    }
+    if (!bestEntry) return;
+    var rect = bestEntry.cardEl.getBoundingClientRect();
+    if (!(rect.width > 10) || !(rect.height > 10)) return;
+
+    var vLeft = Math.max(rect.left, usableLeft);
+    var vRight = Math.min(rect.right, usableRight);
+    var vTop = Math.max(rect.top, usableTop);
+    var vBottom = Math.min(rect.bottom, usableBottom);
+    if (vRight <= vLeft + 10) { vLeft = rect.left; vRight = rect.right; }
+    if (vBottom <= vTop + 10) { vTop = rect.top; vBottom = rect.bottom; }
+
+    var visW = Math.max(0.08, Math.min(1, (vRight - vLeft) / rect.width));
+    var visH = Math.max(0.06, Math.min(1, (vBottom - vTop) / rect.height));
+    var bw = Math.max(0.08, Math.min(visW * 0.68, 0.90));
+    var bh = Math.max(0.06, Math.min(visH * 0.46, 0.82));
+    var cx = ((vLeft + vRight) * 0.5 - rect.left) / rect.width;
+    var cy = ((vTop + vBottom) * 0.5 - rect.top) / rect.height;
+    var bx = Math.max(0.01, Math.min(0.99 - bw, cx - bw * 0.5));
+    var by = Math.max(0.01, Math.min(0.99 - bh, cy - bh * 0.5));
+
+    state.cropBox = { page: bestEntry.page, x: bx, y: by, w: bw, h: bh };
+    mountCropEl();
+    emitCropBoxSelection();
+  }
+
+  function findAnchorUnderPoint(clientX, clientY) {
+    var best = state.pageMap[state.currentPage] || state.pages[0];
+    var bestDist = Infinity;
+    for (var i = 0; i < state.pages.length; i++) {
+      var entry = state.pages[i];
+      var r = entry.cardEl.getBoundingClientRect();
+      if (clientY >= r.top && clientY <= r.bottom && clientX >= r.left && clientX <= r.right) {
+        best = entry;
+        break;
+      }
+      var dy = clientY < r.top ? r.top - clientY : clientY > r.bottom ? clientY - r.bottom : 0;
+      if (dy < bestDist) {
+        bestDist = dy;
+        best = entry;
+      }
+    }
+    if (!best) return null;
+    var br = best.cardEl.getBoundingClientRect();
+    return {
+      page: best.page,
+      normX: br.width > 0 ? (clientX - br.left) / br.width : 0.5,
+      normY: br.height > 0 ? (clientY - br.top) / br.height : 0.5,
+    };
   }
 
   scroller.addEventListener("touchstart", function (e) {
     if (e.touches.length === 2) {
-      clearBoxDrag();
-      pinching = true;
-      pinchStartZoom = state.zoom;
-      var dx = e.touches[0].clientX - e.touches[1].clientX;
-      var dy = e.touches[0].clientY - e.touches[1].clientY;
-      pinchStartDist = Math.max(10, Math.hypot(dx, dy));
+      cropDrag = null;
+      var t0 = e.touches[0];
+      var t1 = e.touches[1];
+      var sRect = scroller.getBoundingClientRect();
+      var midClientX = (t0.clientX + t1.clientX) * 0.5;
+      var midClientY = (t0.clientY + t1.clientY) * 0.5;
+      var midX = midClientX - sRect.left;
+      var midY = midClientY - sRect.top;
+      pinch = {
+        startDist: Math.max(10, Math.hypot(t0.clientX - t1.clientX, t0.clientY - t1.clientY)),
+        startZoom: state.zoom,
+        pendingZoom: state.zoom,
+        curMidX: midX,
+        curMidY: midY,
+        localX: scroller.scrollLeft + midX - pagesCol.offsetLeft,
+        localY: scroller.scrollTop + midY - pagesCol.offsetTop,
+        anchor: findAnchorUnderPoint(midClientX, midClientY),
+      };
       return;
     }
-    if (state.boxMode && e.touches.length === 1) {
-      if (e.target && e.target.closest && (e.target.closest(".pin-dot") || e.target.closest(".comment-chip"))) {
+    if (state.boxMode && state.cropBox && e.touches.length === 1) {
+      var target = e.target;
+      var handleEl = target && target.closest ? target.closest("[data-crop-handle]") : null;
+      var moveEl = !handleEl && target && target.closest ? target.closest("[data-crop-role='move']") : null;
+      if (!handleEl && !moveEl) {
+        // Touched OUTSIDE the crop box: do nothing so native 1-finger pan/scroll works seamlessly!
         return;
       }
-      var card = e.target && e.target.closest ? e.target.closest(".page-card") : null;
-      if (!card) return;
-      var pg = Number(card.dataset.page || state.currentPage);
-      var rect = card.getBoundingClientRect();
-      if (!(rect.width > 0) || !(rect.height > 0)) return;
-      var t0 = e.touches[0];
-      var sx = Math.max(0, Math.min(1, (t0.clientX - rect.left) / rect.width));
-      var sy = Math.max(0, Math.min(1, (t0.clientY - rect.top) / rect.height));
-      boxDrag = {
-        page: pg,
-        card: card,
-        rect: rect,
-        startX: sx,
-        startY: sy,
-        curX: sx,
-        curY: sy,
-        startClientX: t0.clientX,
-        startClientY: t0.clientY,
-        el: null,
+      var entry = state.pageMap[state.cropBox.page];
+      if (!entry) return;
+      var rect = entry.cardEl.getBoundingClientRect();
+      if (!(rect.width > 10) || !(rect.height > 10)) return;
+      var touch = e.touches[0];
+      cropDrag = {
+        mode: handleEl ? handleEl.dataset.cropHandle : "move",
+        startClientX: touch.clientX,
+        startClientY: touch.clientY,
+        rectW: rect.width,
+        rectH: rect.height,
+        orig: {
+          page: state.cropBox.page,
+          x: state.cropBox.x,
+          y: state.cropBox.y,
+          w: state.cropBox.w,
+          h: state.cropBox.h,
+        },
       };
     }
   }, { passive: true });
 
   scroller.addEventListener("touchmove", function (e) {
-    if (pinching && e.touches.length === 2) {
-      e.preventDefault();
-      var dx = e.touches[0].clientX - e.touches[1].clientX;
-      var dy = e.touches[0].clientY - e.touches[1].clientY;
-      var ratio = Math.hypot(dx, dy) / pinchStartDist;
-      var nextZ = Math.max(1, Math.min(3, Math.round(pinchStartZoom * ratio * 100) / 100));
-      var scale = nextZ / state.zoom;
-      pagesCol.style.transform = "scale(" + scale.toFixed(4) + ")";
-      pagesCol.dataset.pendingZoom = String(nextZ);
-      return;
-    }
-    if (boxDrag && e.touches.length === 1) {
+    if (pinch && e.touches.length === 2) {
       e.preventDefault();
       var t0 = e.touches[0];
-      var dist = Math.hypot(t0.clientX - boxDrag.startClientX, t0.clientY - boxDrag.startClientY);
-      if (!boxDrag.el && dist < 8) return;
-      if (!boxDrag.el) {
-        var el = document.createElement("div");
-        el.className = "box-drag-rect";
-        boxDrag.card.appendChild(el);
-        boxDrag.el = el;
+      var t1 = e.touches[1];
+      var sRect = scroller.getBoundingClientRect();
+      var curMidX = (t0.clientX + t1.clientX) * 0.5 - sRect.left;
+      var curMidY = (t0.clientY + t1.clientY) * 0.5 - sRect.top;
+      var dist = Math.hypot(t0.clientX - t1.clientX, t0.clientY - t1.clientY);
+      var ratio = dist / pinch.startDist;
+      var nextZ = Math.max(1, Math.min(4, Math.round(pinch.startZoom * ratio * 100) / 100));
+      var scale = nextZ / state.zoom;
+      var tx = curMidX + scroller.scrollLeft - pagesCol.offsetLeft - pinch.localX * scale;
+      var ty = curMidY + scroller.scrollTop - pagesCol.offsetTop - pinch.localY * scale;
+      pinch.curMidX = curMidX;
+      pinch.curMidY = curMidY;
+      pinch.pendingZoom = nextZ;
+      pagesCol.style.transform = "translate3d(" + tx.toFixed(1) + "px," + ty.toFixed(1) + "px,0) scale(" + scale.toFixed(4) + ")";
+      return;
+    }
+    if (cropDrag && state.cropBox && e.touches.length === 1) {
+      e.preventDefault();
+      var touch = e.touches[0];
+      var dx = (touch.clientX - cropDrag.startClientX) / cropDrag.rectW;
+      var dy = (touch.clientY - cropDrag.startClientY) / cropDrag.rectH;
+      var o = cropDrag.orig;
+      var m = cropDrag.mode;
+      var MIN_W = 0.04;
+      var MIN_H = 0.03;
+      var nx = o.x;
+      var ny = o.y;
+      var nw = o.w;
+      var nh = o.h;
+      if (m === "move") {
+        nx = Math.max(0, Math.min(1 - o.w, o.x + dx));
+        ny = Math.max(0, Math.min(1 - o.h, o.y + dy));
+      } else {
+        if (m.indexOf("w") !== -1) {
+          var maxLeft = o.x + o.w - MIN_W;
+          nx = Math.max(0, Math.min(maxLeft, o.x + dx));
+          nw = o.x + o.w - nx;
+        }
+        if (m.indexOf("e") !== -1) {
+          nw = Math.max(MIN_W, Math.min(1 - o.x, o.w + dx));
+        }
+        if (m.indexOf("n") !== -1) {
+          var maxTop = o.y + o.h - MIN_H;
+          ny = Math.max(0, Math.min(maxTop, o.y + dy));
+          nh = o.y + o.h - ny;
+        }
+        if (m.indexOf("s") !== -1) {
+          nh = Math.max(MIN_H, Math.min(1 - o.y, o.h + dy));
+        }
       }
-      var rect = boxDrag.card.getBoundingClientRect();
-      var cx = Math.max(0, Math.min(1, (t0.clientX - rect.left) / Math.max(1, rect.width)));
-      var cy = Math.max(0, Math.min(1, (t0.clientY - rect.top) / Math.max(1, rect.height)));
-      boxDrag.curX = cx;
-      boxDrag.curY = cy;
-      boxDrag.el.style.left = (Math.min(boxDrag.startX, cx) * 100) + "%";
-      boxDrag.el.style.top = (Math.min(boxDrag.startY, cy) * 100) + "%";
-      boxDrag.el.style.width = (Math.abs(cx - boxDrag.startX) * 100) + "%";
-      boxDrag.el.style.height = (Math.abs(cy - boxDrag.startY) * 100) + "%";
+      state.cropBox = { page: o.page, x: clamp01(nx), y: clamp01(ny), w: clamp01(nw), h: clamp01(nh) };
+      syncCropElRect();
     }
   }, { passive: false });
 
   scroller.addEventListener("touchend", function (e) {
-    if (pinching && e.touches.length < 2) {
-      pinching = false;
+    if (pinch && e.touches.length < 2) {
+      var p = pinch;
+      pinch = null;
       lastPinchEndAt = Date.now();
-      var pending = parseFloat(pagesCol.dataset.pendingZoom || "");
       pagesCol.style.transform = "";
-      delete pagesCol.dataset.pendingZoom;
-      if (isFinite(pending) && Math.abs(pending - state.zoom) > 0.03) {
-        state.zoom = pending;
-        applyLayout(true, true);
+      if (isFinite(p.pendingZoom) && Math.abs(p.pendingZoom - state.zoom) > 0.02) {
+        state.zoom = p.pendingZoom;
+        applyLayout(false, false);
+        if (p.anchor) {
+          var aEntry = state.pageMap[p.anchor.page];
+          if (aEntry) {
+            var targetLeft = aEntry.cardEl.offsetLeft + p.anchor.normX * aEntry.cardEl.offsetWidth - p.curMidX;
+            var targetTop = aEntry.cardEl.offsetTop + p.anchor.normY * aEntry.cardEl.offsetHeight - p.curMidY;
+            scroller.scrollLeft = state.zoom <= 1.02 ? 0 : Math.max(0, Math.min(Math.max(0, scroller.scrollWidth - scroller.clientWidth), Math.round(targetLeft)));
+            scroller.scrollTop = Math.max(0, Math.min(Math.max(0, scroller.scrollHeight - scroller.clientHeight), Math.round(targetTop)));
+          }
+        }
         post({ type: "zoom-change", zoom: state.zoom });
       }
       return;
     }
-    if (boxDrag && e.touches.length === 0) {
-      var drag = boxDrag;
-      clearBoxDrag();
-      var left = Math.min(drag.startX, drag.curX);
-      var top = Math.min(drag.startY, drag.curY);
-      var w = Math.abs(drag.curX - drag.startX);
-      var h = Math.abs(drag.curY - drag.startY);
-      if (w >= 0.03 || h >= 0.025) {
-        lastBoxEndAt = Date.now();
-        var bw = Math.max(0.03, w);
-        var bh = Math.max(0.025, h);
-        var entry = state.pageMap[drag.page];
-        var texts = [];
-        var blockIds = [];
-        var seenBid = {};
-        if (entry && Array.isArray(entry.boxes)) {
-          for (var i = 0; i < entry.boxes.length; i++) {
-            var b = entry.boxes[i];
-            var ix = Math.min(b.x + b.w, left + bw) - Math.max(b.x, left);
-            var iy = Math.min(b.y + b.h, top + bh) - Math.max(b.y, top);
-            if (ix > 0 && iy > 0) {
-              if (b.text) texts.push(b.text);
-              if (b.blockId && !seenBid[b.blockId]) {
-                seenBid[b.blockId] = true;
-                blockIds.push(b.blockId);
-              }
-            }
-          }
-        }
-        state.highlightPage = drag.page;
-        state.highlightBlockIds = [];
-        state.highlightBoxes = [{ x: left, y: top, w: bw, h: bh, text: "", blockId: null }];
-        renderAllHighlights();
-        post({
-          type: "box-select",
-          page: drag.page,
-          x: left,
-          y: top,
-          w: bw,
-          h: bh,
-          selectedText: joinSelectedText(texts.join("\\n")),
-          blockIds: blockIds,
-        });
-      }
+    if (cropDrag && e.touches.length === 0) {
+      cropDrag = null;
+      lastBoxEndAt = Date.now();
+      emitCropBoxSelection();
     }
+  }, { passive: true });
+
+  scroller.addEventListener("touchcancel", function () {
+    if (pinch) {
+      pinch = null;
+      pagesCol.style.transform = "";
+    }
+    cropDrag = null;
   }, { passive: true });
 
   // Single tap on any page card (Word docs only; Visual Media HTML/PPT/Images ignore casual taps so normal browsing is never interrupted!)
@@ -1121,6 +1390,9 @@ export function buildMobilePageFrameHtml(
     if (!msg || typeof msg !== "object") return;
     if (msg.type === "init-pages") {
       initPages(msg);
+      if (state.boxMode) {
+        requestAnimationFrame(function () { placeCropBoxInViewport(); });
+      }
     } else if (msg.type === "page-content") {
       var entry = state.pageMap[msg.page];
       if (!entry) return;
@@ -1139,8 +1411,16 @@ export function buildMobilePageFrameHtml(
       }
     } else if (msg.type === "update-overlays") {
       state.pinMode = Boolean(msg.pinMode);
-      if (typeof msg.boxMode === "boolean") state.boxMode = msg.boxMode;
       if (typeof msg.visualMode === "boolean") state.visualMode = msg.visualMode;
+      if (typeof msg.boxMode === "boolean") {
+        var prevBox = state.boxMode;
+        state.boxMode = msg.boxMode;
+        if (state.boxMode && !state.cropBox) {
+          placeCropBoxInViewport();
+        } else if (!state.boxMode && prevBox) {
+          clearCropBox();
+        }
+      }
       syncModeBadges();
       if (Array.isArray(msg.pages)) {
         for (var j = 0; j < msg.pages.length; j++) {
@@ -1171,6 +1451,15 @@ export function buildMobilePageFrameHtml(
     } else if (msg.type === "set-box-mode") {
       state.boxMode = Boolean(msg.boxMode);
       syncModeBadges();
+      if (state.boxMode) {
+        if (!state.cropBox) placeCropBoxInViewport();
+      } else {
+        clearCropBox();
+      }
+    } else if (msg.type === "center-crop-box") {
+      state.boxMode = true;
+      syncModeBadges();
+      placeCropBoxInViewport();
     } else if (msg.type === "set-highlight") {
       state.highlightPage = Number(msg.page || state.currentPage);
       state.highlightBlockIds = Array.isArray(msg.blockIds) ? msg.blockIds : [];
@@ -1181,6 +1470,7 @@ export function buildMobilePageFrameHtml(
       state.highlightPage = 0;
       state.highlightBlockIds = [];
       state.highlightBoxes = [];
+      if (!state.boxMode) removeCropEl();
       renderAllHighlights();
       try { window.getSelection().removeAllRanges(); } catch (e) {}
     }

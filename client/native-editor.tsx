@@ -84,7 +84,6 @@ import { useMobileInsets } from "./native-insets";
 import {
   CROP_MARGIN_ZOOM,
   type NativeTapPoint,
-  nextZoomStep,
   useNativePinchZoom,
 } from "./native-pinch-zoom";
 
@@ -431,6 +430,7 @@ export function NativeDocEditor({
     setPageSelection(null);
     setBoxMode(false);
     setPinMode(false);
+    setZoom(1);
   }, [selectedPath]);
 
   useEffect(() => {
@@ -688,7 +688,19 @@ export function NativeDocEditor({
       statusWarning: colors.statusWarning,
       statusDanger: colors.statusDanger,
     }),
-    [colors],
+    [
+      colors.surface0,
+      colors.surface1,
+      colors.surface2,
+      colors.foreground,
+      colors.foregroundMuted,
+      colors.border,
+      colors.accent,
+      colors.accentForeground,
+      colors.statusSuccess,
+      colors.statusWarning,
+      colors.statusDanger,
+    ],
   );
 
   const pageFrameHtml = useMemo(() => buildMobilePageFrameHtml(frameTheme, locale), [frameTheme, locale]);
@@ -818,10 +830,9 @@ export function NativeDocEditor({
       type: "update-overlays",
       pages: pageSummaries.map((p) => ({ page: p.page, pins: p.pins, comments: p.comments })),
       pinMode,
-      boxMode: visualMode ? boxMode : false,
       visualMode,
     });
-  }, [tab, canUseHtmlFrame, detail, selectedPath, pageSummaries, pinMode, boxMode, zoom, postToPageFrame]);
+  }, [tab, canUseHtmlFrame, detail, selectedPath, pageSummaries, pinMode, postToPageFrame]);
 
   const handlePageFrameMessage = useCallback(
     (raw: unknown) => {
@@ -974,6 +985,26 @@ export function NativeDocEditor({
     [detail, currentPageMeta, zoom, notify, postToPageFrame, allCommentsByBlockId],
   );
 
+  // Keep HtmlFrame onMessage 100% referentially stable so toggling boxMode/zoom/selection NEVER reloads WebView
+  const handlePageFrameMessageRef = useRef(handlePageFrameMessage);
+  handlePageFrameMessageRef.current = handlePageFrameMessage;
+  const stableOnPageFrameMessage = useCallback((raw: unknown) => {
+    handlePageFrameMessageRef.current(raw);
+  }, []);
+
+  const toggleBoxMode = useCallback(() => {
+    const next = !boxMode;
+    setBoxMode(next);
+    if (next) {
+      setPinMode(false);
+    } else {
+      setPageSelection((prev) => (prev?.isRegion ? null : prev));
+    }
+    if (canUseHtmlFrame && pageFrameReadyRef.current) {
+      postToPageFrame({ type: "set-box-mode", boxMode: next });
+    }
+  }, [boxMode, canUseHtmlFrame, postToPageFrame]);
+
   const handleHtmlFrameError = useCallback((ev: HtmlFrameErrorEvent) => {
     if (ev.type === "load" || ev.type === "csp") {
       setHtmlFrameFailed(true);
@@ -1038,8 +1069,12 @@ export function NativeDocEditor({
       setDraftPin(null);
       resetDraftPinBody("");
       setPinMode(false);
+      setBoxMode(false);
       setPageSelection(null);
-      if (canUseHtmlFrame) postToPageFrame({ type: "clear-selection" });
+      if (canUseHtmlFrame) {
+        postToPageFrame({ type: "set-box-mode", boxMode: false });
+        postToPageFrame({ type: "clear-selection" });
+      }
       notify(t("mobile.pinAdded", { num: res.annotation.number }), "success");
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), "error");
@@ -1202,18 +1237,86 @@ export function NativeDocEditor({
     setDraftPin(null);
     resetDraftPinBody("");
     setPageSelection(null);
+    setBoxMode(false);
     setInspectComments(null);
     setQuoteTrimOpen(false);
     if (canUseHtmlFrame) {
+      postToPageFrame({ type: "set-box-mode", boxMode: false });
       postToPageFrame({ type: "clear-selection" });
     }
     setTab("chat");
   };
 
-  const canSwitchDoc = (!initialRelPath && docs.length > 1) || Boolean(onBack);
+  const canSwitchDoc = (!initialRelPath && docs.length > 0) || docs.length > 1 || Boolean(onBack);
   const croppedActive = zoom > 1.05;
   const pageCount = Math.max(1, detail?.pages.length ?? 1);
   const docDisplayTitle = detail?.name ?? selectedPath?.split("/").pop() ?? t("app.screenTitle");
+
+  const renderDocSwitcherPill = (compact = false) => {
+    const activeExt = detail?.ext ?? docs.find((d) => d.relPath === selectedPath)?.ext ?? null;
+    const badge = activeExt ? formatDocTypeBadge(activeExt) : null;
+    const badgeColor =
+      badge?.kind === "ppt"
+        ? (colors.statusWarning ?? colors.accent)
+        : badge?.kind === "html"
+          ? (colors.statusSuccess ?? colors.accent)
+          : badge?.kind === "image"
+            ? "#a855f7"
+            : colors.accent;
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={t("mobile.switchDocTitle")}
+        disabled={!canSwitchDoc}
+        onPress={openDocPickerSheet}
+        style={{
+          flex: 1,
+          minWidth: compact ? 84 : 120,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: compact ? 5 : 6,
+          height: compact ? 32 : 34,
+          paddingHorizontal: compact ? 7 : 8,
+          borderRadius: 8,
+          backgroundColor: colors.surface1,
+          borderWidth: 1,
+          borderColor: colors.border,
+        }}
+      >
+        {badge ? (
+          <View
+            style={{
+              paddingHorizontal: 4,
+              paddingVertical: 1,
+              borderRadius: 4,
+              borderWidth: 1,
+              borderColor: badgeColor,
+              backgroundColor: colors.surface2,
+            }}
+          >
+            <Text style={{ color: badgeColor, fontSize: 9, fontWeight: "700" }}>{badge.label}</Text>
+          </View>
+        ) : (
+          <Icon name="FileText" size={14} color={colors.foregroundMuted} />
+        )}
+        <Text
+          numberOfLines={1}
+          style={{
+            flex: 1,
+            color: colors.foreground,
+            fontSize: compact ? 12.5 : 13.5,
+            fontWeight: "600",
+          }}
+        >
+          {docDisplayTitle}
+        </Text>
+        {!compact && canSwitchDoc && docs.length > 0 ? (
+          <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{docs.length}</Text>
+        ) : null}
+        {canSwitchDoc ? <Icon name="ChevronDown" size={13} color={colors.foregroundMuted} /> : null}
+      </Pressable>
+    );
+  };
 
   const iconBtnStyle = (active = false, accentFill = false) => ({
     width: 36,
@@ -1254,171 +1357,160 @@ export function NativeDocEditor({
       >
         {tab === "pages" && detail && detail.pages.length > 0 ? (
           <>
-            {/* Compact jumpable page nav: < [3] / 79 > */}
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("mobile.prevPage")}
-                hitSlop={HIT_SLOP}
-                disabled={currentPage <= 1}
-                onPress={() => jumpToPage(currentPage - 1)}
-                style={[iconBtnStyle(), { width: 32, opacity: currentPage <= 1 ? 0.35 : 1 }]}
-              >
-                <Icon name="ChevronLeft" size={18} color={colors.foreground} />
-              </Pressable>
-              <TextInput
-                value={pageDraft}
-                onChangeText={(txt) => {
-                  editingPageRef.current = true;
-                  setPageDraft(txt);
-                }}
-                onSubmitEditing={commitPageDraft}
-                onBlur={commitPageDraft}
-                keyboardType="number-pad"
-                returnKeyType="done"
-                selectTextOnFocus
-                maxLength={5}
-                style={{
-                  width: Math.max(34, String(pageCount).length * 9 + 14),
-                  height: 30,
-                  paddingHorizontal: 4,
-                  paddingVertical: 0,
-                  textAlign: "center",
-                  color: colors.foreground,
-                  fontSize: 13,
-                  fontVariant: ["tabular-nums"],
-                  backgroundColor: colors.surface1,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  borderRadius: 6,
-                }}
-              />
-              <Text style={{ color: colors.foregroundMuted, fontSize: 12, marginHorizontal: 2 }}>
-                / {pageCount}
-              </Text>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("mobile.nextPage")}
-                hitSlop={HIT_SLOP}
-                disabled={currentPage >= pageCount}
-                onPress={() => jumpToPage(currentPage + 1)}
-                style={[iconBtnStyle(), { width: 32, opacity: currentPage >= pageCount ? 0.35 : 1 }]}
-              >
-                <Icon name="ChevronRight" size={18} color={colors.foreground} />
-              </Pressable>
-            </View>
+            {/* Always-accessible document/PPT/HTML/image switcher right on the leftmost Doc tab! */}
+            {renderDocSwitcherPill(true)}
 
-            <View style={{ flex: 1 }} />
-
-            {/* One-tap crop A4 whitespace / fit toggle */}
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={croppedActive ? t("mobile.cropDisable") : t("mobile.cropEnable")}
-              hitSlop={HIT_SLOP}
-              onPress={() => applyPageZoom(croppedActive ? 1 : CROP_MARGIN_ZOOM, true)}
-              style={{
-                height: 32,
-                paddingHorizontal: 8,
-                borderRadius: 7,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                backgroundColor: croppedActive ? colors.surface2 : "transparent",
-                borderWidth: 1,
-                borderColor: croppedActive ? colors.accent : colors.border,
-              }}
-            >
-              <Icon
-                name={croppedActive ? "Minimize2" : "Maximize2"}
-                size={14}
-                color={croppedActive ? colors.accent : colors.foreground}
-              />
-              <Text
-                style={{
-                  color: croppedActive ? colors.accent : colors.foreground,
-                  fontSize: 11.5,
-                  fontWeight: "600",
-                }}
-              >
-                {croppedActive ? t("mobile.cropShortFit") : t("mobile.cropShortTrim")}
-              </Text>
-            </Pressable>
-
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={t("mobile.zoomIn")}
-              hitSlop={HIT_SLOP}
-              onPress={() => applyPageZoom(zoom >= 2.95 ? 1 : nextZoomStep(zoom), true)}
-              style={iconBtnStyle()}
-            >
-              <Icon name="ZoomIn" size={16} color={colors.foreground} />
-            </Pressable>
+            {/* Compact jumpable page nav only when the file actually has >1 page */}
+            {pageCount > 1 ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 1 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("mobile.prevPage")}
+                  hitSlop={HIT_SLOP}
+                  disabled={currentPage <= 1}
+                  onPress={() => jumpToPage(currentPage - 1)}
+                  style={[iconBtnStyle(), { width: 24, height: 32, opacity: currentPage <= 1 ? 0.35 : 1 }]}
+                >
+                  <Icon name="ChevronLeft" size={15} color={colors.foreground} />
+                </Pressable>
+                <TextInput
+                  value={pageDraft}
+                  onChangeText={(txt) => {
+                    editingPageRef.current = true;
+                    setPageDraft(txt);
+                  }}
+                  onSubmitEditing={commitPageDraft}
+                  onBlur={commitPageDraft}
+                  keyboardType="number-pad"
+                  returnKeyType="done"
+                  selectTextOnFocus
+                  maxLength={5}
+                  style={{
+                    width: Math.max(28, String(pageCount).length * 8 + 10),
+                    height: 28,
+                    paddingHorizontal: 3,
+                    paddingVertical: 0,
+                    textAlign: "center",
+                    color: colors.foreground,
+                    fontSize: 12,
+                    fontVariant: ["tabular-nums"],
+                    backgroundColor: colors.surface1,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    borderRadius: 6,
+                  }}
+                />
+                <Text style={{ color: colors.foregroundMuted, fontSize: 11, marginHorizontal: 1 }}>
+                  /{pageCount}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("mobile.nextPage")}
+                  hitSlop={HIT_SLOP}
+                  disabled={currentPage >= pageCount}
+                  onPress={() => jumpToPage(currentPage + 1)}
+                  style={[iconBtnStyle(), { width: 24, height: 32, opacity: currentPage >= pageCount ? 0.35 : 1 }]}
+                >
+                  <Icon name="ChevronRight" size={15} color={colors.foreground} />
+                </Pressable>
+              </View>
+            ) : null}
 
             {isVisualMediaExt(detail.ext) ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={boxMode ? t("mobile.boxModeActiveBtn") : t("mobile.boxModeBtn")}
-                hitSlop={HIT_SLOP}
-                onPress={() => {
-                  setBoxMode((v) => {
-                    const next = !v;
-                    if (next) {
-                      setPinMode(false);
-                      notify(t("mobile.boxModeOnToast"), "info");
-                    }
-                    if (canUseHtmlFrame && pageFrameReadyRef.current) {
-                      postToPageFrame({ type: "set-box-mode", boxMode: next });
-                    }
-                    return next;
-                  });
-                }}
-                style={{
-                  height: 32,
-                  paddingHorizontal: 10,
-                  borderRadius: 8,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 5,
-                  backgroundColor: boxMode ? colors.accent : colors.surface1,
-                  borderWidth: 1,
-                  borderColor: boxMode ? colors.accent : colors.border,
-                }}
-              >
-                <Icon
-                  name="Square"
-                  size={13}
-                  color={boxMode ? colors.accentForeground : colors.foreground}
-                />
-                <Text
+              <>
+                {croppedActive ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={t("mobile.cropDisable")}
+                    hitSlop={HIT_SLOP}
+                    onPress={() => applyPageZoom(1, false)}
+                    style={{
+                      height: 32,
+                      paddingHorizontal: 7,
+                      borderRadius: 7,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 3,
+                      backgroundColor: colors.surface2,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                    }}
+                  >
+                    <Icon name="Minimize2" size={13} color={colors.accent} />
+                    <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "700" }}>
+                      {t("mobile.cropShortFit")}
+                    </Text>
+                  </Pressable>
+                ) : null}
+
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={boxMode ? t("mobile.boxModeActiveBtn") : t("mobile.boxModeBtn")}
+                  hitSlop={HIT_SLOP}
+                  onPress={toggleBoxMode}
                   style={{
-                    fontSize: 12,
-                    fontWeight: "700",
-                    color: boxMode ? colors.accentForeground : colors.foreground,
+                    height: 32,
+                    paddingHorizontal: 9,
+                    borderRadius: 8,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    backgroundColor: boxMode ? colors.accent : colors.surface1,
+                    borderWidth: 1,
+                    borderColor: boxMode ? colors.accent : colors.border,
                   }}
                 >
-                  {boxMode ? t("mobile.boxModeActiveBtn") : t("mobile.boxModeBtn")}
-                </Text>
-              </Pressable>
+                  <Icon
+                    name="Square"
+                    size={12}
+                    color={boxMode ? colors.accentForeground : colors.foreground}
+                  />
+                  <Text
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: "700",
+                      color: boxMode ? colors.accentForeground : colors.foreground,
+                    }}
+                  >
+                    {boxMode ? t("mobile.boxModeActiveBtn") : t("mobile.boxModeBtn")}
+                  </Text>
+                </Pressable>
+              </>
             ) : (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={pinMode ? t("mobile.exitPinMode") : t("mobile.enterPinMode")}
-                hitSlop={HIT_SLOP}
-                onPress={() => {
-                  setPinMode((v) => {
-                    const next = !v;
+              <>
+                {/* Word A4 whitespace crop / fit toggle */}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={croppedActive ? t("mobile.cropDisable") : t("mobile.cropEnable")}
+                  hitSlop={HIT_SLOP}
+                  onPress={() => applyPageZoom(croppedActive ? 1 : CROP_MARGIN_ZOOM, true)}
+                  style={[iconBtnStyle(croppedActive), { width: 32, height: 32 }]}
+                >
+                  <Icon
+                    name={croppedActive ? "Minimize2" : "Maximize2"}
+                    size={15}
+                    color={croppedActive ? colors.accent : colors.foreground}
+                  />
+                </Pressable>
+
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={pinMode ? t("mobile.exitPinMode") : t("mobile.enterPinMode")}
+                  hitSlop={HIT_SLOP}
+                  onPress={() => {
+                    const next = !pinMode;
+                    setPinMode(next);
                     if (next) notify(t("mobile.pinModeOnToast"), "info");
-                    return next;
-                  });
-                }}
-                style={iconBtnStyle(pinMode, pinMode)}
-              >
-                <Icon
-                  name="MapPin"
-                  size={16}
-                  color={pinMode ? colors.accentForeground : colors.foreground}
-                />
-              </Pressable>
+                  }}
+                  style={[iconBtnStyle(pinMode, pinMode), { width: 32, height: 32 }]}
+                >
+                  <Icon
+                    name="MapPin"
+                    size={15}
+                    color={pinMode ? colors.accentForeground : colors.foreground}
+                  />
+                </Pressable>
+              </>
             )}
 
             <Pressable
@@ -1426,12 +1518,12 @@ export function NativeDocEditor({
               accessibilityLabel={t("common.refresh")}
               hitSlop={HIT_SLOP}
               onPress={() => void loadListAndDoc(selectedPath)}
-              style={iconBtnStyle()}
+              style={[iconBtnStyle(), { width: 30, height: 32 }]}
             >
               {loading ? (
                 <ActivityIndicator size="small" color={colors.foregroundMuted} />
               ) : (
-                <Icon name="RefreshCw" size={15} color={colors.foregroundMuted} />
+                <Icon name="RefreshCw" size={14} color={colors.foregroundMuted} />
               )}
             </Pressable>
           </>
@@ -1476,64 +1568,7 @@ export function NativeDocEditor({
           </>
         ) : (
           <>
-            <Pressable
-              disabled={!canSwitchDoc}
-              onPress={openDocPickerSheet}
-              style={{
-                flex: 1,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 6,
-                height: 34,
-                paddingHorizontal: 6,
-                borderRadius: 7,
-              }}
-            >
-              {(() => {
-                const activeExt =
-                  detail?.ext ?? docs.find((d) => d.relPath === selectedPath)?.ext ?? null;
-                if (!activeExt) {
-                  return <Icon name="FileText" size={15} color={colors.foregroundMuted} />;
-                }
-                const badge = formatDocTypeBadge(activeExt);
-                const badgeColor =
-                  badge.kind === "ppt"
-                    ? (colors.statusWarning ?? colors.accent)
-                    : badge.kind === "html"
-                      ? (colors.statusSuccess ?? colors.accent)
-                      : badge.kind === "image"
-                        ? "#a855f7"
-                        : colors.accent;
-                return (
-                  <View
-                    style={{
-                      paddingHorizontal: 4.5,
-                      paddingVertical: 1,
-                      borderRadius: 4,
-                      borderWidth: 1,
-                      borderColor: badgeColor,
-                      backgroundColor: colors.surface2,
-                    }}
-                  >
-                    <Text style={{ color: badgeColor, fontSize: 9.5, fontWeight: "700" }}>
-                      {badge.label}
-                    </Text>
-                  </View>
-                );
-              })()}
-              <Text
-                numberOfLines={1}
-                style={{ flex: 1, color: colors.foreground, fontSize: 13.5, fontWeight: "600" }}
-              >
-                {docDisplayTitle}
-              </Text>
-              {canSwitchDoc && docs.length > 0 ? (
-                <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
-                  {docs.length}
-                </Text>
-              ) : null}
-              {canSwitchDoc ? <Icon name="ChevronDown" size={14} color={colors.foregroundMuted} /> : null}
-            </Pressable>
+            {renderDocSwitcherPill(false)}
 
             <Pressable
               accessibilityRole="button"
@@ -1817,47 +1852,10 @@ export function NativeDocEditor({
             </Text>
           </View>
         ) : tab === "pages" ? (
-          /* Continuous Edge-to-edge Zoomable, Pinchable, Long-Press Free-Selectable / Region-Box Viewer */
-          <View style={{ flex: 1 }}>
-            {boxMode && isVisualMediaExt(detail.ext) ? (
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
-                  backgroundColor: colors.accent,
-                  gap: 8,
-                }}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={{ flex: 1, color: colors.accentForeground, fontSize: 12, fontWeight: "700" }}
-                >
-                  {t("mobile.boxModeBanner")}
-                </Text>
-                <Pressable
-                  hitSlop={6}
-                  onPress={() => {
-                    setBoxMode(false);
-                    if (canUseHtmlFrame && pageFrameReadyRef.current) {
-                      postToPageFrame({ type: "set-box-mode", boxMode: false });
-                    }
-                  }}
-                  style={{
-                    paddingHorizontal: 8,
-                    paddingVertical: 3,
-                    borderRadius: 6,
-                    backgroundColor: "rgba(0,0,0,0.22)",
-                  }}
-                >
-                  <Text style={{ color: colors.accentForeground, fontSize: 11.5, fontWeight: "700" }}>
-                    {t("mobile.boxModeActiveBtn")}
-                  </Text>
-                </Pressable>
-              </View>
-            ) : null}
+          /* Continuous Edge-to-edge Zoomable, Pinchable, Long-Press Free-Selectable / Region-Box Viewer.
+             NEVER mount flex siblings above/below HtmlFrame — keep its bounding box 100% fixed so
+             entering Box Mode or adjusting selection NEVER causes WebView reflow or scroll jumps! */
+          <View style={{ flex: 1, position: "relative" }}>
             {canUseHtmlFrame ? (
               <View style={{ flex: 1, minHeight: 0 }}>
                 <HtmlFrame
@@ -1865,7 +1863,7 @@ export function NativeDocEditor({
                   html={pageFrameHtml}
                   fill
                   scrollEnabled
-                  onMessage={handlePageFrameMessage}
+                  onMessage={stableOnPageFrameMessage}
                   onError={handleHtmlFrameError}
                   testID="dark-doc-mobile-page-frame"
                 />
@@ -2024,16 +2022,23 @@ export function NativeDocEditor({
               </View>
             )}
 
-            {/* Non-blocking bottom selection action bar */}
+            {/* Floating bottom selection action card (position: absolute -> ZERO WebView height shift or scroll jump!) */}
             {pageSelection ? (
               <View
                 style={{
+                  position: "absolute",
+                  left: 8,
+                  right: 8,
+                  bottom: 8,
+                  zIndex: 20,
                   backgroundColor: colors.surface1,
-                  borderTopWidth: 1,
-                  borderTopColor: ASK_BLUE,
+                  borderWidth: 1,
+                  borderColor: ASK_BLUE,
+                  borderRadius: 12,
                   paddingHorizontal: 10,
                   paddingVertical: 8,
-                  gap: 7,
+                  gap: 6,
+                  elevation: 8,
                 }}
               >
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -2043,11 +2048,11 @@ export function NativeDocEditor({
                       resetQuoteTrimDraft(pageSelection.selectedText || pageSelection.quote);
                       setQuoteTrimOpen(true);
                     }}
-                    style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 5 }}
+                    style={{ flex: 1, gap: 1 }}
                   >
                     <Text
                       numberOfLines={1}
-                      style={{ flex: 1, color: colors.foreground, fontSize: 12.5 }}
+                      style={{ color: colors.foreground, fontSize: 12.5 }}
                     >
                       <Text style={{ color: ASK_BLUE, fontWeight: "700" }}>
                         {pageSelection.isRegion
@@ -2074,7 +2079,31 @@ export function NativeDocEditor({
                         ? pageSelection.selectedText || pageSelection.quote || ""
                         : pageSelection.selectedText || pageSelection.quote || t("mobile.tapToExcerpt")}
                     </Text>
+                    {pageSelection.isRegion ? (
+                      <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 10.5 }}>
+                        {t("mobile.boxModeBanner")}
+                      </Text>
+                    ) : null}
                   </Pressable>
+                  {pageSelection.isRegion && canUseHtmlFrame ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={t("mobile.centerBoxBtn")}
+                      onPress={() => postToPageFrame({ type: "center-crop-box" })}
+                      style={{
+                        paddingHorizontal: 8,
+                        paddingVertical: 4,
+                        borderRadius: 6,
+                        backgroundColor: colors.surface2,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                      }}
+                    >
+                      <Text style={{ color: colors.foreground, fontSize: 11, fontWeight: "600" }}>
+                        {t("mobile.centerBoxBtn")}
+                      </Text>
+                    </Pressable>
+                  ) : null}
                   {!pageSelection.isRegion && !pageSelection.isFree && pageSelection.blockIds.length > 0 ? (
                     <Pressable
                       onPress={expandPageSelectionNext}
@@ -2093,8 +2122,13 @@ export function NativeDocEditor({
                   <Pressable
                     hitSlop={6}
                     onPress={() => {
+                      const wasRegion = Boolean(pageSelection.isRegion);
                       setPageSelection(null);
-                      if (canUseHtmlFrame) postToPageFrame({ type: "clear-selection" });
+                      if (wasRegion) setBoxMode(false);
+                      if (canUseHtmlFrame) {
+                        if (wasRegion) postToPageFrame({ type: "set-box-mode", boxMode: false });
+                        postToPageFrame({ type: "clear-selection" });
+                      }
                     }}
                     style={{ padding: 2 }}
                   >
