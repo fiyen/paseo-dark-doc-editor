@@ -6,6 +6,8 @@ import {
   type UserEditRecord,
   isHtmlExt,
   isImageExt,
+  isSlideExt,
+  isVisualMediaExt,
   stripAiCommentPrefix,
 } from "./types";
 
@@ -225,6 +227,11 @@ export interface TargetedEditPromptInput {
   blockKindLabel?: string | null;
   sectionHeading?: string | null;
   page?: number | null;
+  x?: number | null;
+  y?: number | null;
+  w?: number | null;
+  h?: number | null;
+  selectorHint?: string | null;
   selectedText?: string | null;
   paragraphText: string;
   prevText?: string | null;
@@ -235,8 +242,101 @@ export interface TargetedEditPromptInput {
   locale?: string;
 }
 
+function formatBoxCoordsLine(
+  input: Pick<TargetedEditPromptInput, "x" | "y" | "w" | "h">,
+  zh: boolean,
+): string | null {
+  if (typeof input.x !== "number" || typeof input.y !== "number") return null;
+  const px = Math.round(input.x * 100);
+  const py = Math.round(input.y * 100);
+  if (typeof input.w === "number" && typeof input.h === "number" && input.w > 0.005 && input.h > 0.005) {
+    const pw = Math.round(input.w * 100);
+    const ph = Math.round(input.h * 100);
+    return zh
+      ? `框选区域：左上角 (${px}%, ${py}%) · 宽高 ${pw}%×${ph}%`
+      : `Box region: top-left (${px}%, ${py}%) · size ${pw}%×${ph}%`;
+  }
+  return zh ? `标注坐标：(${px}%, ${py}%)` : `Marked point: (${px}%, ${py}%)`;
+}
+
 export function buildTargetedEditPrompt(input: TargetedEditPromptInput): string {
   const zh = input.locale ? isChineseLocale(input.locale) : true;
+  const ext = extOfPath(input.relPath);
+  const isVisual = isVisualMediaExt(ext);
+  const isImage = isImageExt(ext);
+  const isHtml = isHtmlExt(ext);
+  const isSlide = isSlideExt(ext);
+  const hasRegionBox = typeof input.w === "number" && typeof input.h === "number" && input.w > 0.005 && input.h > 0.005;
+
+  if (isVisual || (hasRegionBox && !input.blockId)) {
+    const fileRef = input.absPath
+      ? zh
+        ? `\`${input.relPath}\`（绝对路径：\`${input.absPath}\`）`
+        : `\`${input.relPath}\` (absolute path: \`${input.absPath}\`)`
+      : `\`${input.relPath}\``;
+    const coords = formatBoxCoordsLine(input, zh);
+    const locParts = [
+      !isImage && input.page ? (zh ? `第 ${input.page} 页` : `Page ${input.page}`) : null,
+      input.blockId ? `blockId: \`${input.blockId}\`` : null,
+      coords,
+    ].filter(Boolean);
+    const targetLines: string[] = [];
+    if (locParts.length > 0) {
+      targetLines.push(zh ? `- 位置：${locParts.join(" · ")}` : `- Location: ${locParts.join(" · ")}`);
+    }
+    if (input.selectorHint?.trim()) {
+      targetLines.push(
+        zh
+          ? `- 框内 DOM 元素参考：\`${compact(input.selectorHint, 220)}\``
+          : `- Boxed DOM elements: \`${compact(input.selectorHint, 220)}\``,
+      );
+    }
+    const cleanSel = (input.selectedText || input.paragraphText || "").trim();
+    if (cleanSel) {
+      targetLines.push(
+        zh
+          ? `- 框内文字参考：\n  > ${cleanSel.slice(0, 600).replace(/\n/g, "\n  > ")}`
+          : `- Text inside region:\n  > ${cleanSel.slice(0, 600).replace(/\n/g, "\n  > ")}`,
+      );
+    }
+    const resolveHint = input.annotationNumber
+      ? zh
+        ? `改完保存后调用 \`doc_editor_resolve_notes\`（\`relPath: "${input.relPath}"\`，标解决 #${input.annotationNumber}）使视图自动刷新。`
+        : `After saving, call \`doc_editor_resolve_notes\` (\`relPath: "${input.relPath}"\`, resolve #${input.annotationNumber}) so the preview refreshes.`
+      : zh
+        ? `改完保存后如有关联标记请调用 \`doc_editor_resolve_notes\` 结单。`
+        : `After saving, call \`doc_editor_resolve_notes\` if any annotation is linked.`;
+
+    if (!zh) {
+      const how = isImage
+        ? "Inspect the image directly focusing on the boxed region above, then update or regenerate the image (or its generator script) and overwrite the file."
+        : isHtml
+          ? "Inspect the HTML/CSS/JS around the boxed element/text and update the file directly (or use `doc_editor_patch_paragraphs` if strictly pure text)."
+          : isSlide
+            ? "Inspect the target slide (`doc_editor_read_structure` or slide XML) focusing on the boxed region/text, apply lossless edits, and preserve layout/theme."
+            : "Update the boxed region in the file while preserving surrounding formatting.";
+      return [
+        `[DarkDocRegionEdit] Revise the boxed region in ${fileRef}:`,
+        `### Boxed Region\n${targetLines.join("\n")}`,
+        `### Requested Change\n${input.instruction.trim()}`,
+        `### Execution Notes\n- ${how}\n- ${resolveHint}`,
+      ].join("\n\n");
+    }
+
+    const howZh = isImage
+      ? "请直接查看原图并定位到上述框选区域，修改/重绘该图片（或其生成脚本）后覆盖原文件。"
+      : isHtml
+        ? "请定位到框选区域对应的 HTML 元素、样式或脚本直接修改源码（若仅改纯文字也可用 `doc_editor_patch_paragraphs`），保持页面其他交互与样式完好。"
+        : isSlide
+          ? "请针对该页幻灯片框选区域定位对应文本或版面元素（可调 `doc_editor_read_structure` / `doc_editor_patch_paragraphs` 或无损修改幻灯片 XML），保留原有版式与主题。"
+          : "请针对上述框选区域直接修改原文件并保留原有版式。";
+    return [
+      `[DarkDoc框选修改] 请修改 ${fileRef} 中框选的区域：`,
+      `### 框选定位\n${targetLines.join("\n")}`,
+      `### 修改要求\n${input.instruction.trim()}`,
+      `### 执行说明\n- ${howZh}\n- ${resolveHint}`,
+    ].join("\n\n");
+  }
 
   if (!zh) {
     const fileRef = input.absPath
@@ -363,6 +463,9 @@ export function buildTargetedEditPrompt(input: TargetedEditPromptInput): string 
 
 export function buildTargetedAskPrompt(input: TargetedEditPromptInput): string {
   const zh = input.locale ? isChineseLocale(input.locale) : true;
+  const ext = extOfPath(input.relPath);
+  const isImage = isImageExt(ext);
+  const coords = formatBoxCoordsLine(input, zh);
 
   if (!zh) {
     const fileRef = input.absPath
@@ -370,21 +473,25 @@ export function buildTargetedAskPrompt(input: TargetedEditPromptInput): string {
       : `\`${input.relPath}\``;
 
     const locParts = [
-      input.page ? `Page ${input.page}` : null,
+      !isImage && input.page ? `Page ${input.page}` : null,
       input.blockId ? `blockId: \`${input.blockId}\`` : null,
+      coords,
       input.blockKindLabel ? `Type: ${input.blockKindLabel}` : null,
       input.sectionHeading ? `Section: ${compact(input.sectionHeading, 80)}` : null,
     ].filter(Boolean);
 
     const targetLines: string[] = [];
     if (locParts.length > 0) targetLines.push(`- Location: ${locParts.join(" · ")}`);
+    if (input.selectorHint?.trim()) {
+      targetLines.push(`- Boxed DOM elements: \`${compact(input.selectorHint, 220)}\``);
+    }
     const cleanSel = input.selectedText?.trim() ?? "";
     const cleanPara = input.paragraphText.trim();
     if (cleanSel && cleanSel !== cleanPara) {
       targetLines.push(`- Selected excerpt: "${compact(cleanSel, 400)}"`);
     }
     if (cleanPara) {
-      targetLines.push(`- Full paragraph:\n  > ${cleanPara.replace(/\n/g, "\n  > ")}`);
+      targetLines.push(`- Content:\n  > ${cleanPara.replace(/\n/g, "\n  > ")}`);
     }
     if (input.prevText?.trim()) {
       targetLines.push(`- Previous block: "${compact(input.prevText, 120)}"`);
@@ -394,12 +501,12 @@ export function buildTargetedAskPrompt(input: TargetedEditPromptInput): string {
     }
 
     return [
-      `[DarkDocAsk] I am reading ${fileRef}. Please answer my question about the excerpt below (**read-only Q&A — do NOT modify the document file**):`,
-      `### Quoted Text\n${targetLines.join("\n")}`,
+      `[DarkDocAsk] I am reviewing ${fileRef}. Please answer my question about the selected region/excerpt below (**read-only Q&A — do NOT modify the file**):`,
+      `### Selected Context\n${targetLines.join("\n")}`,
       `### My Question\n${input.instruction.trim()}`,
       [
         "### Reply Constraints",
-        "- Read-only discussion mode: **Do NOT modify the `.docx` file**, and do NOT call `doc_editor_patch_paragraphs` or `doc_editor_resolve_notes`.",
+        "- Read-only discussion mode: **Do NOT modify the file**, and do NOT call `doc_editor_patch_paragraphs` or `doc_editor_resolve_notes`.",
         "- Keep tool calls minimal and answer concisely from context; only do minimal read-only checks if verification is genuinely required.",
       ].join("\n"),
     ].join("\n\n");
@@ -410,8 +517,9 @@ export function buildTargetedAskPrompt(input: TargetedEditPromptInput): string {
     : `\`${input.relPath}\``;
 
   const locParts = [
-    input.page ? `第 ${input.page} 页` : null,
+    !isImage && input.page ? `第 ${input.page} 页` : null,
     input.blockId ? `blockId: \`${input.blockId}\`` : null,
+    coords,
     input.blockKindLabel ? `类型：${input.blockKindLabel}` : null,
     input.sectionHeading ? `所属章节：${compact(input.sectionHeading, 80)}` : null,
   ].filter(Boolean);
@@ -420,13 +528,16 @@ export function buildTargetedAskPrompt(input: TargetedEditPromptInput): string {
   if (locParts.length > 0) {
     targetLines.push(`- 定位：${locParts.join(" · ")}`);
   }
+  if (input.selectorHint?.trim()) {
+    targetLines.push(`- 框内 DOM 元素参考：\`${compact(input.selectorHint, 220)}\``);
+  }
   const cleanSel = input.selectedText?.trim() ?? "";
   const cleanPara = input.paragraphText.trim();
   if (cleanSel && cleanSel !== cleanPara) {
     targetLines.push(`- 选中片段：「${compact(cleanSel, 400)}」`);
   }
   if (cleanPara) {
-    targetLines.push(`- 段落全文：\n  > ${cleanPara.replace(/\n/g, "\n  > ")}`);
+    targetLines.push(`- 对应内容：\n  > ${cleanPara.replace(/\n/g, "\n  > ")}`);
   }
   if (input.prevText?.trim()) {
     targetLines.push(`- 上段参考：「${compact(input.prevText, 120)}」`);
@@ -436,12 +547,12 @@ export function buildTargetedAskPrompt(input: TargetedEditPromptInput): string {
   }
 
   return [
-    `[DarkDoc提问] 我正在阅读文档 ${fileRef}，请针对以下选中内容回答我的问题（**纯对话讨论，不要修改文档原件**）：`,
-    `### 引用原文\n${targetLines.join("\n")}`,
+    `[DarkDoc提问] 我正在查看 ${fileRef}，请针对以下选中/框选内容回答我的问题（**纯对话讨论，不要修改原文件**）：`,
+    `### 选中上下文\n${targetLines.join("\n")}`,
     `### 我的问题\n${input.instruction.trim()}`,
     [
       "### 回复要求",
-      "- 本次为纯提问/解释/核实模式：**严禁修改 `.docx` 原件**，不要调用 `doc_editor_patch_paragraphs` 或 `doc_editor_resolve_notes`。",
+      "- 本次为纯提问/解释/核实模式：**严禁修改原文件**，不要调用 `doc_editor_patch_paragraphs` 或 `doc_editor_resolve_notes`。",
       "- 尽量减少多余工具调用，直接结合上下文简明准确地回答；仅当问题确实需要核查文件或数据时才做最小限度只读查询。",
     ].join("\n"),
   ].join("\n\n");

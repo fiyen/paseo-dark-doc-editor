@@ -65,6 +65,7 @@ import {
   isAiNativeComment,
   isAnnotationOpen,
   isImageExt,
+  isVisualMediaExt,
 } from "../shared/types";
 import {
   buildMobilePageFrameHtml,
@@ -158,6 +159,7 @@ export function NativeDocEditor({
   const [pageLoading, setPageLoading] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [pinMode, setPinMode] = useState(false);
+  const [boxMode, setBoxMode] = useState(false);
   const pageCacheRef = useRef<Map<string, string>>(new Map());
   const inflightPageLoadsRef = useRef<Set<string>>(new Set());
   const initializedDocKeyRef = useRef<string>("");
@@ -188,6 +190,8 @@ export function NativeDocEditor({
     page: number;
     x: number;
     y: number;
+    w?: number;
+    h?: number;
     blockId: string | null;
     quote: string;
   } | null>(null);
@@ -201,16 +205,19 @@ export function NativeDocEditor({
     setDraftPinDraft((prev) => ({ text, seq: prev.seq + 1 }));
   }, []);
 
-  // Direct tap-to-select & native long-press free selection state on the Word page
+  // Direct tap-to-select, native long-press free selection, or visual region box selection
   const [pageSelection, setPageSelection] = useState<{
     page: number;
     x: number;
     y: number;
+    w?: number;
+    h?: number;
     blockIds: string[];
     boxes: PageBox[];
     selectedText?: string;
     quote: string;
     isFree?: boolean;
+    isRegion?: boolean;
   } | null>(null);
   const [quoteTrimOpen, setQuoteTrimOpen] = useState(false);
   const [quoteTrimDraft, setQuoteTrimDraft] = useState({ text: "", seq: 0 });
@@ -237,6 +244,8 @@ export function NativeDocEditor({
     page?: number;
     x?: number;
     y?: number;
+    w?: number;
+    h?: number;
     selectedText?: string;
     quote: string;
   } | null>(null);
@@ -276,10 +285,36 @@ export function NativeDocEditor({
     }
     const quote = (selectedTarget.selectedText || selectedTarget.quote || "").trim();
     const zh = isChineseLocale(locale);
-    const tag = composerMode === "ask" ? (zh ? "[DarkDoc提问]" : "[DarkDocAsk]") : zh ? "[DarkDoc快改]" : "[DarkDocFastEdit]";
+    const hasBox = Boolean(selectedTarget.w && selectedTarget.w > 0.005 && selectedTarget.h && selectedTarget.h > 0.005);
+    const tag =
+      composerMode === "ask"
+        ? zh
+          ? "[DarkDoc提问]"
+          : "[DarkDocAsk]"
+        : hasBox
+          ? zh
+            ? "[DarkDoc框选修改]"
+            : "[DarkDocRegionEdit]"
+          : zh
+            ? "[DarkDoc快改]"
+            : "[DarkDocFastEdit]";
+    const locBits: string[] = [];
+    if (selectedTarget.blockId) locBits.push(selectedTarget.blockId);
+    if (hasBox) {
+      const xPct = Math.round((selectedTarget.x ?? 0) * 100);
+      const yPct = Math.round((selectedTarget.y ?? 0) * 100);
+      const wPct = Math.round((selectedTarget.w ?? 0) * 100);
+      const hPct = Math.round((selectedTarget.h ?? 0) * 100);
+      locBits.push(
+        zh
+          ? `第 ${selectedTarget.page ?? 1} 页 框选 (${xPct}%, ${yPct}%) ${wPct}%×${hPct}%`
+          : `Page ${selectedTarget.page ?? 1} box (${xPct}%, ${yPct}%) ${wPct}%×${hPct}%`,
+      );
+    }
+    const locSuffix = locBits.length > 0 ? (zh ? `（${locBits.join(" · ")}）` : ` (${locBits.join(" · ")})`) : "";
     const citation = zh
-      ? `${tag} 文档 \`${selectedPath ?? ""}\`${selectedTarget.blockId ? `（${selectedTarget.blockId}）` : ""}：\n> ${quote.slice(0, 500)}\n`
-      : `${tag} Document \`${selectedPath ?? ""}\`${selectedTarget.blockId ? ` (${selectedTarget.blockId})` : ""}:\n> ${quote.slice(0, 500)}\n`;
+      ? `${tag} 文件 \`${selectedPath ?? ""}\`${locSuffix}${quote ? `：\n> ${quote.slice(0, 500)}\n` : "\n"}`
+      : `${tag} File \`${selectedPath ?? ""}\`${locSuffix}${quote ? `:\n> ${quote.slice(0, 500)}\n` : "\n"}`;
     try {
       const existing = composer.prompt?.trim() ?? "";
       composer.insertText(existing ? `\n\n${citation}\n` : `${citation}\n`);
@@ -394,6 +429,8 @@ export function NativeDocEditor({
 
   useEffect(() => {
     setPageSelection(null);
+    setBoxMode(false);
+    setPinMode(false);
   }, [selectedPath]);
 
   useEffect(() => {
@@ -485,7 +522,7 @@ export function NativeDocEditor({
     for (const a of detail?.annotations ?? []) {
       if (a.status === "resolved") continue;
       const list = map.get(a.page) ?? [];
-      list.push({ id: a.id, number: a.number, x: a.x, y: a.y, status: a.status });
+      list.push({ id: a.id, number: a.number, x: a.x, y: a.y, w: a.w, h: a.h, status: a.status });
       map.set(a.page, list);
     }
     return map;
@@ -556,6 +593,12 @@ export function NativeDocEditor({
     (pt: NativeTapPoint) => {
       if (!detail || !currentPageMeta) return;
       if (Date.now() - pinTappedAtRef.current < 400) return;
+
+      // Visual & interactive media (HTML, PPT, images): casual taps browse without popping Word rewrite bars
+      if (isVisualMediaExt(detail.ext) && !pinMode) {
+        setPageSelection(null);
+        return;
+      }
 
       const hit = hitTestPageBoxes(currentPageMeta.boxes, pt.nx, pt.ny);
 
@@ -722,6 +765,7 @@ export function NativeDocEditor({
       if (!detail || !selectedPath || !pageFrameReadyRef.current) return;
       const docKey = `${selectedPath}:${detail.version}`;
       initializedDocKeyRef.current = docKey;
+      const visualMode = isVisualMediaExt(detail.ext);
       postToPageFrame({
         type: "init-pages",
         docKey,
@@ -730,12 +774,14 @@ export function NativeDocEditor({
         zoom,
         centerOnZoom,
         pinMode,
+        boxMode: visualMode ? boxMode : false,
+        visualMode,
         highlightPage: pageSelection && !pageSelection.isFree ? pageSelection.page : 0,
         highlightBlockIds: pageSelection && !pageSelection.isFree ? pageSelection.blockIds : [],
         highlightBoxes: pageSelection && !pageSelection.isFree ? pageSelection.boxes : [],
       });
     },
-    [detail, selectedPath, pageSummaries, zoom, pinMode, pageSelection, postToPageFrame],
+    [detail, selectedPath, pageSummaries, zoom, pinMode, boxMode, pageSelection, postToPageFrame],
   );
 
   const initPagesInFrameRef = useRef(initPagesInFrame);
@@ -767,12 +813,15 @@ export function NativeDocEditor({
       initPagesInFrameRef.current(zoom > 1.02);
       return;
     }
+    const visualMode = isVisualMediaExt(detail.ext);
     postToPageFrame({
       type: "update-overlays",
       pages: pageSummaries.map((p) => ({ page: p.page, pins: p.pins, comments: p.comments })),
       pinMode,
+      boxMode: visualMode ? boxMode : false,
+      visualMode,
     });
-  }, [tab, canUseHtmlFrame, detail, selectedPath, pageSummaries, pinMode, zoom, postToPageFrame]);
+  }, [tab, canUseHtmlFrame, detail, selectedPath, pageSummaries, pinMode, boxMode, zoom, postToPageFrame]);
 
   const handlePageFrameMessage = useCallback(
     (raw: unknown) => {
@@ -852,20 +901,50 @@ export function NativeDocEditor({
         });
         return;
       }
+      if (ev.type === "box-select") {
+        const targetPage = ev.page || currentPageRef.current;
+        if (!detail) return;
+        const bx = Math.max(0, Math.min(0.99, Number(ev.x) || 0));
+        const by = Math.max(0, Math.min(0.99, Number(ev.y) || 0));
+        const bw = Math.max(0.01, Math.min(1 - bx, Number(ev.w) || 0.05));
+        const bh = Math.max(0.01, Math.min(1 - by, Number(ev.h) || 0.05));
+        const ids = Array.isArray(ev.blockIds) ? ev.blockIds.filter(Boolean) : [];
+        const paraParts = ids
+          .map((id) => detail.blocks.find((b) => b.id === id)?.text.trim())
+          .filter((txt): txt is string => Boolean(txt));
+        const cleanSel = String(ev.selectedText ?? "").trim();
+        const regionBox: PageBox = {
+          x: bx,
+          y: by,
+          w: bw,
+          h: bh,
+          text: cleanSel,
+          blockId: ids[0] ?? null,
+        };
+        setPageSelection({
+          page: targetPage,
+          x: bx,
+          y: by,
+          w: bw,
+          h: bh,
+          blockIds: ids,
+          boxes: [regionBox],
+          selectedText: cleanSel || undefined,
+          quote: paraParts.length > 0 ? paraParts.join("\n") : cleanSel,
+          isFree: false,
+          isRegion: true,
+        });
+        postToPageFrame({ type: "set-highlight", page: targetPage, blockIds: [], boxes: [regionBox] });
+        return;
+      }
       if (ev.type === "tap-page") {
         const targetPage = ev.page || currentPageRef.current;
         const pageMeta = detail?.pages.find((p) => p.page === targetPage) ?? null;
         if (!detail || !pageMeta) return;
-        // On image files (no text boxes), tapping anywhere directly opens the pin/comment composer at that spot
-        if (isImageExt(detail.ext)) {
-          setDraftPin({
-            page: targetPage,
-            x: ev.nx,
-            y: ev.ny,
-            blockId: null,
-            quote: "",
-          });
-          resetDraftPinBody("");
+        // Visual & interactive media (HTML, PPT, images): casual taps browse smoothly with zero popups
+        if (isVisualMediaExt(detail.ext)) {
+          setPageSelection(null);
+          postToPageFrame({ type: "set-highlight", page: targetPage, blockIds: [], boxes: [] });
           return;
         }
         const hit = hitTestPageBoxes(pageMeta.boxes, ev.nx, ev.ny);
@@ -949,6 +1028,8 @@ export function NativeDocEditor({
         page: draftPin.page,
         x: draftPin.x,
         y: draftPin.y,
+        w: draftPin.w,
+        h: draftPin.h,
         blockId: draftPin.blockId,
         quote: draftPin.quote,
         body: cleanBody,
@@ -957,6 +1038,8 @@ export function NativeDocEditor({
       setDraftPin(null);
       resetDraftPinBody("");
       setPinMode(false);
+      setPageSelection(null);
+      if (canUseHtmlFrame) postToPageFrame({ type: "clear-selection" });
       notify(t("mobile.pinAdded", { num: res.annotation.number }), "success");
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), "error");
@@ -1010,8 +1093,8 @@ export function NativeDocEditor({
             page: selectedTarget.page ?? loc?.page ?? 1,
             x: selectedTarget.x ?? loc?.centerX ?? 0.5,
             y: selectedTarget.y ?? loc?.centerY ?? 0.5,
-            w: loc?.rect.w,
-            h: loc?.rect.h,
+            w: selectedTarget.w ?? loc?.rect.w,
+            h: selectedTarget.h ?? loc?.rect.h,
             selectedText: selectedTarget.selectedText,
             paragraphText: selectedTarget.quote,
             instruction: cleanInst,
@@ -1051,8 +1134,8 @@ export function NativeDocEditor({
           page: selectedTarget.page ?? loc?.page ?? 1,
           x: selectedTarget.x ?? loc?.centerX ?? 0.5,
           y: selectedTarget.y ?? loc?.centerY ?? 0.5,
-          w: loc?.rect.w,
-          h: loc?.rect.h,
+          w: selectedTarget.w ?? loc?.rect.w,
+          h: selectedTarget.h ?? loc?.rect.h,
           selectedText: selectedTarget.selectedText,
           paragraphText: selectedTarget.quote,
           instruction: cleanInst,
@@ -1103,6 +1186,8 @@ export function NativeDocEditor({
       page?: number;
       x?: number;
       y?: number;
+      w?: number;
+      h?: number;
       selectedText?: string;
       quote: string;
     },
@@ -1269,25 +1354,72 @@ export function NativeDocEditor({
               <Icon name="ZoomIn" size={16} color={colors.foreground} />
             </Pressable>
 
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={pinMode ? t("mobile.exitPinMode") : t("mobile.enterPinMode")}
-              hitSlop={HIT_SLOP}
-              onPress={() => {
-                setPinMode((v) => {
-                  const next = !v;
-                  if (next) notify(t("mobile.pinModeOnToast"), "info");
-                  return next;
-                });
-              }}
-              style={iconBtnStyle(pinMode, pinMode)}
-            >
-              <Icon
-                name="MapPin"
-                size={16}
-                color={pinMode ? colors.accentForeground : colors.foreground}
-              />
-            </Pressable>
+            {isVisualMediaExt(detail.ext) ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={boxMode ? t("mobile.boxModeActiveBtn") : t("mobile.boxModeBtn")}
+                hitSlop={HIT_SLOP}
+                onPress={() => {
+                  setBoxMode((v) => {
+                    const next = !v;
+                    if (next) {
+                      setPinMode(false);
+                      notify(t("mobile.boxModeOnToast"), "info");
+                    }
+                    if (canUseHtmlFrame && pageFrameReadyRef.current) {
+                      postToPageFrame({ type: "set-box-mode", boxMode: next });
+                    }
+                    return next;
+                  });
+                }}
+                style={{
+                  height: 32,
+                  paddingHorizontal: 10,
+                  borderRadius: 8,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  backgroundColor: boxMode ? colors.accent : colors.surface1,
+                  borderWidth: 1,
+                  borderColor: boxMode ? colors.accent : colors.border,
+                }}
+              >
+                <Icon
+                  name="Square"
+                  size={13}
+                  color={boxMode ? colors.accentForeground : colors.foreground}
+                />
+                <Text
+                  style={{
+                    fontSize: 12,
+                    fontWeight: "700",
+                    color: boxMode ? colors.accentForeground : colors.foreground,
+                  }}
+                >
+                  {boxMode ? t("mobile.boxModeActiveBtn") : t("mobile.boxModeBtn")}
+                </Text>
+              </Pressable>
+            ) : (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={pinMode ? t("mobile.exitPinMode") : t("mobile.enterPinMode")}
+                hitSlop={HIT_SLOP}
+                onPress={() => {
+                  setPinMode((v) => {
+                    const next = !v;
+                    if (next) notify(t("mobile.pinModeOnToast"), "info");
+                    return next;
+                  });
+                }}
+                style={iconBtnStyle(pinMode, pinMode)}
+              >
+                <Icon
+                  name="MapPin"
+                  size={16}
+                  color={pinMode ? colors.accentForeground : colors.foreground}
+                />
+              </Pressable>
+            )}
 
             <Pressable
               accessibilityRole="button"
@@ -1524,9 +1656,22 @@ export function NativeDocEditor({
                       }}
                     >
                       {composerMode === "ask" ? t("mobile.quoteAskLabel") : t("mobile.editBlockLabel")}
-                      {selectedTarget.blockId ? ` ${selectedTarget.blockId}` : ""}:{" "}
+                      {selectedTarget.blockId
+                        ? ` ${selectedTarget.blockId}`
+                        : selectedTarget.w && selectedTarget.h
+                          ? ` (${Math.round(selectedTarget.w * 100)}%×${Math.round(selectedTarget.h * 100)}%)`
+                          : ""}
+                      :{" "}
                     </Text>
-                    {selectedTarget.selectedText || selectedTarget.quote || t("block.empty")}
+                    {selectedTarget.selectedText ||
+                      selectedTarget.quote ||
+                      (selectedTarget.w && selectedTarget.h
+                        ? t("mobile.regionTitle", {
+                            page: selectedTarget.page ?? 1,
+                            w: Math.round(selectedTarget.w * 100),
+                            h: Math.round(selectedTarget.h * 100),
+                          })
+                        : t("block.empty"))}
                   </Text>
                   <Pressable
                     hitSlop={6}
@@ -1672,8 +1817,47 @@ export function NativeDocEditor({
             </Text>
           </View>
         ) : tab === "pages" ? (
-          /* Continuous Edge-to-edge Zoomable, Pinchable, Long-Press Free-Selectable & Remark-Clickable Word Page Viewer */
+          /* Continuous Edge-to-edge Zoomable, Pinchable, Long-Press Free-Selectable / Region-Box Viewer */
           <View style={{ flex: 1 }}>
+            {boxMode && isVisualMediaExt(detail.ext) ? (
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  backgroundColor: colors.accent,
+                  gap: 8,
+                }}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={{ flex: 1, color: colors.accentForeground, fontSize: 12, fontWeight: "700" }}
+                >
+                  {t("mobile.boxModeBanner")}
+                </Text>
+                <Pressable
+                  hitSlop={6}
+                  onPress={() => {
+                    setBoxMode(false);
+                    if (canUseHtmlFrame && pageFrameReadyRef.current) {
+                      postToPageFrame({ type: "set-box-mode", boxMode: false });
+                    }
+                  }}
+                  style={{
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: 6,
+                    backgroundColor: "rgba(0,0,0,0.22)",
+                  }}
+                >
+                  <Text style={{ color: colors.accentForeground, fontSize: 11.5, fontWeight: "700" }}>
+                    {t("mobile.boxModeActiveBtn")}
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
             {canUseHtmlFrame ? (
               <View style={{ flex: 1, minHeight: 0 }}>
                 <HtmlFrame
@@ -1855,6 +2039,7 @@ export function NativeDocEditor({
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                   <Pressable
                     onPress={() => {
+                      if (pageSelection.isRegion && !pageSelection.selectedText && !pageSelection.quote) return;
                       resetQuoteTrimDraft(pageSelection.selectedText || pageSelection.quote);
                       setQuoteTrimOpen(true);
                     }}
@@ -1865,19 +2050,32 @@ export function NativeDocEditor({
                       style={{ flex: 1, color: colors.foreground, fontSize: 12.5 }}
                     >
                       <Text style={{ color: ASK_BLUE, fontWeight: "700" }}>
-                        {pageSelection.isFree
-                          ? t("mobile.selectedSentence")
-                          : pageSelection.blockIds.length > 1
-                            ? t("mobile.selectedMultiBlocks", { count: pageSelection.blockIds.length })
-                            : pageSelection.blockIds[0]
-                              ? pageSelection.blockIds[0]
-                              : t("mobile.selectedRegion")}
-                        {" · "}
+                        {pageSelection.isRegion
+                          ? isImageExt(detail.ext)
+                            ? t("mobile.regionImageTitle", {
+                                w: Math.round((pageSelection.w ?? 0) * 100),
+                                h: Math.round((pageSelection.h ?? 0) * 100),
+                              })
+                            : t("mobile.regionTitle", {
+                                page: pageSelection.page,
+                                w: Math.round((pageSelection.w ?? 0) * 100),
+                                h: Math.round((pageSelection.h ?? 0) * 100),
+                              })
+                          : pageSelection.isFree
+                            ? t("mobile.selectedSentence")
+                            : pageSelection.blockIds.length > 1
+                              ? t("mobile.selectedMultiBlocks", { count: pageSelection.blockIds.length })
+                              : pageSelection.blockIds[0]
+                                ? pageSelection.blockIds[0]
+                                : t("mobile.selectedRegion")}
+                        {pageSelection.isRegion && !pageSelection.selectedText && !pageSelection.quote ? "" : " · "}
                       </Text>
-                      {pageSelection.selectedText || pageSelection.quote || t("mobile.tapToExcerpt")}
+                      {pageSelection.isRegion
+                        ? pageSelection.selectedText || pageSelection.quote || ""
+                        : pageSelection.selectedText || pageSelection.quote || t("mobile.tapToExcerpt")}
                     </Text>
                   </Pressable>
-                  {!pageSelection.isFree && pageSelection.blockIds.length > 0 ? (
+                  {!pageSelection.isRegion && !pageSelection.isFree && pageSelection.blockIds.length > 0 ? (
                     <Pressable
                       onPress={expandPageSelectionNext}
                       style={{
@@ -1913,6 +2111,8 @@ export function NativeDocEditor({
                           page: pageSelection.page,
                           x: pageSelection.x,
                           y: pageSelection.y,
+                          w: pageSelection.w,
+                          h: pageSelection.h,
                           selectedText: pageSelection.selectedText,
                           quote: pageSelection.quote,
                         },
@@ -1939,6 +2139,8 @@ export function NativeDocEditor({
                           page: pageSelection.page,
                           x: pageSelection.x,
                           y: pageSelection.y,
+                          w: pageSelection.w,
+                          h: pageSelection.h,
                           selectedText: pageSelection.selectedText,
                           quote: pageSelection.quote,
                         },
@@ -1986,6 +2188,8 @@ export function NativeDocEditor({
                             page: pageSelection.page,
                             x: pageSelection.x,
                             y: pageSelection.y,
+                            w: pageSelection.w,
+                            h: pageSelection.h,
                             blockId: pageSelection.blockIds[0] ?? null,
                             quote: pageSelection.selectedText || pageSelection.quote,
                           });
@@ -2005,7 +2209,7 @@ export function NativeDocEditor({
                       </Pressable>
                     );
                   })()}
-                  {detail.canDirectEditBlocks && pageSelection.blockIds.length === 1 ? (
+                  {!pageSelection.isRegion && detail.canDirectEditBlocks && pageSelection.blockIds.length === 1 ? (
                     <Pressable
                       onPress={() => {
                         const blk = detail.blocks.find((b) => b.id === pageSelection.blockIds[0]);

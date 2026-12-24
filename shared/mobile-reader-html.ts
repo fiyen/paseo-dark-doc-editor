@@ -34,6 +34,8 @@ export interface MobilePagePinItem {
   number: number;
   x: number;
   y: number;
+  w?: number;
+  h?: number;
   status: "open" | "sent" | "resolved";
 }
 
@@ -61,6 +63,8 @@ export type MobilePageHostMessage =
       zoom: number;
       centerOnZoom?: boolean;
       pinMode: boolean;
+      boxMode?: boolean;
+      visualMode?: boolean;
       highlightPage?: number;
       highlightBlockIds?: string[];
       highlightBoxes?: PageBox[];
@@ -80,6 +84,8 @@ export type MobilePageHostMessage =
         comments: MobilePageCommentMarker[];
       }>;
       pinMode: boolean;
+      boxMode?: boolean;
+      visualMode?: boolean;
       highlightPage?: number;
       highlightBlockIds?: string[];
       highlightBoxes?: PageBox[];
@@ -87,6 +93,7 @@ export type MobilePageHostMessage =
   | { type: "scroll-to-page"; page: number }
   | { type: "set-zoom"; zoom: number; center?: boolean }
   | { type: "set-pin-mode"; pinMode: boolean }
+  | { type: "set-box-mode"; boxMode: boolean }
   | { type: "set-highlight"; page?: number; blockIds: string[]; boxes?: PageBox[] }
   | { type: "clear-selection" };
 
@@ -104,6 +111,16 @@ export type MobilePageFrameEvent =
       blockIds: string[];
       nx: number;
       ny: number;
+    }
+  | {
+      type: "box-select";
+      page: number;
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      selectedText: string;
+      blockIds: string[];
     }
   | {
       type: "tap-page";
@@ -164,6 +181,7 @@ export function buildMobilePageFrameHtml(
   const accentFg = escCssColor(theme.accentForeground, "#ffffff");
   const labels = {
     pinBadge: tr(norm, "mobile.tapToPinBadge"),
+    boxBadge: tr(norm, "mobile.boxModeBanner"),
     emptyTip: tr(norm, "mobile.noPreview"),
     commentSingle: tr(norm, "mobile.commentChipSingle"),
     commentMultiTpl: tr(norm, "mobile.commentChipMulti", { count: "__N__" }),
@@ -258,9 +276,38 @@ export function buildMobilePageFrameHtml(
     user-select: text;
     -webkit-user-select: text;
   }
-  .text-layer.pin-mode {
+  .text-layer.pin-mode,
+  .text-layer.box-mode,
+  .text-layer.visual-mode {
     user-select: none;
     -webkit-user-select: none;
+  }
+  .text-layer.visual-mode,
+  .text-layer.box-mode {
+    pointer-events: none;
+  }
+  .box-drag-rect {
+    position: absolute;
+    border: 2px dashed ${accent};
+    background: rgba(37, 99, 235, 0.16);
+    border-radius: 4px;
+    pointer-events: none;
+    z-index: 8;
+  }
+  .pin-box {
+    position: absolute;
+    border: 1.5px dashed #f59e0b;
+    background: rgba(245, 158, 11, 0.10);
+    border-radius: 3px;
+    pointer-events: none;
+  }
+  .pin-box.sent {
+    border-color: #2563eb;
+    background: rgba(37, 99, 235, 0.10);
+  }
+  .pin-box.resolved {
+    border-color: #22c55e;
+    background: rgba(34, 197, 94, 0.08);
   }
   .tl {
     position: absolute;
@@ -393,6 +440,8 @@ export function buildMobilePageFrameHtml(
     pageMap: {},
     currentPage: 1,
     pinMode: false,
+    boxMode: false,
+    visualMode: false,
     zoom: 1,
     highlightPage: 0,
     highlightBlockIds: [],
@@ -401,6 +450,22 @@ export function buildMobilePageFrameHtml(
     lastScrollerWidth: 0,
     lastReportedPage: 0,
   };
+
+  function syncModeBadges() {
+    if (state.boxMode) {
+      pinBadge.textContent = L.boxBadge;
+      pinBadge.className = "show";
+    } else if (state.pinMode) {
+      pinBadge.textContent = L.pinBadge;
+      pinBadge.className = "show";
+    } else {
+      pinBadge.className = "";
+    }
+    var cls = "text-layer" + (state.boxMode ? " box-mode" : state.visualMode ? " visual-mode" : state.pinMode ? " pin-mode" : "");
+    for (var i = 0; i < state.pages.length; i++) {
+      state.pages[i].textEl.className = cls;
+    }
+  }
 
   function post(msg) {
     try { window.parent.postMessage(msg, "*"); } catch (e) {}
@@ -513,6 +578,15 @@ export function buildMobilePageFrameHtml(
     var pins = entry.pins || [];
     for (var i = 0; i < pins.length; i++) {
       var p = pins[i];
+      if (p.w && p.h && p.w > 0.005 && p.h > 0.005) {
+        var boxDiv = document.createElement("div");
+        boxDiv.className = "pin-box " + (p.status || "open");
+        boxDiv.style.left = (p.x * 100) + "%";
+        boxDiv.style.top = (p.y * 100) + "%";
+        boxDiv.style.width = (p.w * 100) + "%";
+        boxDiv.style.height = (p.h * 100) + "%";
+        frag.appendChild(boxDiv);
+      }
       var dot = document.createElement("div");
       dot.className = "pin-dot " + (p.status || "open");
       dot.style.left = (p.x * 100) + "%";
@@ -669,7 +743,8 @@ export function buildMobilePageFrameHtml(
     var list = Array.isArray(msg.pages) ? msg.pages : [];
     state.docKey = String(msg.docKey || "");
     state.pinMode = Boolean(msg.pinMode);
-    pinBadge.className = state.pinMode ? "show" : "";
+    state.boxMode = Boolean(msg.boxMode);
+    state.visualMode = Boolean(msg.visualMode);
     if (typeof msg.zoom === "number" && isFinite(msg.zoom)) state.zoom = msg.zoom;
     state.highlightPage = Number(msg.highlightPage || 0);
     state.highlightBlockIds = Array.isArray(msg.highlightBlockIds) ? msg.highlightBlockIds : [];
@@ -683,6 +758,7 @@ export function buildMobilePageFrameHtml(
 
     if (list.length === 0) {
       emptyTip.style.display = "block";
+      syncModeBadges();
       return;
     }
     emptyTip.style.display = "none";
@@ -708,7 +784,7 @@ export function buildMobilePageFrameHtml(
       hl.className = "highlight-layer";
 
       var tl = document.createElement("div");
-      tl.className = "text-layer" + (state.pinMode ? " pin-mode" : "");
+      tl.className = "text-layer";
 
       var pl = document.createElement("div");
       pl.className = "pin-layer";
@@ -745,6 +821,7 @@ export function buildMobilePageFrameHtml(
       state.pageMap[entry.page] = entry;
     }
     pagesCol.appendChild(frag);
+    syncModeBadges();
     applyLayout(Boolean(msg.centerOnZoom), false);
     renderAllHighlights();
 
@@ -850,52 +927,161 @@ export function buildMobilePageFrameHtml(
     selTimer = setTimeout(collectFreeSelection, 75);
   });
 
-  // Two-finger pinch-to-zoom (never blocks single-finger scroll or long-press text selection!)
+  // Two-finger pinch-to-zoom + single-finger drag Box Select when state.boxMode is ON
   var pinchStartDist = 0;
   var pinchStartZoom = 1;
   var pinching = false;
   var lastPinchEndAt = 0;
+  var boxDrag = null;
+  var lastBoxEndAt = 0;
+
+  function clearBoxDrag() {
+    if (boxDrag && boxDrag.el && boxDrag.el.parentNode) {
+      boxDrag.el.parentNode.removeChild(boxDrag.el);
+    }
+    boxDrag = null;
+  }
 
   scroller.addEventListener("touchstart", function (e) {
     if (e.touches.length === 2) {
+      clearBoxDrag();
       pinching = true;
       pinchStartZoom = state.zoom;
       var dx = e.touches[0].clientX - e.touches[1].clientX;
       var dy = e.touches[0].clientY - e.touches[1].clientY;
       pinchStartDist = Math.max(10, Math.hypot(dx, dy));
+      return;
+    }
+    if (state.boxMode && e.touches.length === 1) {
+      if (e.target && e.target.closest && (e.target.closest(".pin-dot") || e.target.closest(".comment-chip"))) {
+        return;
+      }
+      var card = e.target && e.target.closest ? e.target.closest(".page-card") : null;
+      if (!card) return;
+      var pg = Number(card.dataset.page || state.currentPage);
+      var rect = card.getBoundingClientRect();
+      if (!(rect.width > 0) || !(rect.height > 0)) return;
+      var t0 = e.touches[0];
+      var sx = Math.max(0, Math.min(1, (t0.clientX - rect.left) / rect.width));
+      var sy = Math.max(0, Math.min(1, (t0.clientY - rect.top) / rect.height));
+      boxDrag = {
+        page: pg,
+        card: card,
+        rect: rect,
+        startX: sx,
+        startY: sy,
+        curX: sx,
+        curY: sy,
+        startClientX: t0.clientX,
+        startClientY: t0.clientY,
+        el: null,
+      };
     }
   }, { passive: true });
 
   scroller.addEventListener("touchmove", function (e) {
-    if (!pinching || e.touches.length !== 2) return;
-    e.preventDefault();
-    var dx = e.touches[0].clientX - e.touches[1].clientX;
-    var dy = e.touches[0].clientY - e.touches[1].clientY;
-    var ratio = Math.hypot(dx, dy) / pinchStartDist;
-    var nextZ = Math.max(1, Math.min(3, Math.round(pinchStartZoom * ratio * 100) / 100));
-    var scale = nextZ / state.zoom;
-    pagesCol.style.transform = "scale(" + scale.toFixed(4) + ")";
-    pagesCol.dataset.pendingZoom = String(nextZ);
+    if (pinching && e.touches.length === 2) {
+      e.preventDefault();
+      var dx = e.touches[0].clientX - e.touches[1].clientX;
+      var dy = e.touches[0].clientY - e.touches[1].clientY;
+      var ratio = Math.hypot(dx, dy) / pinchStartDist;
+      var nextZ = Math.max(1, Math.min(3, Math.round(pinchStartZoom * ratio * 100) / 100));
+      var scale = nextZ / state.zoom;
+      pagesCol.style.transform = "scale(" + scale.toFixed(4) + ")";
+      pagesCol.dataset.pendingZoom = String(nextZ);
+      return;
+    }
+    if (boxDrag && e.touches.length === 1) {
+      e.preventDefault();
+      var t0 = e.touches[0];
+      var dist = Math.hypot(t0.clientX - boxDrag.startClientX, t0.clientY - boxDrag.startClientY);
+      if (!boxDrag.el && dist < 8) return;
+      if (!boxDrag.el) {
+        var el = document.createElement("div");
+        el.className = "box-drag-rect";
+        boxDrag.card.appendChild(el);
+        boxDrag.el = el;
+      }
+      var rect = boxDrag.card.getBoundingClientRect();
+      var cx = Math.max(0, Math.min(1, (t0.clientX - rect.left) / Math.max(1, rect.width)));
+      var cy = Math.max(0, Math.min(1, (t0.clientY - rect.top) / Math.max(1, rect.height)));
+      boxDrag.curX = cx;
+      boxDrag.curY = cy;
+      boxDrag.el.style.left = (Math.min(boxDrag.startX, cx) * 100) + "%";
+      boxDrag.el.style.top = (Math.min(boxDrag.startY, cy) * 100) + "%";
+      boxDrag.el.style.width = (Math.abs(cx - boxDrag.startX) * 100) + "%";
+      boxDrag.el.style.height = (Math.abs(cy - boxDrag.startY) * 100) + "%";
+    }
   }, { passive: false });
 
   scroller.addEventListener("touchend", function (e) {
-    if (!pinching || e.touches.length >= 2) return;
-    pinching = false;
-    lastPinchEndAt = Date.now();
-    var pending = parseFloat(pagesCol.dataset.pendingZoom || "");
-    pagesCol.style.transform = "";
-    delete pagesCol.dataset.pendingZoom;
-    if (isFinite(pending) && Math.abs(pending - state.zoom) > 0.03) {
-      state.zoom = pending;
-      applyLayout(true, true);
-      post({ type: "zoom-change", zoom: state.zoom });
+    if (pinching && e.touches.length < 2) {
+      pinching = false;
+      lastPinchEndAt = Date.now();
+      var pending = parseFloat(pagesCol.dataset.pendingZoom || "");
+      pagesCol.style.transform = "";
+      delete pagesCol.dataset.pendingZoom;
+      if (isFinite(pending) && Math.abs(pending - state.zoom) > 0.03) {
+        state.zoom = pending;
+        applyLayout(true, true);
+        post({ type: "zoom-change", zoom: state.zoom });
+      }
+      return;
+    }
+    if (boxDrag && e.touches.length === 0) {
+      var drag = boxDrag;
+      clearBoxDrag();
+      var left = Math.min(drag.startX, drag.curX);
+      var top = Math.min(drag.startY, drag.curY);
+      var w = Math.abs(drag.curX - drag.startX);
+      var h = Math.abs(drag.curY - drag.startY);
+      if (w >= 0.03 || h >= 0.025) {
+        lastBoxEndAt = Date.now();
+        var bw = Math.max(0.03, w);
+        var bh = Math.max(0.025, h);
+        var entry = state.pageMap[drag.page];
+        var texts = [];
+        var blockIds = [];
+        var seenBid = {};
+        if (entry && Array.isArray(entry.boxes)) {
+          for (var i = 0; i < entry.boxes.length; i++) {
+            var b = entry.boxes[i];
+            var ix = Math.min(b.x + b.w, left + bw) - Math.max(b.x, left);
+            var iy = Math.min(b.y + b.h, top + bh) - Math.max(b.y, top);
+            if (ix > 0 && iy > 0) {
+              if (b.text) texts.push(b.text);
+              if (b.blockId && !seenBid[b.blockId]) {
+                seenBid[b.blockId] = true;
+                blockIds.push(b.blockId);
+              }
+            }
+          }
+        }
+        state.highlightPage = drag.page;
+        state.highlightBlockIds = [];
+        state.highlightBoxes = [{ x: left, y: top, w: bw, h: bh, text: "", blockId: null }];
+        renderAllHighlights();
+        post({
+          type: "box-select",
+          page: drag.page,
+          x: left,
+          y: top,
+          w: bw,
+          h: bh,
+          selectedText: joinSelectedText(texts.join("\\n")),
+          blockIds: blockIds,
+        });
+      }
     }
   }, { passive: true });
 
-  // Single tap on any page card (paragraph highlight or pin drop) when NOT selecting text
+  // Single tap on any page card (Word docs only; Visual Media HTML/PPT/Images ignore casual taps so normal browsing is never interrupted!)
   pagesCol.addEventListener("click", function (e) {
     if (Date.now() - lastPinchEndAt < 350) return;
+    if (Date.now() - lastBoxEndAt < 350) return;
     if (Date.now() - lastSelAt < 250) return;
+    if (state.boxMode) return;
+    if (state.visualMode && !state.pinMode) return;
     var sel = window.getSelection();
     if (sel && !sel.isCollapsed) return;
     var card = e.target && e.target.closest ? e.target.closest(".page-card") : null;
@@ -953,10 +1139,9 @@ export function buildMobilePageFrameHtml(
       }
     } else if (msg.type === "update-overlays") {
       state.pinMode = Boolean(msg.pinMode);
-      pinBadge.className = state.pinMode ? "show" : "";
-      for (var i = 0; i < state.pages.length; i++) {
-        state.pages[i].textEl.className = "text-layer" + (state.pinMode ? " pin-mode" : "");
-      }
+      if (typeof msg.boxMode === "boolean") state.boxMode = msg.boxMode;
+      if (typeof msg.visualMode === "boolean") state.visualMode = msg.visualMode;
+      syncModeBadges();
       if (Array.isArray(msg.pages)) {
         for (var j = 0; j < msg.pages.length; j++) {
           var ov = msg.pages[j];
@@ -982,10 +1167,10 @@ export function buildMobilePageFrameHtml(
       }
     } else if (msg.type === "set-pin-mode") {
       state.pinMode = Boolean(msg.pinMode);
-      pinBadge.className = state.pinMode ? "show" : "";
-      for (var m = 0; m < state.pages.length; m++) {
-        state.pages[m].textEl.className = "text-layer" + (state.pinMode ? " pin-mode" : "");
-      }
+      syncModeBadges();
+    } else if (msg.type === "set-box-mode") {
+      state.boxMode = Boolean(msg.boxMode);
+      syncModeBadges();
     } else if (msg.type === "set-highlight") {
       state.highlightPage = Number(msg.page || state.currentPage);
       state.highlightBlockIds = Array.isArray(msg.blockIds) ? msg.blockIds : [];

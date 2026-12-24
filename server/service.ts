@@ -554,6 +554,7 @@ export async function prepareTargetedBlockDispatch(input: {
   y?: number;
   w?: number;
   h?: number;
+  selectorHint?: string;
   selectedText?: string;
   paragraphText?: string;
   prevText?: string;
@@ -568,7 +569,7 @@ export async function prepareTargetedBlockDispatch(input: {
   const { absPath, relPath, ext } = await resolveDocPath(input.root, input.relPath);
   let blocks: DocBlock[] = [];
   let trackedBlockIds = new Set<string>();
-  if (isEditableOoxmlExt(ext)) {
+  if (isEditableBlocksExt(ext)) {
     try {
       const parsed = await parseOoxmlBuffer(ext, await readFile(absPath));
       blocks = parsed.blocks;
@@ -629,6 +630,11 @@ export async function prepareTargetedBlockDispatch(input: {
     blockKindLabel: matchedBlock ? formatBlockKindLabel(matchedBlock, input.locale ?? "zh-CN") : null,
     sectionHeading,
     page: input.page ?? null,
+    x: input.x ?? null,
+    y: input.y ?? null,
+    w: input.w ?? null,
+    h: input.h ?? null,
+    selectorHint: input.selectorHint ?? null,
     selectedText: input.selectedText ?? null,
     paragraphText,
     prevText: neighbors.prevText ?? input.prevText ?? null,

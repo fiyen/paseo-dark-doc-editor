@@ -196,6 +196,7 @@ export const dispatchBlockEditRpc = defineRpc({
     paragraphText: z.string().max(12000).optional(),
     prevText: z.string().max(1000).optional(),
     nextText: z.string().max(1000).optional(),
+    selectorHint: z.string().max(1000).optional(),
     instruction: z.string().trim().min(1).max(4000),
     targetAgentId: z.string().min(1).optional(),
     targetAgentTitle: z.string().max(200).optional(),

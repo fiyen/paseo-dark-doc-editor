@@ -70,7 +70,9 @@ function getAssetContentType(filePath: string): string {
 
 function buildHtmlSelectionBridgeScript(token: string): string {
   const safeToken = JSON.stringify(token);
-  return `\n<script data-dde-bridge="1">(function(){var T=${safeToken};function send(p){try{if(window.parent&&window.parent!==window){window.parent.postMessage(Object.assign({source:"dark-doc-editor-oo",sessionToken:T},p),"*");}}catch(e){}}window.addEventListener("load",function(){send({type:"ready"});});var timer=null;function emitSel(){try{var s=window.getSelection();if(!s||s.isCollapsed)return;var txt=String(s.toString()||"").trim();if(!txt)return;var n=s.anchorNode;var el=n&&n.nodeType===1?n:n&&n.parentElement;while(el&&el.tagName&&!/^(H[1-6]|P|LI|TD|TH|BLOCKQUOTE|FIGCAPTION|DIV|SECTION|ARTICLE)$/i.test(el.tagName)){el=el.parentElement;}var para=(el&&el.innerText?el.innerText:txt).trim().slice(0,1200);send({type:"selection-sync",selectedText:txt.slice(0,800),paragraphText:para||txt});}catch(e){}}document.addEventListener("mouseup",function(){clearTimeout(timer);timer=setTimeout(emitSel,60);});document.addEventListener("keyup",function(){clearTimeout(timer);timer=setTimeout(emitSel,120);});send({type:"ready"});})();</script>\n`;
+  // Zero-interference HTML bridge: NEVER intercepts normal clicks, hovers, scrolling, or widget operations.
+  // Only responds to explicit parent "inspect-region" queries when the user finishes drawing a marquee box.
+  return `\n<script data-dde-bridge="1">(function(){var T=${safeToken};function send(p){try{if(window.parent&&window.parent!==window){window.parent.postMessage(Object.assign({source:"dark-doc-editor-oo",sessionToken:T},p),"*");}}catch(e){}}window.addEventListener("load",function(){send({type:"ready"});});window.addEventListener("message",function(ev){var d=ev.data;if(!d||d.source!=="dark-doc-editor-paseo"||d.type!=="inspect-region")return;try{var vw=Math.max(1,window.innerWidth||document.documentElement.clientWidth||1);var vh=Math.max(1,window.innerHeight||document.documentElement.clientHeight||1);var rx1=Number(d.left||0)*vw,ry1=Number(d.top||0)*vh,rx2=rx1+Number(d.width||0)*vw,ry2=ry1+Number(d.height||0)*vh;var nodes=document.querySelectorAll("h1,h2,h3,h4,h5,h6,p,li,td,th,figcaption,button,a,label,canvas,svg,img,section,article,div");var texts=[],sels=[],seenT={},seenS={};for(var i=0;i<nodes.length;i++){var el=nodes[i];if(!el||!el.getBoundingClientRect)continue;var tag=el.tagName?el.tagName.toLowerCase():"";if(tag==="script"||tag==="style"||tag==="noscript")continue;var r=el.getBoundingClientRect();if(r.width<2||r.height<2)continue;var ix=Math.min(r.right,rx2)-Math.max(r.left,rx1);var iy=Math.min(r.bottom,ry2)-Math.max(r.top,ry1);if(ix<=2||iy<=2)continue;var areaRatio=(ix*iy)/Math.max(1,Math.min(r.width*r.height,Math.max(1,(rx2-rx1)*(ry2-ry1))));if(areaRatio<0.15)continue;if(sels.length<6&&(el.id||el.className||tag==="svg"||tag==="canvas"||tag==="img"||/^h[1-6]$/.test(tag))){var cls=typeof el.className==="string"?el.className.trim().split(/\\s+/).filter(Boolean).slice(0,2).join("."):"";var desc=tag+(el.id?"#"+el.id:"")+(cls?"."+cls:"");if(desc&&!seenS[desc]){seenS[desc]=1;sels.push(desc);}}if(el.children.length===0||/^(h[1-6]|p|li|td|th|figcaption|button|a|label)$/.test(tag)){var t=String(el.innerText||el.textContent||"").replace(/\\s+/g," ").trim();if(t&&!seenT[t]&&texts.join(" ").length<600){seenT[t]=1;texts.push(t.slice(0,220));}}}send({type:"region-info",requestId:d.requestId||"",text:texts.join("\\n").slice(0,600),selectorHint:sels.join(", ").slice(0,300)});}catch(e){send({type:"region-info",requestId:d.requestId||"",text:"",selectorHint:""});}});send({type:"ready"});})();</script>\n`;
 }
 
 function injectHtmlBridge(html: string, token: string): string {
@@ -1234,6 +1236,10 @@ export class LocalBridgeServer {
   var lastEmittedSel = "";
 
   function scheduleSelectionSync(fromClick) {
+    // Do NOT auto-hijack casual clicks/shape selections in PowerPoint slide mode; slides use explicit box selection.
+    if (window.Asc && window.Asc.plugin && window.Asc.plugin.info && window.Asc.plugin.info.editorType === "slide") {
+      return;
+    }
     if (fromClick) pendingFromClick = true;
     if (syncTimer) clearTimeout(syncTimer);
     syncTimer = setTimeout(function() {

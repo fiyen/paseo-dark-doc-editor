@@ -257,6 +257,7 @@ export function registerHandlers(
       y: input.y,
       w: input.w,
       h: input.h,
+      selectorHint: input.selectorHint,
       selectedText: input.selectedText,
       paragraphText: input.paragraphText,
       prevText: input.prevText,

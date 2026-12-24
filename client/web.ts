@@ -52,6 +52,7 @@ import {
   isImageExt,
   isOfficeExt,
   isSlideExt,
+  isVisualMediaExt,
   stripAiCommentPrefix,
 } from "../shared/types";
 import { extractOriginHost, normalizeOrigin, probeFastestBridgeOrigin } from "../shared/bridge-probe";
@@ -390,6 +391,7 @@ export interface DocEditorApi {
       paragraphText?: string;
       prevText?: string;
       nextText?: string;
+      selectorHint?: string;
       instruction: string;
       targetAgentId?: string;
       targetAgentTitle?: string;
@@ -932,8 +934,52 @@ const EDITOR_CSS = `
   -webkit-user-select: text;
 }
 .dde-page-overlay.pin-mode,
-.dde-page-overlay.pin-mode .dde-box-hit {
+.dde-page-overlay.pin-mode .dde-box-hit,
+.dde-page-overlay.box-mode,
+.dde-page-overlay.box-mode .dde-box-hit {
   cursor: crosshair;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.dde-page-overlay.visual-browse,
+.dde-page-overlay.visual-browse .dde-box-hit {
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.dde-iframe-box-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 26;
+  cursor: crosshair;
+  background: rgba(15, 23, 42, 0.04);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.dde-iframe-box-banner {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 28;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--dde-surface) 95%, transparent);
+  border: 1px solid var(--dde-accent);
+  color: var(--dde-fg);
+  font-size: 11.5px;
+  font-weight: 600;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+  pointer-events: none;
+  white-space: nowrap;
+}
+.dde-iframe-box-rect {
+  position: absolute;
+  border: 2px solid var(--dde-accent);
+  background: color-mix(in srgb, var(--dde-accent) 14%, transparent);
+  border-radius: 4px;
+  pointer-events: none;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.45) inset;
 }
 .dde-sel-pill {
   position: absolute;
@@ -1728,6 +1774,10 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     h?: number;
     rects?: HighlightRect[];
   } | null = null;
+  let boxSelectMode = false;
+  let iframeBoxOverlayEl: MinimalElement | null = null;
+  let iframeBoxRectEl: MinimalElement | null = null;
+  let pendingHtmlRegionReq: { requestId: string; left: number; top: number; width: number; height: number } | null = null;
   let selectedTarget: {
     blockId: string | null;
     page: number | null;
@@ -1736,6 +1786,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     w?: number;
     h?: number;
     rects?: HighlightRect[];
+    selectorHint?: string;
     selectedText: string;
     paragraphText: string;
     prevText: string;
@@ -2399,7 +2450,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   // Free drag text selection in unified desktop Canvas mode (just like PDF.js & mobile!)
   // Bound on window so releasing mouse slightly past the page edge still captures & highlights cleanly.
   const onCanvasTextMouseUp = () => {
-    if (mode !== "canvas" || !detail || popoverEl || modalEl || pickerEl) return;
+    if (mode !== "canvas" || !detail || popoverEl || modalEl || pickerEl || isVisualMediaExt(detail.ext)) return;
     if (Date.now() - lastBoxDragAt < 180) return;
     const sel = window.getSelection?.();
     if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
@@ -2853,6 +2904,10 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     selectedTarget = null;
     if (opts?.clearLocated) locatedBlockId = null;
     closeSelPill();
+    if (iframeBoxRectEl) {
+      iframeBoxRectEl.remove();
+      iframeBoxRectEl = null;
+    }
     if (hadAny && mode === "canvas") {
       for (const pageNum of pageNodes.keys()) renderPinsForPage(pageNum);
     }
@@ -3326,6 +3381,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     y?: number;
     w?: number;
     h?: number;
+    selectorHint?: string;
     selectedText?: string;
     paragraphText?: string;
     prevText?: string;
@@ -3381,6 +3437,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         y,
         w,
         h,
+        selectorHint: input.selectorHint,
         selectedText: input.selectedText,
         paragraphText: input.paragraphText,
         prevText: input.prevText,
@@ -3494,6 +3551,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     w?: number;
     h?: number;
     rects?: HighlightRect[];
+    selectorHint?: string;
     selectedText?: string;
     paragraphText?: string;
     prevText?: string;
@@ -3559,6 +3617,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       w: input.w ?? loc?.rect.w,
       h: input.h ?? loc?.rect.h,
       rects: resolvedRects,
+      selectorHint: input.selectorHint,
       selectedText,
       paragraphText: paragraphText || selectedText,
       prevText: input.prevText ?? "",
@@ -3829,6 +3888,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         : "");
     const activeIsImage = Boolean(activeExt && isImageExt(activeExt));
     const activeIsHtml = Boolean(activeExt && isHtmlExt(activeExt));
+    const activeIsVisual = Boolean(activeExt && isVisualMediaExt(activeExt));
     const activeIsOffice = !activeExt || isOfficeExt(activeExt);
 
     // Mode switcher: hidden for images (always Canvas), Live HTML vs Canvas for HTML, ONLYOFFICE vs Canvas for Office
@@ -3843,6 +3903,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           if (mode === "canvas") captureCanvasReadPos();
           mode = "onlyoffice";
           modeUserPicked = true;
+          boxSelectMode = false;
           if (selectedRelPath && !detail?.htmlPreviewPath) {
             void loadDoc(selectedRelPath);
           } else {
@@ -3860,6 +3921,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           if (mode === "canvas") captureCanvasReadPos();
           mode = "onlyoffice";
           modeUserPicked = true;
+          if (activeIsVisual) boxSelectMode = false;
           if (selectedRelPath && engine?.onlyofficeAvailable && !detail?.onlyofficeEditorUrl) {
             void loadDoc(selectedRelPath);
           } else {
@@ -3883,6 +3945,28 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       modeGroup.appendChild(primaryBtn);
       modeGroup.appendChild(canvasBtn);
       toolbar.appendChild(modeGroup);
+    }
+
+    // Explicit Region Box Select toggle for HTML, PPT, and Images (works in BOTH Live/ONLYOFFICE and Canvas without disturbing normal interaction when OFF)
+    if (activeIsVisual) {
+      const boxBtn = el(
+        "button",
+        `dde-btn subtle${boxSelectMode ? " active" : ""}`,
+        boxSelectMode ? t("web.boxModeActive") : t("web.boxModeIdle"),
+      );
+      boxBtn.title = boxSelectMode ? t("web.boxModeActiveTitle") : t("web.boxModeIdleTitle");
+      boxBtn.addEventListener("click", () => {
+        boxSelectMode = !boxSelectMode;
+        if (mode === "canvas") {
+          for (const entry of pageNodes.values()) {
+            entry.overlay.className = `dde-page-overlay${boxSelectMode ? " box-mode" : " visual-browse"}`;
+          }
+        } else {
+          syncIframeBoxOverlay();
+        }
+        renderToolbar();
+      });
+      toolbar.appendChild(boxBtn);
     }
 
     // Canvas mode controls
@@ -3911,33 +3995,35 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       zoomGroup.appendChild(zIn);
       toolbar.appendChild(zoomGroup);
 
-      const pinModeBtn = el(
-        "button",
-        `dde-btn subtle${quickPinMode ? " active" : ""}`,
-        quickPinMode ? t("web.quickPinActive") : t("web.quickPinIdle"),
-      );
-      pinModeBtn.title = quickPinMode ? t("web.quickPinActiveTitle") : t("web.quickPinIdleTitle");
-      pinModeBtn.addEventListener("click", () => {
-        quickPinMode = !quickPinMode;
-        for (const entry of pageNodes.values()) {
-          entry.overlay.className = `dde-page-overlay${quickPinMode ? " pin-mode" : ""}`;
-        }
-        renderToolbar();
-        if (quickPinMode) {
-          closeSelPill();
-          showToast(t("web.quickPinEnabledToast"), 3800);
-        } else {
-          showToast(t("web.quickPinDisabledToast"), 1800);
-        }
-      });
-      toolbar.appendChild(pinModeBtn);
+      if (!activeIsVisual) {
+        const pinModeBtn = el(
+          "button",
+          `dde-btn subtle${quickPinMode ? " active" : ""}`,
+          quickPinMode ? t("web.quickPinActive") : t("web.quickPinIdle"),
+        );
+        pinModeBtn.title = quickPinMode ? t("web.quickPinActiveTitle") : t("web.quickPinIdleTitle");
+        pinModeBtn.addEventListener("click", () => {
+          quickPinMode = !quickPinMode;
+          for (const entry of pageNodes.values()) {
+            entry.overlay.className = `dde-page-overlay${quickPinMode ? " pin-mode" : ""}`;
+          }
+          renderToolbar();
+          if (quickPinMode) {
+            closeSelPill();
+            showToast(t("web.quickPinEnabledToast"), 3800);
+          } else {
+            showToast(t("web.quickPinDisabledToast"), 1800);
+          }
+        });
+        toolbar.appendChild(pinModeBtn);
 
-      const helpBtn = el("button", "dde-btn subtle", "?");
-      helpBtn.title = t("web.helpBtnTitle");
-      helpBtn.addEventListener("click", () => {
-        showToast(t("web.helpToast"), 5000);
-      });
-      toolbar.appendChild(helpBtn);
+        const helpBtn = el("button", "dde-btn subtle", "?");
+        helpBtn.title = t("web.helpBtnTitle");
+        helpBtn.addEventListener("click", () => {
+          showToast(t("web.helpToast"), 5000);
+        });
+        toolbar.appendChild(helpBtn);
+      }
     } else if (activeIsOffice && detail?.onlyofficeSessionKey && engine?.onlyofficeAvailable) {
       const syncBtn = el("button", "dde-btn subtle", ooDirty ? t("web.syncSaveDirty") : t("web.syncSave"));
       syncBtn.title = t("web.syncSaveTitle");
@@ -4642,7 +4728,11 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     }
     card.appendChild(img);
 
-    const overlay = el("div", `dde-page-overlay${quickPinMode ? " pin-mode" : ""}`);
+    const isVisual = Boolean(detail && isVisualMediaExt(detail.ext));
+    const overlayClass = isVisual
+      ? `dde-page-overlay${boxSelectMode ? " box-mode" : " visual-browse"}`
+      : `dde-page-overlay${quickPinMode ? " pin-mode" : ""}`;
+    const overlay = el("div", overlayClass);
     card.appendChild(overlay);
 
     const pinLayer = el("div", "dde-pin-layer");
@@ -4657,14 +4747,10 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       Math.abs(a.y - b.y) > 0.008 ? a.y - b.y : a.x - b.x,
     );
 
-    // Unified interaction on every text line:
-    // - Left-drag: free PDF.js text selection (syncs to composer + quick floating pill)
-    // - Left-click: select whole paragraph to right-side composer
-    // - Double-click: lossless in-place text editor modal
-    // - Right-click: drop numbered pin annotation right here
-    // - Shift + left-drag (or left-drag from blank/image area): marquee box annotation
+    // For Word documents: rich prose interactions (click paragraph, double-click lossless edit, drag-select sentence).
+    // For Visual Media (PPT / HTML / Images): NEVER attach click/dblclick rewrite popups — pure non-intrusive browsing & explicit region box select!
     for (const box of sortedBoxes) {
-      const hit = el("div", `dde-box-hit${box.blockId && detail?.canDirectEditBlocks ? " editable" : ""}`);
+      const hit = el("div", `dde-box-hit${!isVisual && box.blockId && detail?.canDirectEditBlocks ? " editable" : ""}`);
       hit.style.left = `${(box.x * 100).toFixed(3)}%`;
       hit.style.top = `${(box.y * 100).toFixed(3)}%`;
       hit.style.width = `${(box.w * 100).toFixed(3)}%`;
@@ -4672,7 +4758,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       const span = el("span", "dde-text-span", box.text || "");
       hit.appendChild(span);
       textItems.push({ hit, span, box });
-      if (box.blockId) {
+      if (!isVisual && box.blockId) {
         hit.dataset.blockId = box.blockId;
         const arr = hitsByBlock.get(box.blockId) ?? [];
         arr.push(hit);
@@ -4689,109 +4775,113 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           }
         });
       }
-      hit.addEventListener("dblclick", (e) => {
-        if (clickTimer !== null) {
-          window.clearTimeout(clickTimer);
-          clickTimer = null;
-        }
-        if (!box.blockId || !detail?.canDirectEditBlocks) return;
-        e.stopPropagation();
-        closeSelPill();
-        try {
-          window.getSelection?.()?.removeAllRanges();
-        } catch {
-          // ignore
-        }
-        const block = blocksById.get(box.blockId);
-        if (block) openBlockEditModal(block);
-      });
-      hit.addEventListener("click", (e) => {
-        if (e.shiftKey) return;
-        const curSel = window.getSelection?.();
-        if (
-          (curSel && !curSel.isCollapsed) ||
-          Date.now() - lastTextDragAt < 260 ||
-          Date.now() - lastBoxDragAt < 260
-        ) {
-          return;
-        }
-        e.stopPropagation();
-        closePopover();
-        const cx = e.clientX;
-        const cy = e.clientY;
-        const rect = overlay.getBoundingClientRect();
-        const x = Math.max(0, Math.min(1, (cx - rect.left) / Math.max(rect.width, 1)));
-        const y = Math.max(0, Math.min(1, (cy - rect.top) / Math.max(rect.height, 1)));
-        if (quickPinMode) {
-          const block = box.blockId ? blocksById.get(box.blockId) : null;
-          openAnnotationPopover({
-            page: page.page,
-            x,
-            y,
-            blockId: box.blockId,
-            quote: block?.text || box.text,
-            clientX: cx,
-            clientY: cy,
-          });
-          return;
-        }
-        if (clickTimer !== null) window.clearTimeout(clickTimer);
-        clickTimer = window.setTimeout(() => {
-          clickTimer = null;
-          const liveSel = window.getSelection?.();
+      if (!isVisual) {
+        hit.addEventListener("dblclick", (e) => {
+          if (clickTimer !== null) {
+            window.clearTimeout(clickTimer);
+            clickTimer = null;
+          }
+          if (!box.blockId || !detail?.canDirectEditBlocks) return;
+          e.stopPropagation();
+          closeSelPill();
+          try {
+            window.getSelection?.()?.removeAllRanges();
+          } catch {
+            // ignore
+          }
+          const block = blocksById.get(box.blockId);
+          if (block) openBlockEditModal(block);
+        });
+        hit.addEventListener("click", (e) => {
+          if (e.shiftKey) return;
+          const curSel = window.getSelection?.();
           if (
-            (liveSel && !liveSel.isCollapsed) ||
+            (curSel && !curSel.isCollapsed) ||
             Date.now() - lastTextDragAt < 260 ||
             Date.now() - lastBoxDragAt < 260
           ) {
             return;
           }
-          const block = box.blockId ? blocksById.get(box.blockId) : null;
-          const loc = box.blockId ? blockPageMap.get(box.blockId) : null;
-          const paraBoxes = box.blockId
-            ? sortedBoxes.filter((b) => b.blockId === box.blockId)
-            : [box];
-          const paraRects = mergeLineHighlightRects(
-            paraBoxes.map((b) => ({ page: page.page, x: b.x, y: b.y, w: b.w, h: b.h })),
-          );
-          selectTargetForComposer({
-            block,
-            blockId: box.blockId,
-            page: page.page,
-            x: loc?.rect.x ?? box.x,
-            y: loc?.rect.y ?? box.y,
-            w: loc?.rect.w ?? box.w,
-            h: loc?.rect.h ?? box.h,
-            rects: paraRects,
-            paragraphText: block?.text || box.text,
-            focusInput: true,
-          });
-        }, 210);
-      });
+          e.stopPropagation();
+          closePopover();
+          const cx = e.clientX;
+          const cy = e.clientY;
+          const rect = overlay.getBoundingClientRect();
+          const x = Math.max(0, Math.min(1, (cx - rect.left) / Math.max(rect.width, 1)));
+          const y = Math.max(0, Math.min(1, (cy - rect.top) / Math.max(rect.height, 1)));
+          if (quickPinMode) {
+            const block = box.blockId ? blocksById.get(box.blockId) : null;
+            openAnnotationPopover({
+              page: page.page,
+              x,
+              y,
+              blockId: box.blockId,
+              quote: block?.text || box.text,
+              clientX: cx,
+              clientY: cy,
+            });
+            return;
+          }
+          if (clickTimer !== null) window.clearTimeout(clickTimer);
+          clickTimer = window.setTimeout(() => {
+            clickTimer = null;
+            const liveSel = window.getSelection?.();
+            if (
+              (liveSel && !liveSel.isCollapsed) ||
+              Date.now() - lastTextDragAt < 260 ||
+              Date.now() - lastBoxDragAt < 260
+            ) {
+              return;
+            }
+            const block = box.blockId ? blocksById.get(box.blockId) : null;
+            const loc = box.blockId ? blockPageMap.get(box.blockId) : null;
+            const paraBoxes = box.blockId
+              ? sortedBoxes.filter((b) => b.blockId === box.blockId)
+              : [box];
+            const paraRects = mergeLineHighlightRects(
+              paraBoxes.map((b) => ({ page: page.page, x: b.x, y: b.y, w: b.w, h: b.h })),
+            );
+            selectTargetForComposer({
+              block,
+              blockId: box.blockId,
+              page: page.page,
+              x: loc?.rect.x ?? box.x,
+              y: loc?.rect.y ?? box.y,
+              w: loc?.rect.w ?? box.w,
+              h: loc?.rect.h ?? box.h,
+              rects: paraRects,
+              paragraphText: block?.text || box.text,
+              focusInput: true,
+            });
+          }, 210);
+        });
+      }
       overlay.appendChild(hit);
     }
 
-    // Right-click anywhere on page (text, figure, table, margin) -> instant numbered pin annotation!
-    overlay.addEventListener("contextmenu", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const rect = overlay.getBoundingClientRect();
-      const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(rect.width, 1)));
-      const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(rect.height, 1)));
-      const sel = window.getSelection?.();
-      const selTxt = sel && !sel.isCollapsed ? joinCanvasSelectedText(sel.toString()) : "";
-      const nearest = findNearestBox(page.boxes, x, y);
-      const block = nearest?.blockId ? blocksById.get(nearest.blockId) : null;
-      openAnnotationPopover({
-        page: page.page,
-        x,
-        y,
-        blockId: nearest?.blockId ?? null,
-        quote: selTxt || block?.text || nearest?.text || "",
-        clientX: e.clientX,
-        clientY: e.clientY,
+    // Right-click anywhere on page -> optional numbered pin annotation (Word docs only; keep browser right-click menu on visual media)
+    if (!isVisual) {
+      overlay.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const rect = overlay.getBoundingClientRect();
+        const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(rect.width, 1)));
+        const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(rect.height, 1)));
+        const sel = window.getSelection?.();
+        const selTxt = sel && !sel.isCollapsed ? joinCanvasSelectedText(sel.toString()) : "";
+        const nearest = findNearestBox(page.boxes, x, y);
+        const block = nearest?.blockId ? blocksById.get(nearest.blockId) : null;
+        openAnnotationPopover({
+          page: page.page,
+          x,
+          y,
+          blockId: nearest?.blockId ?? null,
+          quote: selTxt || block?.text || nearest?.text || "",
+          clientX: e.clientX,
+          clientY: e.clientY,
+        });
       });
-    });
+    }
 
     const marqueeHitsBox = (b: PageBox, left: number, top: number, width: number, height: number): boolean => {
       const ix = Math.min(b.x + b.w, left + width) - Math.max(b.x, left);
@@ -4802,14 +4892,15 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       return ix >= minW && iy >= minH;
     };
 
-    // Unified marquee box selection (identical workflow to text drag selection):
-    // - While dragging: every captured text line lights up live in blue so you see exactly what is selected.
-    // - On release: highlights every captured text line in blue (or the boxed area for pure figures),
-    //   loads directly into the right-side composer, and opens the action pill.
+    // Unified marquee box selection:
+    // - On Visual Media (HTML/PPT/Images): active ONLY when boxSelectMode is ON (drag anywhere — no Shift required; plain click does NOT pop up rewrite modals).
+    // - On Word: Shift + drag or drag from blank margin.
     overlay.addEventListener("mousedown", (e) => {
       if (e.button !== undefined && e.button !== 0) return;
       const onBlank = e.target === overlay;
-      if (!onBlank && !e.shiftKey) {
+      if (isVisual) {
+        if (!boxSelectMode) return;
+      } else if (!onBlank && !e.shiftKey) {
         closeSelPill();
         return;
       }
@@ -4862,11 +4953,13 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         dragEl.style.top = `${top * 100}%`;
         dragEl.style.width = `${width * 100}%`;
         dragEl.style.height = `${height * 100}%`;
-        for (const item of textItems) {
-          if (marqueeHitsBox(item.box, left, top, width, height)) {
-            item.hit.classList?.add("marquee-hit");
-          } else {
-            item.hit.classList?.remove("marquee-hit");
+        if (!isVisual) {
+          for (const item of textItems) {
+            if (marqueeHitsBox(item.box, left, top, width, height)) {
+              item.hit.classList?.add("marquee-hit");
+            } else {
+              item.hit.classList?.remove("marquee-hit");
+            }
           }
         }
       };
@@ -4917,11 +5010,41 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           const paraParts = matchedBlockIds
             .map((id) => blocksById.get(id)?.text.trim())
             .filter((t): t is string => Boolean(t));
-          const fallbackLabel = t("block.pageBoxFallback", { page: page.page });
+          const regionLabel = t("web.boxRegionLabel", {
+            x: Math.round(left * 100),
+            y: Math.round(top * 100),
+            w: Math.round(boxW * 100),
+            h: Math.round(boxH * 100),
+          });
+          const fallbackLabel = isVisual ? regionLabel : t("block.pageBoxFallback", { page: page.page });
           const selectedText = quote || fallbackLabel;
           const paragraphText = paraParts.length > 0 ? paraParts.join("\n") : selectedText;
-          // Highlight the exact matched text lines so the user clearly sees every line captured;
-          // only fall back to the dragged outer box when boxing a pure figure/image without text.
+
+          // Visual Media ALWAYS keeps the clean rectangular region outline (never replaces it with text-line stripes and never pops up floating rewrite pills!)
+          if (isVisual) {
+            const regionRect: HighlightRect[] = [
+              { page: page.page, x: left, y: top, w: boxW, h: boxH, kind: "region" },
+            ];
+            selectTargetForComposer({
+              block: firstBlock,
+              blockId: firstBlockId,
+              page: page.page,
+              x: left,
+              y: top,
+              w: boxW,
+              h: boxH,
+              rects: regionRect,
+              selectedText,
+              paragraphText,
+              focusInput: false,
+            });
+            if (!sideOpen) {
+              sideOpen = true;
+              renderSide();
+            }
+            return;
+          }
+
           const highlightRects: HighlightRect[] =
             overlapped.length > 0
               ? mergeLineHighlightRects(
@@ -5000,8 +5123,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           return;
         }
 
-        // In quickPinMode, simple click on blank/figure/formula area drops a pin directly
-        if (quickPinMode && start.wasBlank && !ue.shiftKey) {
+        // In quickPinMode (Word only), simple click on blank/figure/formula area drops a pin directly
+        if (!isVisual && quickPinMode && start.wasBlank && !ue.shiftKey) {
           const nearest = findNearestBox(page.boxes, curX, curY);
           const block = nearest?.blockId ? blocksById.get(nearest.blockId) : null;
           openAnnotationPopover({
@@ -5016,8 +5139,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           return;
         }
 
-        // Simple click on blank margin when a blue selection was active -> dismiss highlight cleanly
-        if (start.wasBlank && !ue.shiftKey && start.hadSelectedTarget) {
+        // Simple click when a selection was active -> dismiss highlight cleanly (no popup!)
+        if ((isVisual || (start.wasBlank && !ue.shiftKey)) && start.hadSelectedTarget) {
           clearSelectedTarget({ clearLocated: true });
           renderSideFooter();
           renderToolbar();
@@ -5143,10 +5266,152 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     return parts.length > 0 ? parts[parts.length - 1]! : null;
   }
 
+  function syncIframeBoxOverlay(): void {
+    if (iframeBoxOverlayEl) {
+      iframeBoxOverlayEl.remove();
+      iframeBoxOverlayEl = null;
+      iframeBoxRectEl = null;
+    }
+    if (mode !== "onlyoffice" || !boxSelectMode || !detail || !isVisualMediaExt(detail.ext)) {
+      return;
+    }
+    const overlay = el("div", "dde-iframe-box-overlay");
+    const banner = el("div", "dde-iframe-box-banner", t("web.boxModeBanner"));
+    overlay.appendChild(banner);
+
+    const drawPersistedBox = (left: number, top: number, width: number, height: number) => {
+      if (iframeBoxRectEl) iframeBoxRectEl.remove();
+      const boxEl = el("div", "dde-iframe-box-rect");
+      boxEl.style.left = `${left * 100}%`;
+      boxEl.style.top = `${top * 100}%`;
+      boxEl.style.width = `${width * 100}%`;
+      boxEl.style.height = `${height * 100}%`;
+      overlay.appendChild(boxEl);
+      iframeBoxRectEl = boxEl;
+    };
+
+    if (selectedTarget?.x !== undefined && selectedTarget?.y !== undefined && selectedTarget?.w && selectedTarget?.h) {
+      drawPersistedBox(selectedTarget.x, selectedTarget.y, selectedTarget.w, selectedTarget.h);
+    }
+
+    overlay.addEventListener("mousedown", (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
+      e.preventDefault();
+      activeMarqueeCleanup?.();
+      const startRect = overlay.getBoundingClientRect();
+      const startX = Math.max(0, Math.min(1, (e.clientX - startRect.left) / Math.max(startRect.width, 1)));
+      const startY = Math.max(0, Math.min(1, (e.clientY - startRect.top) / Math.max(startRect.height, 1)));
+      const sx = e.clientX;
+      const sy = e.clientY;
+      let dragEl: MinimalElement | null = null;
+
+      const onMove = (me: MinimalEvent) => {
+        if (!dragEl && Math.hypot(me.clientX - sx, me.clientY - sy) < 6) return;
+        if (!dragEl) {
+          dragEl = el("div", "dde-drag-rect");
+          overlay.appendChild(dragEl);
+        }
+        const rect = overlay.getBoundingClientRect();
+        const cx = Math.max(0, Math.min(1, (me.clientX - rect.left) / Math.max(rect.width, 1)));
+        const cy = Math.max(0, Math.min(1, (me.clientY - rect.top) / Math.max(rect.height, 1)));
+        dragEl.style.left = `${Math.min(startX, cx) * 100}%`;
+        dragEl.style.top = `${Math.min(startY, cy) * 100}%`;
+        dragEl.style.width = `${Math.abs(cx - startX) * 100}%`;
+        dragEl.style.height = `${Math.abs(cy - startY) * 100}%`;
+      };
+
+      const cleanup = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        if (dragEl) {
+          dragEl.remove();
+          dragEl = null;
+        }
+        if (activeMarqueeCleanup === cleanup) activeMarqueeCleanup = null;
+      };
+
+      const onUp = (ue: MinimalEvent) => {
+        const rect = overlay.getBoundingClientRect();
+        const cx = Math.max(0, Math.min(1, (ue.clientX - rect.left) / Math.max(rect.width, 1)));
+        const cy = Math.max(0, Math.min(1, (ue.clientY - rect.top) / Math.max(rect.height, 1)));
+        const left = Math.min(startX, cx);
+        const top = Math.min(startY, cy);
+        const width = Math.abs(cx - startX);
+        const height = Math.abs(cy - startY);
+        cleanup();
+
+        if (width < 0.015 && height < 0.012) {
+          if (selectedTarget) {
+            clearSelectedTarget({ clearLocated: true });
+            renderSideFooter();
+            renderToolbar();
+          }
+          return;
+        }
+
+        const boxW = Math.max(0.015, width);
+        const boxH = Math.max(0.012, height);
+        drawPersistedBox(left, top, boxW, boxH);
+        const regionLabel = t("web.boxRegionLabel", {
+          x: Math.round(left * 100),
+          y: Math.round(top * 100),
+          w: Math.round(boxW * 100),
+          h: Math.round(boxH * 100),
+        });
+        selectTargetForComposer({
+          blockId: null,
+          page: 1,
+          x: left,
+          y: top,
+          w: boxW,
+          h: boxH,
+          selectedText: regionLabel,
+          paragraphText: regionLabel,
+          focusInput: false,
+        });
+        if (!sideOpen) {
+          sideOpen = true;
+          renderSide();
+        }
+
+        // For Live HTML Preview, ask the bridge script for DOM elements & text inside that exact viewport rectangle
+        if (detail && isHtmlExt(detail.ext) && ooIframe?.contentWindow) {
+          const requestId = `reg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          pendingHtmlRegionReq = { requestId, left, top, width: boxW, height: boxH };
+          try {
+            ooIframe.contentWindow.postMessage(
+              {
+                source: "dark-doc-editor-paseo",
+                type: "inspect-region",
+                requestId,
+                left,
+                top,
+                width: boxW,
+                height: boxH,
+              },
+              "*",
+            );
+          } catch {
+            // Non-fatal: box coordinates are already captured
+          }
+        }
+      };
+
+      activeMarqueeCleanup = cleanup;
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+
+    stage.appendChild(overlay);
+    iframeBoxOverlayEl = overlay;
+  }
+
   function renderStage(): void {
     closePopover();
     clearStagingIframe();
     pageNodes.clear();
+    iframeBoxOverlayEl = null;
+    iframeBoxRectEl = null;
     ooLoadingBanner = null;
     ooIframe = null;
     ooIframeToken = null;
@@ -5173,7 +5438,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     }
 
     if (mode === "onlyoffice") {
-      // Live interactive HTML preview via local bridge server (with workspace relative asset serving + selection bridge)
+      // Live interactive HTML preview via local bridge server (with workspace relative asset serving + on-demand region inspection)
       if (detail && isHtmlExt(detail.ext) && detail.htmlPreviewUrl && detail.htmlPreviewPath) {
         const curDetail = detail;
         const previewUrl = detail.htmlPreviewUrl;
@@ -5209,6 +5474,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
             }
           });
           stage.appendChild(iframe);
+          syncIframeBoxOverlay();
         })();
         return;
       }
@@ -5272,6 +5538,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           cachedBridge = null;
         });
         stage.appendChild(iframe);
+        syncIframeBoxOverlay();
       })();
       return;
     }
@@ -6423,6 +6690,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
             y: selectedTarget.y,
             w: selectedTarget.w,
             h: selectedTarget.h,
+            selectorHint: selectedTarget.selectorHint,
             selectedText: selectedTarget.selectedText || undefined,
             paragraphText: selectedTarget.paragraphText,
             prevText: selectedTarget.prevText || undefined,
@@ -6494,6 +6762,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           y: selectedTarget.y,
           w: selectedTarget.w,
           h: selectedTarget.h,
+          selectorHint: selectedTarget.selectorHint,
           selectedText: selectedTarget.selectedText || undefined,
           paragraphText: selectedTarget.paragraphText,
           prevText: selectedTarget.prevText || undefined,
@@ -6784,13 +7053,21 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     const fileIsHtml = isHtmlExt(fileExt);
     const fileIsOffice = isOfficeExt(fileExt);
 
-    // Choose the ideal mode for each file family automatically
+    // Choose the ideal mode for each file family automatically:
+    // - Images: Canvas + Box Select ON by default (no interactive widgets to interfere with)
+    // - HTML / PPT: Normal interactive mode by default (boxSelectMode OFF so clicks/buttons/slides are 100% untouched!)
     if (fileIsImage) {
       mode = "canvas";
+      boxSelectMode = true;
     } else if (fileIsHtml) {
       if (!modeUserPicked) mode = "onlyoffice";
+      boxSelectMode = false;
+    } else if (isSlideExt(fileExt)) {
+      if (!modeUserPicked && engine) mode = engine.recommendedMode;
+      boxSelectMode = false;
     } else if (fileIsOffice && !modeUserPicked && engine) {
       mode = engine.recommendedMode;
+      boxSelectMode = false;
     }
 
     loading = true;
@@ -6899,6 +7176,16 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         clearSelectedTarget({ clearLocated: true });
         renderSideFooter();
         renderToolbar();
+      } else if (!hadPopup && boxSelectMode) {
+        boxSelectMode = false;
+        if (mode === "canvas") {
+          for (const entry of pageNodes.values()) {
+            entry.overlay.className = "dde-page-overlay visual-browse";
+          }
+        } else {
+          syncIframeBoxOverlay();
+        }
+        renderToolbar();
       } else if (!hadPopup && quickPinMode) {
         quickPinMode = false;
         for (const entry of pageNodes.values()) {
@@ -6927,8 +7214,34 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       version?: string;
       appliedCount?: number;
       reason?: string;
+      requestId?: string;
+      text?: string;
+      selectorHint?: string;
     } | null;
     if (!data || data.source !== "dark-doc-editor-oo") return;
+
+    if (data.type === "region-info" && pendingHtmlRegionReq && data.requestId === pendingHtmlRegionReq.requestId) {
+      const req = pendingHtmlRegionReq;
+      pendingHtmlRegionReq = null;
+      const cleanText = (data.text ?? "").trim();
+      const hint = (data.selectorHint ?? "").trim();
+      if (selectedTarget && detail && isHtmlExt(detail.ext)) {
+        const regionLabel = t("web.boxRegionLabel", {
+          x: Math.round(req.left * 100),
+          y: Math.round(req.top * 100),
+          w: Math.round(req.width * 100),
+          h: Math.round(req.height * 100),
+        });
+        selectedTarget = {
+          ...selectedTarget,
+          selectedText: cleanText || regionLabel,
+          paragraphText: cleanText || regionLabel,
+          selectorHint: hint || undefined,
+        };
+        renderSideFooter();
+      }
+      return;
+    }
 
     if (ooStagingToken && data.sessionToken === ooStagingToken) {
       if (data.type === "plugin-ready") {
@@ -6993,6 +7306,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         void seamlessReloadOnlyOffice(pending.relPath, pending.fallbackBlockId);
       }
     } else if (data.type === "selection-sync") {
+      // Never hijack clicks/selections on HTML / PPT / Images — visual media uses explicit Box Select!
+      if (detail && isVisualMediaExt(detail.ext)) return;
       const sel = (data.selectedText ?? "").trim();
       const para = (data.paragraphText ?? "").trim();
       if (!sel && !para) return;

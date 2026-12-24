@@ -62,6 +62,7 @@ import {
   isImageExt,
   isOfficeExt,
   isSlideExt,
+  isVisualMediaExt,
   sanitizeUploadFileName,
   stripAiCommentPrefix,
 } from "../shared/types";
@@ -1612,4 +1613,141 @@ describe("Dark Doc Editor core engine", () => {
     const mixed = await listWorkspaceDocSummaries(tmpWs, { fastMode: true });
     expect(mixed.documents.map((d) => d.ext).sort()).toEqual(["html", "png", "svg"]);
   }, 45_000);
+
+  it("separates visual/interactive media (HTML/PPT/images) with zero-interference preview and explicit region box selection", async () => {
+    // 1. Visual media classification separates HTML/PPT/images from Word prose docs
+    for (const ext of ["pptx", "ppt", "dps", "odp", "html", "htm", "png", "jpg", "jpeg", "webp", "gif", "bmp", "svg"]) {
+      expect(isVisualMediaExt(ext)).toBe(true);
+    }
+    for (const ext of ["docx", "doc", "wps", "rtf", "odt"]) {
+      expect(isVisualMediaExt(ext)).toBe(false);
+    }
+
+    // 2. Region box-selection prompts carry normalized coordinates & DOM selector hints without Word-only fast-patch boilerplate
+    const htmlEditZh = buildTargetedEditPrompt({
+      relPath: "dashboard/report.html",
+      absPath: "/workspace/dashboard/report.html",
+      workspaceRoot: "/workspace",
+      blockId: null,
+      paragraphText: "",
+      page: 1,
+      x: 0.12,
+      y: 0.24,
+      w: 0.36,
+      h: 0.28,
+      selectorHint: "#hero-chart > .legend",
+      selectedText: "RMSE Comparison",
+      instruction: "把图例字体调大并改成横向排列",
+      annotationNumber: 3,
+      locale: "zh-CN",
+    });
+    expect(htmlEditZh).toContain("[DarkDoc框选修改]");
+    expect(htmlEditZh).not.toContain("[DarkDoc快改]");
+    expect(htmlEditZh).toContain("左上角 (12%, 24%) · 宽高 36%×28%");
+    expect(htmlEditZh).toContain("#hero-chart > .legend");
+    expect(htmlEditZh).toContain("doc_editor_resolve_notes");
+
+    const imgEditEn = buildTargetedEditPrompt({
+      relPath: "figures/arch.png",
+      blockId: null,
+      paragraphText: "",
+      page: 1,
+      x: 0.5,
+      y: 0.4,
+      w: 0.25,
+      h: 0.2,
+      instruction: "Align the arrow labels in this boxed region",
+      locale: "en",
+    });
+    expect(imgEditEn).toContain("[DarkDocRegionEdit]");
+    expect(imgEditEn).toContain("top-left (50%, 40%) · size 25%×20%");
+    expect(imgEditEn).toContain("Inspect the image directly");
+
+    const wordEditZh = buildTargetedEditPrompt({
+      relPath: "docs/proposal.docx",
+      blockId: "p:12",
+      paragraphText: "原文段落内容",
+      instruction: "精简表述",
+      locale: "zh-CN",
+    });
+    expect(wordEditZh).toContain("[DarkDoc快改]");
+    expect(wordEditZh).toContain("doc_editor_patch_paragraphs");
+
+    const htmlAskEn = buildTargetedAskPrompt({
+      relPath: "dashboard/report.html",
+      blockId: null,
+      paragraphText: "",
+      page: 1,
+      x: 0.1,
+      y: 0.2,
+      w: 0.3,
+      h: 0.2,
+      selectorHint: "section.kpi-grid",
+      instruction: "What metric is plotted here?",
+      locale: "en",
+    });
+    expect(htmlAskEn).toContain("[DarkDocAsk]");
+    expect(htmlAskEn).toContain("top-left (10%, 20%) · size 30%×20%");
+    expect(htmlAskEn).toContain("section.kpi-grid");
+
+    // 3. Live HTML bridge uses explicit on-demand inspect-region (ZERO passive mouseup/keyup selection-sync)
+    //    and ONLYOFFICE plugin skips auto selection-sync on PowerPoint slides
+    const tmpWs = await mkdtemp(path.join(os.tmpdir(), "dde-visual-box-"));
+    const htmlPath = path.join(tmpWs, "interactive.html");
+    const docPath = path.join(tmpWs, "slides.pptx");
+    await writeFile(htmlPath, "<!doctype html><html><body><button id='go'>Click</button></body></html>", "utf8");
+    await writeFile(docPath, await createRichTestDocx());
+
+    const bridge = new LocalBridgeServer(async () => DEFAULT_SETTINGS);
+    try {
+      await bridge.ensureStarted();
+      const htmlSess = bridge.createHtmlPreviewSession({
+        workspaceRoot: tmpWs,
+        relPath: "interactive.html",
+        absPath: htmlPath,
+        version: "1:1",
+      });
+      const servedHtml = await (await fetch(htmlSess.previewUrl)).text();
+      expect(servedHtml).toContain("inspect-region");
+      expect(servedHtml).toContain("region-info");
+      expect(servedHtml).not.toContain("selection-sync");
+
+      const ooSess = bridge.createOnlyOfficeSession({
+        workspaceRoot: tmpWs,
+        relPath: "slides.pptx",
+        absPath: docPath,
+        ext: "pptx",
+        version: "1:1",
+        darkTheme: false,
+        darkPaper: false,
+      });
+      const token = ooSess.editorPath.split("/").pop()!;
+      const codeJs = await (await fetch(`${bridge.getLocalOrigin()}/__dde__/oo-plugin/${token}/code.js`)).text();
+      expect(codeJs).toContain('editorType === "slide"');
+    } finally {
+      await bridge.close();
+    }
+
+    // 4. Mobile reader HTML supports explicit boxMode dragging & guards casual taps in visualMode
+    const mobileHtml = buildMobilePageFrameHtml(
+      {
+        surface0: "#111",
+        surface1: "#222",
+        surface2: "#333",
+        foreground: "#fff",
+        foregroundMuted: "#aaa",
+        border: "#444",
+        accent: "#2563eb",
+        accentForeground: "#fff",
+        statusSuccess: "#22c55e",
+        statusWarning: "#f59e0b",
+        statusDanger: "#ef4444",
+      },
+      "zh-CN",
+    );
+    expect(mobileHtml).toContain("box-select");
+    expect(mobileHtml).toContain("box-drag-rect");
+    expect(mobileHtml).toContain("set-box-mode");
+    expect(mobileHtml).toContain("visualMode");
+  });
 });

@@ -38,6 +38,11 @@ export function isOfficeExt(ext: string): boolean {
   return isWordExt(ext) || isSlideExt(ext);
 }
 
+/** Visual / interactive formats (PPT slides, HTML pages, raster/vector images) use region box selection instead of Word prose popups. */
+export function isVisualMediaExt(ext: string): boolean {
+  return isSlideExt(ext) || isHtmlExt(ext) || isImageExt(ext);
+}
+
 export function isEditableOoxmlExt(ext: string): boolean {
   const low = ext.toLowerCase();
   return low === "docx" || low === "pptx";
