@@ -65,6 +65,7 @@ export type MobilePageHostMessage =
       pinMode: boolean;
       boxMode?: boolean;
       visualMode?: boolean;
+      initialScrollRatio?: number;
       highlightPage?: number;
       highlightBlockIds?: string[];
       highlightBoxes?: PageBox[];
@@ -112,6 +113,7 @@ export type MobilePageFrameEvent =
       type: "visible-pages";
       currentPage: number;
       needPages: number[];
+      scrollRatio?: number;
     }
   | {
       type: "free-selection";
@@ -815,12 +817,18 @@ export function buildMobilePageFrameHtml(
       }
     }
 
-    if (forceEmit || active !== state.lastReportedPage || needPages.length > 0) {
+    var maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    var scrollRatio = maxScroll > 0 ? Math.max(0, Math.min(1, scroller.scrollTop / maxScroll)) : 0;
+    var ratioChanged =
+      typeof state.lastReportedRatio !== "number" || Math.abs(scrollRatio - state.lastReportedRatio) > 0.015;
+    if (forceEmit || active !== state.lastReportedPage || needPages.length > 0 || ratioChanged) {
       state.lastReportedPage = active;
+      state.lastReportedRatio = scrollRatio;
       post({
         type: "visible-pages",
         currentPage: active,
         needPages: needPages,
+        scrollRatio: scrollRatio,
       });
     }
   }
@@ -927,7 +935,15 @@ export function buildMobilePageFrameHtml(
 
     var initial = Math.max(1, Math.min(total, Number(msg.initialPage || 1)));
     var initialEntry = state.pageMap[initial];
-    if (initialEntry) {
+    var initRatio =
+      typeof msg.initialScrollRatio === "number" && isFinite(msg.initialScrollRatio) && msg.initialScrollRatio > 0.004
+        ? Math.max(0, Math.min(1, msg.initialScrollRatio))
+        : null;
+    if (initRatio !== null) {
+      var maxS0 = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      scroller.scrollTop = Math.round(initRatio * maxS0);
+      state.currentPage = findDominantPage();
+    } else if (initialEntry) {
       scroller.scrollTop = initial > 1 ? Math.max(0, initialEntry.cardEl.offsetTop - 4) : 0;
       state.currentPage = initial;
     }
@@ -936,7 +952,10 @@ export function buildMobilePageFrameHtml(
     requestAnimationFrame(function () {
       var prevW = state.lastScrollerWidth;
       applyLayout(Boolean(msg.centerOnZoom), false);
-      if (initialEntry && initial > 1 && prevW !== scroller.clientWidth) {
+      if (initRatio !== null) {
+        var maxS1 = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        scroller.scrollTop = Math.round(initRatio * maxS1);
+      } else if (initialEntry && initial > 1 && prevW !== scroller.clientWidth) {
         scroller.scrollTop = Math.max(0, initialEntry.cardEl.offsetTop - 4);
       }
     });

@@ -17,9 +17,11 @@ import {
   getFontSyncStatusRpc,
   getHtmlSourceRpc,
   getPageImageRpc,
+  getWorkspaceSessionRpc,
   listDocumentsRpc,
   listHomeRpc,
   prepareFeedbackRpc,
+  saveWorkspaceSessionRpc,
   setNativeCommentsResolvedRpc,
   syncFontsRpc,
   updateAnnotationRpc,
@@ -169,6 +171,21 @@ export function registerHandlers(
       resourceDomains: bundled.resourceDomains,
       connectDomains: bundled.connectDomains,
     };
+  });
+
+  server.handle(getWorkspaceSessionRpc, async ({ workspaceId }, { paseo }) => {
+    const root = await workspaceRoot(paseo, workspaceId);
+    return store.readWorkspaceSession(root);
+  });
+
+  server.handle(saveWorkspaceSessionRpc, async ({ workspaceId, lastRelPath, lastAgentId, docPath, docPos }, { paseo }) => {
+    const root = await workspaceRoot(paseo, workspaceId);
+    return store.saveWorkspaceSession(root, {
+      ...(lastRelPath !== undefined ? { lastRelPath } : {}),
+      ...(lastAgentId !== undefined ? { lastAgentId } : {}),
+      ...(docPath ? { docPath } : {}),
+      ...(docPos ? { docPos } : {}),
+    });
   });
 
   server.handle(getDocumentRpc, async (input, { paseo }) => {

@@ -309,3 +309,37 @@ export const syncFontsRpc = defineRpc({
     message: z.string(),
   }),
 });
+
+export const docReadingPositionSchema = z.object({
+  page: z.number().int().min(1).optional(),
+  scrollRatio: z.number().min(0).max(1).optional(),
+  scrollTop: z.number().min(0).optional(),
+  zoom: z.number().min(0.5).max(5).optional(),
+  htmlHash: z.string().max(240).optional(),
+  blockId: z.string().max(120).optional(),
+  updatedAt: z.number(),
+});
+
+export const workspaceSessionStateSchema = z.object({
+  lastRelPath: z.string().nullable(),
+  lastAgentId: z.string().nullable().optional(),
+  docs: z.record(z.string(), docReadingPositionSchema),
+  updatedAt: z.number(),
+});
+
+export const getWorkspaceSessionRpc = defineRpc({
+  name: "doc_editor.get_workspace_session",
+  input: workspaceInput,
+  output: workspaceSessionStateSchema,
+});
+
+export const saveWorkspaceSessionRpc = defineRpc({
+  name: "doc_editor.save_workspace_session",
+  input: workspaceInput.extend({
+    lastRelPath: z.string().nullable().optional(),
+    lastAgentId: z.string().nullable().optional(),
+    docPath: z.string().optional(),
+    docPos: docReadingPositionSchema.omit({ updatedAt: true }).optional(),
+  }),
+  output: workspaceSessionStateSchema,
+});

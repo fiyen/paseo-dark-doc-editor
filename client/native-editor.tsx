@@ -52,8 +52,10 @@ import {
   getDocumentRpc,
   getHtmlSourceRpc,
   getPageImageRpc,
+  getWorkspaceSessionRpc,
   listDocumentsRpc,
   prepareFeedbackRpc,
+  saveWorkspaceSessionRpc,
   updateAnnotationRpc,
 } from "../shared/rpc";
 import {
@@ -142,6 +144,8 @@ export function NativeDocEditor({
   const callGetDoc = useRpc(getDocumentRpc);
   const callGetHtmlSource = useRpc(getHtmlSourceRpc);
   const callGetPageImage = useRpc(getPageImageRpc);
+  const callGetWorkspaceSession = useRpc(getWorkspaceSessionRpc);
+  const callSaveWorkspaceSession = useRpc(saveWorkspaceSessionRpc);
   const callAddAnn = useRpc(addAnnotationRpc);
   const callUpdateAnn = useRpc(updateAnnotationRpc);
   const callDeleteAnn = useRpc(deleteAnnotationRpc);
@@ -152,6 +156,8 @@ export function NativeDocEditor({
 
   const [docs, setDocs] = useState<DocSummary[]>([]);
   const [selectedPath, setSelectedPath] = useState<string | null>(initialRelPath);
+  const selectedPathRef = useRef<string | null>(initialRelPath);
+  selectedPathRef.current = selectedPath;
   const [detail, setDetail] = useState<DocumentDetail | null>(null);
   const [liveHtmlDoc, setLiveHtmlDoc] = useState<{
     relPath: string;
@@ -174,6 +180,8 @@ export function NativeDocEditor({
   const [pageDataUri, setPageDataUri] = useState<string | null>(null);
   const [pageLoading, setPageLoading] = useState(false);
   const [zoom, setZoom] = useState(1);
+  const zoomRef = useRef(1);
+  zoomRef.current = zoom;
   const [pinMode, setPinMode] = useState(false);
   const [boxMode, setBoxMode] = useState(false);
   const boxModeRef = useRef(false);
@@ -183,12 +191,40 @@ export function NativeDocEditor({
   hasCropBoxRef.current = hasCropBox;
   const [redrawHintVisible, setRedrawHintVisible] = useState(false);
   const [landscapeMode, setLandscapeMode] = useState(false);
+  const [landscapeComposeSide, setLandscapeComposeSide] = useState<"right" | "left">("right");
   const [viewportCropRect, setViewportCropRect] = useState<ViewportCropRect>(DEFAULT_VIEWPORT_CROP_RECT);
   const viewportCropRectRef = useRef<ViewportCropRect>(DEFAULT_VIEWPORT_CROP_RECT);
   viewportCropRectRef.current = viewportCropRect;
   const [viewerSize, setViewerSize] = useState({ width: 0, height: 0 });
   const liveHtmlFrameRef = useRef<HtmlFrameHandle | null>(null);
   const liveHtmlReqSeqRef = useRef(0);
+  const workspaceSessionRef = useRef<{
+    lastRelPath: string | null;
+    lastAgentId?: string | null;
+    docs: Record<
+      string,
+      {
+        page?: number;
+        scrollRatio?: number;
+        scrollTop?: number;
+        zoom?: number;
+        htmlHash?: string;
+        blockId?: string;
+        updatedAt: number;
+      }
+    >;
+  }>({ lastRelPath: null, lastAgentId: null, docs: {} });
+  const pendingRestorePosRef = useRef<{
+    relPath: string;
+    page?: number;
+    scrollRatio?: number;
+    scrollTop?: number;
+    htmlHash?: string;
+  } | null>(null);
+  const scrollRatioRef = useRef(0);
+  const scrollTopRef = useRef(0);
+  const htmlHashRef = useRef("");
+  const saveSessionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pageCacheRef = useRef<Map<string, string>>(new Map());
   const inflightPageLoadsRef = useRef<Set<string>>(new Set());
   const initializedDocKeyRef = useRef<string>("");
@@ -429,28 +465,123 @@ export function NativeDocEditor({
     void refreshDocsOnly();
   }, [refreshDocsOnly]);
 
+  const flushWorkspaceSession = useCallback(
+    (override?: { relPath?: string | null; lastAgentId?: string | null }) => {
+      if (saveSessionTimerRef.current) {
+        clearTimeout(saveSessionTimerRef.current);
+        saveSessionTimerRef.current = null;
+      }
+      const targetRel = override?.relPath !== undefined ? override.relPath : selectedPathRef.current;
+      if (!targetRel && override?.lastAgentId === undefined) return;
+      const docPos = targetRel
+        ? {
+            page: Math.max(1, currentPageRef.current),
+            scrollRatio: Math.max(0, Math.min(1, scrollRatioRef.current)),
+            ...(scrollTopRef.current > 0 ? { scrollTop: Math.round(scrollTopRef.current) } : {}),
+            zoom: Math.max(0.5, Math.min(5, zoomRef.current)),
+            ...(htmlHashRef.current ? { htmlHash: htmlHashRef.current } : {}),
+          }
+        : undefined;
+      if (targetRel && docPos) {
+        workspaceSessionRef.current.lastRelPath = targetRel;
+        workspaceSessionRef.current.docs[targetRel] = {
+          ...(workspaceSessionRef.current.docs[targetRel] ?? {}),
+          ...docPos,
+          updatedAt: Date.now(),
+        };
+      }
+      if (override?.lastAgentId !== undefined) {
+        workspaceSessionRef.current.lastAgentId = override.lastAgentId;
+      }
+      void callSaveWorkspaceSession({
+        workspaceId,
+        ...(targetRel ? { lastRelPath: targetRel } : {}),
+        ...(override?.lastAgentId !== undefined ? { lastAgentId: override.lastAgentId } : {}),
+        ...(targetRel && docPos ? { docPath: targetRel, docPos } : {}),
+      }).catch(() => {});
+    },
+    [callSaveWorkspaceSession, workspaceId],
+  );
+
+  const flushWorkspaceSessionRef = useRef(flushWorkspaceSession);
+  flushWorkspaceSessionRef.current = flushWorkspaceSession;
+
+  const scheduleSaveWorkspaceSession = useCallback(() => {
+    if (!selectedPathRef.current) return;
+    if (saveSessionTimerRef.current) clearTimeout(saveSessionTimerRef.current);
+    saveSessionTimerRef.current = setTimeout(() => {
+      saveSessionTimerRef.current = null;
+      flushWorkspaceSessionRef.current();
+    }, 650);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      flushWorkspaceSessionRef.current();
+    };
+  }, [workspaceId]);
+
   const loadListAndDoc = useCallback(
     async (targetPath: string | null, forceReloadHtml = false) => {
+      // Save outgoing document's exact reading position before switching to another document
+      if (selectedPathRef.current && targetPath && selectedPathRef.current !== targetPath) {
+        flushWorkspaceSessionRef.current({ relPath: selectedPathRef.current });
+      }
       setLoading(true);
       setError(null);
       try {
-        const [listRes, agentList] = await Promise.all([
+        const [listRes, agentList, savedSession] = await Promise.all([
           callListDocs({ workspaceId }),
           listWorkspaceAgents(paseo, workspaceId, agentId, locale).catch(() => [] as AgentOption[]),
+          callGetWorkspaceSession({ workspaceId }).catch(() => null),
         ]);
+        if (savedSession) {
+          workspaceSessionRef.current = {
+            lastRelPath: savedSession.lastRelPath,
+            lastAgentId: savedSession.lastAgentId ?? null,
+            docs: { ...savedSession.docs },
+          };
+        }
         setDocs(listRes.documents);
         setAgents(agentList);
-        setSelectedAgentId((prev) =>
-          prev && agentList.some((a) => a.id === prev) ? prev : (agentList[0]?.id ?? null),
-        );
+        const sessionAgentId = savedSession?.lastAgentId ?? workspaceSessionRef.current.lastAgentId ?? null;
+        setSelectedAgentId((prev) => {
+          if (prev && agentList.some((a) => a.id === prev)) return prev;
+          if (sessionAgentId && agentList.some((a) => a.id === sessionAgentId)) return sessionAgentId;
+          return agentList[0]?.id ?? null;
+        });
 
-        const chosen = targetPath ?? listRes.documents[0]?.relPath ?? null;
+        const rememberedPath = savedSession?.lastRelPath ?? workspaceSessionRef.current.lastRelPath ?? null;
+        const rememberedValid =
+          rememberedPath && listRes.documents.some((d) => d.relPath === rememberedPath) ? rememberedPath : null;
+        const chosen = targetPath ?? rememberedValid ?? listRes.documents[0]?.relPath ?? null;
         setSelectedPath(chosen);
+        selectedPathRef.current = chosen;
         if (!chosen) {
           setDetail(null);
           setLiveHtmlDoc(null);
           return;
         }
+        const savedPos = workspaceSessionRef.current.docs[chosen];
+        const restoredZoom =
+          typeof savedPos?.zoom === "number" && Number.isFinite(savedPos.zoom) && savedPos.zoom >= 1 && savedPos.zoom <= 4
+            ? savedPos.zoom
+            : 1;
+        scrollRatioRef.current = typeof savedPos?.scrollRatio === "number" ? savedPos.scrollRatio : 0;
+        scrollTopRef.current = typeof savedPos?.scrollTop === "number" ? savedPos.scrollTop : 0;
+        htmlHashRef.current = typeof savedPos?.htmlHash === "string" ? savedPos.htmlHash : "";
+        pendingRestorePosRef.current = savedPos
+          ? {
+              relPath: chosen,
+              page: savedPos.page,
+              scrollRatio: savedPos.scrollRatio,
+              scrollTop: savedPos.scrollTop,
+              htmlHash: savedPos.htmlHash,
+            }
+          : null;
+        zoomRef.current = restoredZoom;
+        setZoom(restoredZoom);
+
         const chosenExt = chosen.split(".").pop()?.toLowerCase() ?? "";
         const chosenIsHtml = isHtmlExt(chosenExt);
         const [rawDocDetail, htmlSrc] = await Promise.all([
@@ -497,16 +628,33 @@ export function NativeDocEditor({
             .map((c) => c.id),
         );
         setSelectedEditIds([]);
-        setCurrentPage((prev) =>
-          docDetail.pages.length > 0 ? Math.min(Math.max(1, prev), docDetail.pages.length) : 1,
-        );
+        const targetInitialPage =
+          docDetail.pages.length > 0
+            ? Math.min(Math.max(1, savedPos?.page ?? 1), docDetail.pages.length)
+            : 1;
+        currentPageRef.current = targetInitialPage;
+        setCurrentPage(targetInitialPage);
+        setPageDraft(String(targetInitialPage));
+        // Persist last opened file for this workspace right away
+        workspaceSessionRef.current.lastRelPath = chosen;
+        void callSaveWorkspaceSession({ workspaceId, lastRelPath: chosen }).catch(() => {});
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       } finally {
         setLoading(false);
       }
     },
-    [callListDocs, callGetDoc, callGetHtmlSource, paseo, workspaceId, agentId, locale],
+    [
+      callListDocs,
+      callGetDoc,
+      callGetHtmlSource,
+      callGetWorkspaceSession,
+      callSaveWorkspaceSession,
+      paseo,
+      workspaceId,
+      agentId,
+      locale,
+    ],
   );
 
   const loadListAndDocRef = useRef(loadListAndDoc);
@@ -527,7 +675,6 @@ export function NativeDocEditor({
     setHasCropBox(false);
     setRedrawHintVisible(false);
     setPinMode(false);
-    setZoom(1);
   }, [selectedPath]);
 
   useEffect(() => {
@@ -541,11 +688,12 @@ export function NativeDocEditor({
   }, [tab]);
 
   useEffect(() => {
-    // Return to portrait before opening portrait-locked mobile soft keyboard so typing is always upright
-    if (landscapeMode && (inlineDocCompose !== null || draftPin !== null || inlineEditing || quoteTrimOpen)) {
+    // Only return to portrait for native RN <Modal> dialogs (which render in an unrotated root window);
+    // in-place side-panel typing (`inlineDocCompose`) stays RIGHT IN LANDSCAPE!
+    if (landscapeMode && (draftPin !== null || inlineEditing || quoteTrimOpen)) {
       setLandscapeMode(false);
     }
-  }, [landscapeMode, inlineDocCompose, draftPin, inlineEditing, quoteTrimOpen]);
+  }, [landscapeMode, draftPin, inlineEditing, quoteTrimOpen]);
 
   useEffect(() => {
     if (!pageSelection) setInlineDocCompose(null);
@@ -895,11 +1043,18 @@ export function NativeDocEditor({
       const docKey = `${selectedPath}:${detail.version}`;
       initializedDocKeyRef.current = docKey;
       const visualMode = isVisualMediaExt(detail.ext);
+      const pendingPos =
+        pendingRestorePosRef.current && pendingRestorePosRef.current.relPath === selectedPath
+          ? pendingRestorePosRef.current
+          : null;
+      const initialScrollRatio = pendingPos?.scrollRatio;
+      if (pendingPos) pendingRestorePosRef.current = null;
       postToPageFrame({
         type: "init-pages",
         docKey,
         pages: pageSummaries,
         initialPage: currentPageRef.current,
+        ...(typeof initialScrollRatio === "number" && initialScrollRatio > 0.004 ? { initialScrollRatio } : {}),
         zoom,
         centerOnZoom,
         pinMode,
@@ -934,8 +1089,9 @@ export function NativeDocEditor({
           doScroll();
         }
       }
+      scheduleSaveWorkspaceSession();
     },
-    [detail?.pages.length, canUseHtmlFrame, postToPageFrame],
+    [detail?.pages.length, canUseHtmlFrame, postToPageFrame, scheduleSaveWorkspaceSession],
   );
 
   useEffect(() => {
@@ -966,10 +1122,17 @@ export function NativeDocEditor({
         return;
       }
       if (ev.type === "visible-pages") {
+        let changed = false;
         if (typeof ev.currentPage === "number" && ev.currentPage >= 1 && ev.currentPage !== currentPageRef.current) {
           currentPageRef.current = ev.currentPage;
           setCurrentPage(ev.currentPage);
+          changed = true;
         }
+        if (typeof ev.scrollRatio === "number" && Number.isFinite(ev.scrollRatio)) {
+          if (Math.abs(ev.scrollRatio - scrollRatioRef.current) > 0.01) changed = true;
+          scrollRatioRef.current = ev.scrollRatio;
+        }
+        if (changed) scheduleSaveWorkspaceSession();
         if (Array.isArray(ev.needPages)) {
           for (const pg of ev.needPages) {
             if (typeof pg === "number" && pg >= 1) {
@@ -980,7 +1143,9 @@ export function NativeDocEditor({
         return;
       }
       if (ev.type === "zoom-change" && typeof ev.zoom === "number" && Number.isFinite(ev.zoom)) {
+        zoomRef.current = ev.zoom;
         setZoom(ev.zoom);
+        scheduleSaveWorkspaceSession();
         return;
       }
       if (ev.type === "viewport-changed") {
@@ -1176,6 +1341,39 @@ export function NativeDocEditor({
       if (!raw || typeof raw !== "object") return;
       const ev = raw as Record<string, unknown>;
       if (ev.source !== "dark-doc-editor-mobile-html") return;
+      if (ev.type === "ready") {
+        const pending = pendingRestorePosRef.current;
+        if (pending && pending.relPath === selectedPathRef.current) {
+          pendingRestorePosRef.current = null;
+          if (pending.htmlHash || (pending.scrollRatio && pending.scrollRatio > 0.002) || (pending.scrollTop && pending.scrollTop > 0)) {
+            postToLiveHtml({
+              type: "restore-position",
+              ...(pending.htmlHash ? { hash: pending.htmlHash } : {}),
+              ...(typeof pending.scrollRatio === "number" ? { scrollRatio: pending.scrollRatio } : {}),
+              ...(typeof pending.scrollTop === "number" ? { scrollTop: pending.scrollTop } : {}),
+            });
+          }
+        }
+        return;
+      }
+      if (ev.type === "position-change") {
+        let changed = false;
+        if (typeof ev.scrollRatio === "number" && Number.isFinite(ev.scrollRatio)) {
+          if (Math.abs(ev.scrollRatio - scrollRatioRef.current) > 0.008) changed = true;
+          scrollRatioRef.current = ev.scrollRatio;
+        }
+        if (typeof ev.scrollTop === "number" && Number.isFinite(ev.scrollTop)) {
+          if (Math.abs(ev.scrollTop - scrollTopRef.current) > 8) changed = true;
+          scrollTopRef.current = ev.scrollTop;
+        }
+        if (typeof ev.hash === "string") {
+          const nextH = ev.hash.trim();
+          if (nextH !== htmlHashRef.current) changed = true;
+          htmlHashRef.current = nextH;
+        }
+        if (changed) scheduleSaveWorkspaceSession();
+        return;
+      }
       if (ev.type === "region-info") {
         const reqId = typeof ev.requestId === "string" ? ev.requestId : "";
         if (reqId && reqId !== String(liveHtmlReqSeqRef.current)) return;
@@ -1226,7 +1424,7 @@ export function NativeDocEditor({
         setPageSelection((prev) => (prev?.isFree ? null : prev));
       }
     },
-    [detail],
+    [detail, postToLiveHtml, scheduleSaveWorkspaceSession],
   );
 
   const handleLiveHtmlMessageRef = useRef(handleLiveHtmlMessage);
@@ -1747,8 +1945,14 @@ export function NativeDocEditor({
     backgroundColor: accentFill ? colors.accent : active ? colors.surface2 : "transparent",
   });
 
+  // Check physical window orientation (not keyboard-shrunk viewerSize.height) so opening a tall Android keyboard NEVER kicks Landscape back to Portrait!
   const isLandscapeRotated = Boolean(
-    landscapeMode && tab === "pages" && detail && viewerSize.height > viewerSize.width && viewerSize.width > 0,
+    landscapeMode &&
+      tab === "pages" &&
+      detail &&
+      viewerSize.width > 0 &&
+      viewerSize.height > 0 &&
+      windowDims.height >= windowDims.width,
   );
   const activeViewerWidth = isLandscapeRotated ? viewerSize.height : viewerSize.width;
   const activeViewerHeight = isLandscapeRotated ? viewerSize.width : viewerSize.height;
@@ -2518,7 +2722,7 @@ export function NativeDocEditor({
                   rect={viewportCropRect}
                   containerWidth={activeViewerWidth}
                   containerHeight={activeViewerHeight}
-                  bottomReservedPx={isLandscapeRotated ? (inlineDocCompose ? 140 : 88) : inlineDocCompose ? 168 : 114}
+                  bottomReservedPx={isLandscapeRotated ? (inlineDocCompose ? 12 : 58) : inlineDocCompose ? 168 : 114}
                   rotated90={isLandscapeRotated}
                   accentColor={ASK_BLUE}
                   sizeLabel={
@@ -2603,8 +2807,383 @@ export function NativeDocEditor({
               ) : null
             ) : null}
 
-            {/* Floating bottom selection action card (position: absolute -> ZERO WebView height shift or scroll jump!) */}
+            {/* Floating selection action card:
+                - Portrait: bottom floating card
+                - Landscape without open composer: ultra-slim single-row bottom strip (leaves ~88% of slide visible!)
+                - Landscape with open composer: side-docked panel (left or right, 1-tap flippable!) so user types RIGHT IN LANDSCAPE! */}
             {pageSelection ? (
+              isLandscapeRotated && inlineDocCompose ? (
+                <View
+                  style={{
+                    position: "absolute",
+                    top: 44,
+                    bottom: 8,
+                    ...(landscapeComposeSide === "left" ? { left: 8 } : { right: 8 }),
+                    width: Math.min(284, Math.max(198, Math.round(activeViewerWidth * 0.46))),
+                    zIndex: 22,
+                    backgroundColor: colors.surface1,
+                    borderWidth: 1,
+                    borderColor: inlineDocCompose === "ask" ? ASK_BLUE : colors.accent,
+                    borderRadius: 12,
+                    paddingHorizontal: 9,
+                    paddingVertical: 7,
+                    gap: 6,
+                    elevation: 8,
+                  }}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                    <Text numberOfLines={1} style={{ flex: 1, color: ASK_BLUE, fontSize: 11.5, fontWeight: "700" }}>
+                      {pageSelection.isRegion
+                        ? `${Math.round((pageSelection.w ?? 0) * 100)}%×${Math.round((pageSelection.h ?? 0) * 100)}%`
+                        : pageSelection.selectedText || pageSelection.quote || t("mobile.selectedSentence")}
+                    </Text>
+                    <Pressable
+                      accessibilityRole="button"
+                      hitSlop={6}
+                      onPress={() => setLandscapeComposeSide((s) => (s === "right" ? "left" : "right"))}
+                      style={{
+                        paddingHorizontal: 5,
+                        paddingVertical: 2,
+                        borderRadius: 6,
+                        backgroundColor: colors.surface2,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                      }}
+                    >
+                      <Icon name="ArrowLeftRight" size={13} color={colors.foreground} />
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={t("mobile.collapseComposer")}
+                      hitSlop={6}
+                      onPress={() => setInlineDocCompose(null)}
+                      style={{ padding: 2 }}
+                    >
+                      <Icon name="ChevronDown" size={15} color={colors.foregroundMuted} />
+                    </Pressable>
+                    <Pressable
+                      hitSlop={6}
+                      onPress={() => {
+                        const wasRegion = Boolean(pageSelection.isRegion);
+                        setInlineDocCompose(null);
+                        setPageSelection(null);
+                        if (wasRegion) {
+                          setBoxMode(false);
+                          hasCropBoxRef.current = false;
+                          setHasCropBox(false);
+                        }
+                        if (isLiveHtmlActive) {
+                          postToLiveHtml({ type: "clear-selection" });
+                        } else if (canUseHtmlFrame) {
+                          if (wasRegion) postToPageFrame({ type: "set-box-mode", boxMode: false });
+                          postToPageFrame({ type: "clear-selection" });
+                        }
+                      }}
+                      style={{ padding: 2 }}
+                    >
+                      <Icon name="X" size={15} color={colors.foregroundMuted} />
+                    </Pressable>
+                  </View>
+
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                    {(["edit", "ask"] as const).map((m) => {
+                      const active = inlineDocCompose === m;
+                      const activeBg = m === "ask" ? ASK_BLUE : colors.accent;
+                      return (
+                        <Pressable
+                          key={m}
+                          onPress={() => {
+                            setComposerMode(m);
+                            setInlineDocCompose(m);
+                          }}
+                          style={{
+                            paddingHorizontal: 7,
+                            paddingVertical: 3,
+                            borderRadius: 9,
+                            backgroundColor: active ? activeBg : colors.surface0,
+                            borderWidth: 1,
+                            borderColor: active ? activeBg : colors.border,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              color: active ? (m === "ask" ? "#ffffff" : colors.accentForeground) : colors.foregroundMuted,
+                              fontSize: 10.5,
+                              fontWeight: "700",
+                            }}
+                          >
+                            {m === "ask" ? t("mobile.askShort") : t("mobile.editShort")}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                    <Pressable
+                      onPress={() => setAgentPickerOpen(true)}
+                      style={{
+                        flex: 1,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 2,
+                        paddingHorizontal: 6,
+                        paddingVertical: 3,
+                        borderRadius: 7,
+                        backgroundColor: colors.surface0,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                      }}
+                    >
+                      <Text numberOfLines={1} style={{ flex: 1, color: colors.foreground, fontSize: 10.5 }}>
+                        {activeAgent ? activeAgent.title : t("mobile.chooseSession")}
+                      </Text>
+                      <Icon name="ChevronDown" size={10} color={colors.foregroundMuted} />
+                    </Pressable>
+                  </View>
+
+                  <View
+                    style={{
+                      flex: 1,
+                      minHeight: 54,
+                      backgroundColor: colors.surface0,
+                      borderColor: inlineDocCompose === "ask" ? ASK_BLUE : colors.accent,
+                      borderWidth: 1,
+                      borderRadius: 10,
+                      paddingHorizontal: 8,
+                      paddingVertical: 5,
+                    }}
+                  >
+                    <ImeSafeTextInput
+                      multiline
+                      autoFocus
+                      initialValue={extraInstructionDraft.text}
+                      resetKey={extraInstructionDraft.seq}
+                      valueRef={extraInstructionRef}
+                      onNonEmptyChange={setExtraInstructionHasText}
+                      placeholder={
+                        inlineDocCompose === "ask"
+                          ? t("mobile.askSelectedPlaceholder")
+                          : t("mobile.editSelectedPlaceholder")
+                      }
+                      placeholderTextColor={colors.foregroundMuted}
+                      style={{
+                        flex: 1,
+                        minHeight: 44,
+                        color: colors.foreground,
+                        paddingHorizontal: 0,
+                        paddingVertical: 2,
+                        fontSize: 13,
+                        lineHeight: 18,
+                        textAlignVertical: "top",
+                      }}
+                    />
+                  </View>
+
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                    {pageSelection.isRegion ? (
+                      <Pressable
+                        onPress={() => {
+                          if (!isLiveHtmlActive) {
+                            boxModeRef.current = false;
+                            setBoxMode(false);
+                          }
+                          hasCropBoxRef.current = false;
+                          setHasCropBox(false);
+                          setInlineDocCompose(null);
+                          setPageSelection(null);
+                          setRedrawHintVisible(true);
+                          if (!isLiveHtmlActive && canUseHtmlFrame && pageFrameReadyRef.current) {
+                            postToPageFrame({ type: "set-box-mode", boxMode: false });
+                          }
+                        }}
+                        style={{
+                          paddingHorizontal: 8,
+                          paddingVertical: 6,
+                          borderRadius: 8,
+                          backgroundColor: colors.surface2,
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                        }}
+                      >
+                        <Text style={{ color: colors.foreground, fontSize: 11, fontWeight: "600" }}>
+                          {t("mobile.redrawBoxBtn")}
+                        </Text>
+                      </Pressable>
+                    ) : (
+                      <View />
+                    )}
+                    <Pressable
+                      disabled={sending || !extraInstructionHasText}
+                      onPress={() => void handleSendInlineSelection()}
+                      style={{
+                        height: 32,
+                        paddingHorizontal: 14,
+                        borderRadius: 9,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 4,
+                        backgroundColor: inlineDocCompose === "ask" ? ASK_BLUE : colors.accent,
+                        opacity: sending || !extraInstructionHasText ? 0.4 : 1,
+                      }}
+                    >
+                      <Icon
+                        name="Send"
+                        size={12}
+                        color={inlineDocCompose === "ask" ? "#ffffff" : colors.accentForeground}
+                      />
+                      <Text
+                        style={{
+                          color: inlineDocCompose === "ask" ? "#ffffff" : colors.accentForeground,
+                          fontWeight: "700",
+                          fontSize: 12,
+                        }}
+                      >
+                        {sending ? "..." : inlineDocCompose === "ask" ? t("mobile.askShort") : t("mobile.editShort")}
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ) : isLandscapeRotated ? (
+                /* Ultra-slim 1-row landscape action bar when selection exists and composer is collapsed */
+                <View
+                  style={{
+                    position: "absolute",
+                    left: 8,
+                    right: 8,
+                    bottom: 8,
+                    zIndex: 20,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                    backgroundColor: colors.surface1,
+                    borderWidth: 1,
+                    borderColor: ASK_BLUE,
+                    borderRadius: 12,
+                    paddingHorizontal: 10,
+                    paddingVertical: 6,
+                    elevation: 8,
+                  }}
+                >
+                  <Text numberOfLines={1} style={{ flex: 1, color: colors.foreground, fontSize: 12 }}>
+                    <Text style={{ color: ASK_BLUE, fontWeight: "700" }}>
+                      {pageSelection.isRegion
+                        ? `${Math.round((pageSelection.w ?? 0) * 100)}%×${Math.round((pageSelection.h ?? 0) * 100)}%`
+                        : t("mobile.selectedSentence")}
+                    </Text>
+                    {pageSelection.selectedText || pageSelection.quote
+                      ? ` · ${pageSelection.selectedText || pageSelection.quote}`
+                      : ""}
+                  </Text>
+                  {pageSelection.isRegion ? (
+                    <Pressable
+                      onPress={() => {
+                        if (!isLiveHtmlActive) {
+                          boxModeRef.current = false;
+                          setBoxMode(false);
+                        }
+                        hasCropBoxRef.current = false;
+                        setHasCropBox(false);
+                        setInlineDocCompose(null);
+                        setPageSelection(null);
+                        setRedrawHintVisible(true);
+                        if (!isLiveHtmlActive && canUseHtmlFrame && pageFrameReadyRef.current) {
+                          postToPageFrame({ type: "set-box-mode", boxMode: false });
+                        }
+                      }}
+                      style={{
+                        paddingHorizontal: 8,
+                        paddingVertical: 6,
+                        borderRadius: 7,
+                        backgroundColor: colors.surface2,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                      }}
+                    >
+                      <Text style={{ color: colors.foreground, fontSize: 11.5, fontWeight: "600" }}>
+                        {t("mobile.redrawBoxBtn")}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  <Pressable
+                    onPress={() => {
+                      setComposerMode("ask");
+                      setInlineDocCompose("ask");
+                      setRecentSentBanner(null);
+                    }}
+                    style={{
+                      paddingHorizontal: 12,
+                      paddingVertical: 6,
+                      borderRadius: 7,
+                      backgroundColor: ASK_BLUE,
+                    }}
+                  >
+                    <Text style={{ color: "#ffffff", fontWeight: "700", fontSize: 12 }}>
+                      {t("mobile.askShort")}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => {
+                      setComposerMode("edit");
+                      setInlineDocCompose("edit");
+                      setRecentSentBanner(null);
+                    }}
+                    style={{
+                      paddingHorizontal: 12,
+                      paddingVertical: 6,
+                      borderRadius: 7,
+                      backgroundColor: colors.accent,
+                    }}
+                  >
+                    <Text style={{ color: colors.accentForeground, fontWeight: "700", fontSize: 12 }}>
+                      {t("mobile.editShort")}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => {
+                      setDraftPin({
+                        page: pageSelection.page,
+                        x: pageSelection.x,
+                        y: pageSelection.y,
+                        w: pageSelection.w,
+                        h: pageSelection.h,
+                        blockId: pageSelection.blockIds[0] ?? null,
+                        quote: pageSelection.selectedText || pageSelection.quote,
+                      });
+                      resetDraftPinBody("");
+                    }}
+                    style={{
+                      paddingHorizontal: 10,
+                      paddingVertical: 6,
+                      borderRadius: 7,
+                      backgroundColor: colors.surface2,
+                    }}
+                  >
+                    <Text style={{ color: colors.foreground, fontWeight: "600", fontSize: 12 }}>
+                      {t("mobile.pinShort")}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    hitSlop={6}
+                    onPress={() => {
+                      const wasRegion = Boolean(pageSelection.isRegion);
+                      setInlineDocCompose(null);
+                      setPageSelection(null);
+                      if (wasRegion) {
+                        setBoxMode(false);
+                        hasCropBoxRef.current = false;
+                        setHasCropBox(false);
+                      }
+                      if (isLiveHtmlActive) {
+                        postToLiveHtml({ type: "clear-selection" });
+                      } else if (canUseHtmlFrame) {
+                        if (wasRegion) postToPageFrame({ type: "set-box-mode", boxMode: false });
+                        postToPageFrame({ type: "clear-selection" });
+                      }
+                    }}
+                    style={{ padding: 3 }}
+                  >
+                    <Icon name="X" size={16} color={colors.foregroundMuted} />
+                  </Pressable>
+                </View>
+              ) : (
               <View
                 style={{
                   position: "absolute",
@@ -3018,6 +3597,7 @@ export function NativeDocEditor({
                   </View>
                 )}
               </View>
+              )
             ) : recentSentBanner ? (
               <View
                 style={{

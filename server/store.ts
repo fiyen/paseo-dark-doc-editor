@@ -387,3 +387,122 @@ export async function clearResolvedAnnotations(root: string, relPath: string): P
   await writeDocState(root, relPath, state);
   return removed;
 }
+
+export interface DocReadingPosition {
+  page?: number;
+  scrollRatio?: number;
+  scrollTop?: number;
+  zoom?: number;
+  htmlHash?: string;
+  blockId?: string;
+  updatedAt: number;
+}
+
+export interface WorkspaceSessionState {
+  lastRelPath: string | null;
+  lastAgentId?: string | null;
+  docs: Record<string, DocReadingPosition>;
+  updatedAt: number;
+}
+
+const MAX_SAVED_DOC_POSITIONS = 60;
+
+function workspaceSessionPath(root: string): string {
+  return path.join(root, STATE_DIR_NAME, "workspace-session.json");
+}
+
+function sanitizeDocPos(raw: unknown): DocReadingPosition | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const pos: DocReadingPosition = {
+    updatedAt: typeof r.updatedAt === "number" && Number.isFinite(r.updatedAt) ? r.updatedAt : Date.now(),
+  };
+  if (typeof r.page === "number" && Number.isFinite(r.page) && r.page >= 1) {
+    pos.page = Math.floor(r.page);
+  }
+  if (typeof r.scrollRatio === "number" && Number.isFinite(r.scrollRatio)) {
+    pos.scrollRatio = Math.max(0, Math.min(1, r.scrollRatio));
+  }
+  if (typeof r.scrollTop === "number" && Number.isFinite(r.scrollTop) && r.scrollTop >= 0) {
+    pos.scrollTop = Math.round(r.scrollTop);
+  }
+  if (typeof r.zoom === "number" && Number.isFinite(r.zoom) && r.zoom >= 0.5 && r.zoom <= 5) {
+    pos.zoom = Math.round(r.zoom * 100) / 100;
+  }
+  if (typeof r.htmlHash === "string" && r.htmlHash.length > 0 && r.htmlHash.length <= 240) {
+    pos.htmlHash = r.htmlHash.startsWith("#") ? r.htmlHash : `#${r.htmlHash}`;
+  }
+  if (typeof r.blockId === "string" && r.blockId.length > 0 && r.blockId.length <= 120) {
+    pos.blockId = r.blockId;
+  }
+  return pos;
+}
+
+export async function readWorkspaceSession(root: string): Promise<WorkspaceSessionState> {
+  const file = workspaceSessionPath(root);
+  try {
+    const raw = await readFile(file, "utf8");
+    const parsed = JSON.parse(raw) as Partial<WorkspaceSessionState>;
+    const docs: Record<string, DocReadingPosition> = {};
+    if (parsed.docs && typeof parsed.docs === "object") {
+      for (const [k, v] of Object.entries(parsed.docs)) {
+        if (typeof k !== "string" || !k) continue;
+        const clean = sanitizeDocPos(v);
+        if (clean) docs[k] = clean;
+      }
+    }
+    return {
+      lastRelPath: typeof parsed.lastRelPath === "string" && parsed.lastRelPath ? parsed.lastRelPath : null,
+      lastAgentId: typeof parsed.lastAgentId === "string" && parsed.lastAgentId ? parsed.lastAgentId : null,
+      docs,
+      updatedAt: typeof parsed.updatedAt === "number" && Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : 0,
+    };
+  } catch {
+    return { lastRelPath: null, lastAgentId: null, docs: {}, updatedAt: 0 };
+  }
+}
+
+export async function saveWorkspaceSession(
+  root: string,
+  patch: {
+    lastRelPath?: string | null;
+    lastAgentId?: string | null;
+    docPath?: string;
+    docPos?: Partial<Omit<DocReadingPosition, "updatedAt">>;
+  },
+  now: number = Date.now(),
+): Promise<WorkspaceSessionState> {
+  const state = await readWorkspaceSession(root);
+  if (patch.lastRelPath !== undefined) {
+    state.lastRelPath = patch.lastRelPath && patch.lastRelPath.trim() ? patch.lastRelPath.trim() : null;
+  }
+  if (patch.lastAgentId !== undefined) {
+    state.lastAgentId = patch.lastAgentId && patch.lastAgentId.trim() ? patch.lastAgentId.trim() : null;
+  }
+  if (patch.docPath && patch.docPath.trim() && patch.docPos) {
+    const key = patch.docPath.trim();
+    const prev = state.docs[key] ?? { updatedAt: now };
+    const merged = sanitizeDocPos({
+      ...prev,
+      ...patch.docPos,
+      updatedAt: now,
+    });
+    if (merged) state.docs[key] = merged;
+    const entries = Object.entries(state.docs);
+    if (entries.length > MAX_SAVED_DOC_POSITIONS) {
+      entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+      const nextDocs: Record<string, DocReadingPosition> = {};
+      for (const [k, v] of entries.slice(0, MAX_SAVED_DOC_POSITIONS)) {
+        nextDocs[k] = v;
+      }
+      state.docs = nextDocs;
+    }
+  }
+  state.updatedAt = now;
+  await ensureStateDir(root);
+  const file = workspaceSessionPath(root);
+  const tmp = `${file}.${process.pid}.${now}.tmp`;
+  await writeFile(tmp, JSON.stringify(state, null, 2), "utf8");
+  await rename(tmp, file);
+  return state;
+}

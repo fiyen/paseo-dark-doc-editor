@@ -1118,7 +1118,7 @@ describe("Dark Doc Editor core engine", () => {
     // 2. Verify native-editor.tsx uses ImeSafeTextInput for all multiline editors and search input, never controlled value=
     const nativeSrc = await readFile(path.resolve("client/native-editor.tsx"), "utf8");
     const imeMatches = nativeSrc.match(/<ImeSafeTextInput\b/g) ?? [];
-    expect(imeMatches.length).toBe(6);
+    expect(imeMatches.length).toBe(7);
     expect(nativeSrc).not.toMatch(/<TextInput[^>]*\bmultiline\b[^>]*\bvalue=/s);
 
     // 3. Verify ImeSafeTextInput itself never passes controlled value= to HostTextInput
@@ -1809,6 +1809,9 @@ describe("Dark Doc Editor core engine", () => {
     expect(nativeSrc).toContain("dark-doc-mobile-live-html-frame");
     expect(nativeSrc).toContain("isLandscapeRotated");
     expect(nativeSrc).toContain('rotate: "90deg"');
+    expect(nativeSrc).toContain("landscapeComposeSide");
+    expect(nativeSrc).toContain("getWorkspaceSessionRpc");
+    expect(nativeSrc).toContain("saveWorkspaceSessionRpc");
   });
 
   it("20. prepareLiveHtmlForFrame bundles local CSS/woff2/JS/images, strips woff/ttf fallbacks, blocks traversal, and extracts CSP domains", async () => {
@@ -1856,10 +1859,51 @@ describe("Dark Doc Editor core engine", () => {
       expect(res.html).toContain('data-dde-mobile-live="1"');
       expect(res.html).toContain("selectionchange");
       expect(res.html).toContain("free-selection");
+      expect(res.html).toContain("restore-position");
+      expect(res.html).toContain("position-change");
       expect(res.resourceDomains).toContain("https://fonts.googleapis.com/");
       expect(res.resourceDomains).toContain("https://fonts.gstatic.com/");
     } finally {
       await rm(ws, { recursive: true, force: true });
+    }
+  });
+
+  it("21. workspace session store persists and restores lastRelPath and per-document reading positions independently per workspace", async () => {
+    const { readWorkspaceSession, saveWorkspaceSession } = await import("../server/store");
+    const wsA = await mkdtemp(path.join(os.tmpdir(), "dde-ws-a-"));
+    const wsB = await mkdtemp(path.join(os.tmpdir(), "dde-ws-b-"));
+    try {
+      await saveWorkspaceSession(wsA, {
+        lastRelPath: "slides/dp.html",
+        lastAgentId: "agent-a",
+        docPath: "slides/dp.html",
+        docPos: { page: 1, scrollRatio: 0.42, htmlHash: "#s2-b3", zoom: 1 },
+      });
+      await saveWorkspaceSession(wsA, {
+        lastRelPath: "docs/report.docx",
+        docPath: "docs/report.docx",
+        docPos: { page: 14, scrollRatio: 0.68, zoom: 1.4 },
+      });
+      await saveWorkspaceSession(wsB, {
+        lastRelPath: "notes/other.html",
+        docPath: "notes/other.html",
+        docPos: { scrollTop: 840, scrollRatio: 0.55 },
+      });
+
+      const sessA = await readWorkspaceSession(wsA);
+      const sessB = await readWorkspaceSession(wsB);
+
+      expect(sessA.lastRelPath).toBe("docs/report.docx");
+      expect(sessA.lastAgentId).toBe("agent-a");
+      expect(sessA.docs["slides/dp.html"]?.htmlHash).toBe("#s2-b3");
+      expect(sessA.docs["docs/report.docx"]?.page).toBe(14);
+      expect(sessA.docs["docs/report.docx"]?.scrollRatio).toBeCloseTo(0.68, 2);
+      expect(sessB.lastRelPath).toBe("notes/other.html");
+      expect(sessB.docs["notes/other.html"]?.scrollTop).toBe(840);
+      expect(sessB.docs["docs/report.docx"]).toBeUndefined();
+    } finally {
+      await rm(wsA, { recursive: true, force: true });
+      await rm(wsB, { recursive: true, force: true });
     }
   });
 });

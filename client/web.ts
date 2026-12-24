@@ -427,6 +427,36 @@ export interface DocEditorApi {
     command: string;
     message: string;
   }>;
+  getWorkspaceSession?(): Promise<{
+    lastRelPath: string | null;
+    lastAgentId?: string | null;
+    docs: Record<
+      string,
+      {
+        page?: number;
+        scrollRatio?: number;
+        scrollTop?: number;
+        zoom?: number;
+        htmlHash?: string;
+        blockId?: string;
+        updatedAt: number;
+      }
+    >;
+    updatedAt: number;
+  }>;
+  saveWorkspaceSession?(patch: {
+    lastRelPath?: string | null;
+    lastAgentId?: string | null;
+    docPath?: string;
+    docPos?: {
+      page?: number;
+      scrollRatio?: number;
+      scrollTop?: number;
+      zoom?: number;
+      htmlHash?: string;
+      blockId?: string;
+    };
+  }): Promise<void>;
   listAgents(): Promise<AgentOption[]>;
   sendToAgent(text: string, targetAgentId?: string, media?: ChatMediaPayload): Promise<void>;
   openAgent?(agentId: string): void;
@@ -1851,6 +1881,30 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       // ignore
     }
   }
+  let wsSessionSaveTimer: number | null = null;
+  function scheduleWorkspaceSessionSync(relPath: string | null, pos?: SavedReadPos): void {
+    if (!options.api.saveWorkspaceSession || !relPath) return;
+    if (wsSessionSaveTimer !== null) window.clearTimeout(wsSessionSaveTimer);
+    wsSessionSaveTimer = window.setTimeout(() => {
+      wsSessionSaveTimer = null;
+      void options.api
+        .saveWorkspaceSession?.({
+          lastRelPath: selectedRelPath,
+          ...(selectedAgentId ? { lastAgentId: selectedAgentId } : {}),
+          docPath: relPath,
+          ...(pos
+            ? {
+                docPos: {
+                  ...(typeof pos.page === "number" && pos.page >= 1 ? { page: pos.page } : {}),
+                  ...(typeof pos.scrollTop === "number" && pos.scrollTop >= 0 ? { scrollTop: pos.scrollTop } : {}),
+                  ...(pos.blockId ? { blockId: pos.blockId } : {}),
+                },
+              }
+            : {}),
+        })
+        .catch(() => {});
+    }, 650);
+  }
   function saveReadPos(relPath: string | null, patch: Partial<SavedReadPos>): void {
     if (!relPath) return;
     const prev = readPosMap.get(relPath);
@@ -1861,6 +1915,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     };
     readPosMap.set(relPath, next);
     persistReadPosStore();
+    scheduleWorkspaceSessionSync(relPath, next);
   }
   function buildRestoreAnchor(
     relPath: string | null,
@@ -6906,10 +6961,31 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   }
 
   async function refreshList(): Promise<void> {
-    const res = await options.api.listDocuments();
+    const [res, wsSession] = await Promise.all([
+      options.api.listDocuments(),
+      options.api.getWorkspaceSession ? options.api.getWorkspaceSession().catch(() => null) : Promise.resolve(null),
+    ]);
     documents = res.documents;
+    if (wsSession?.docs) {
+      for (const [k, pos] of Object.entries(wsSession.docs)) {
+        const local = readPosMap.get(k);
+        if (!local || (pos.updatedAt ?? 0) > (local.updatedAt ?? 0)) {
+          readPosMap.set(k, {
+            ...(local ?? {}),
+            ...(pos.page !== undefined ? { page: pos.page } : {}),
+            ...(pos.scrollTop !== undefined ? { scrollTop: pos.scrollTop } : {}),
+            ...(pos.blockId ? { blockId: pos.blockId } : {}),
+            updatedAt: pos.updatedAt ?? Date.now(),
+          });
+        }
+      }
+    }
     if (!selectedRelPath && documents.length > 0) {
-      selectedRelPath = documents[0]!.relPath;
+      const remembered =
+        wsSession?.lastRelPath && documents.some((d) => d.relPath === wsSession.lastRelPath)
+          ? wsSession.lastRelPath
+          : null;
+      selectedRelPath = remembered ?? documents[0]!.relPath;
       options.onRelPathChange?.(selectedRelPath);
     }
   }
@@ -7096,6 +7172,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   async function loadDoc(relPath: string): Promise<void> {
     selectedRelPath = relPath;
     options.onRelPathChange?.(relPath);
+    if (options.api.saveWorkspaceSession && !options.lockedRelPath) {
+      void options.api.saveWorkspaceSession({ lastRelPath: relPath }).catch(() => {});
+    }
     const dotIdx = relPath.lastIndexOf(".");
     const fileExt = dotIdx >= 0 ? relPath.slice(dotIdx + 1).toLowerCase() : "";
     const fileIsImage = isImageExt(fileExt);
