@@ -558,7 +558,9 @@ export async function prepareTargetedBlockDispatch(input: {
   htmlPageSig?: string;
   coordSpace?: "viewport" | "stage" | "element" | "element_box";
   anchorSelector?: string;
+  anchorTargets?: string[];
   anchorText?: string;
+  timingStep?: number;
   scrollRatio?: number;
   selectorHint?: string;
   selectedText?: string;
@@ -623,7 +625,9 @@ export async function prepareTargetedBlockDispatch(input: {
       htmlPageSig: input.htmlPageSig,
       coordSpace: input.coordSpace,
       anchorSelector: input.anchorSelector,
+      anchorTargets: input.anchorTargets,
       anchorText: input.anchorText,
+      timingStep: input.timingStep,
       scrollRatio: input.scrollRatio,
       blockId: resolvedBlockId,
       quote: quoteSource,
@@ -647,6 +651,11 @@ export async function prepareTargetedBlockDispatch(input: {
     w: input.w ?? null,
     h: input.h ?? null,
     selectorHint: input.selectorHint ?? null,
+    anchorSelector: input.anchorSelector ?? null,
+    anchorTargets: input.anchorTargets ?? null,
+    anchorText: input.anchorText ?? null,
+    htmlHash: input.htmlHash ?? null,
+    timingStep: input.timingStep ?? null,
     selectedText: input.selectedText ?? null,
     paragraphText,
     prevText: neighbors.prevText ?? input.prevText ?? null,

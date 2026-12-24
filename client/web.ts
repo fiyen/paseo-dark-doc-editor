@@ -53,6 +53,8 @@ import {
   isOfficeExt,
   isSlideExt,
   isVisualMediaExt,
+  matchRegionToNativeElements,
+  projectAnnotationOnPage,
   stripAiCommentPrefix,
 } from "../shared/types";
 import { extractOriginHost, normalizeOrigin, probeFastestBridgeOrigin } from "../shared/bridge-probe";
@@ -348,7 +350,9 @@ export interface DocEditorApi {
       htmlPageSig?: string;
       coordSpace?: "viewport" | "stage" | "element" | "element_box";
       anchorSelector?: string;
+      anchorTargets?: string[];
       anchorText?: string;
+      timingStep?: number;
       scrollRatio?: number;
       blockId: string | null;
       quote: string;
@@ -397,7 +401,9 @@ export interface DocEditorApi {
       htmlPageSig?: string;
       coordSpace?: "viewport" | "stage" | "element" | "element_box";
       anchorSelector?: string;
+      anchorTargets?: string[];
       anchorText?: string;
+      timingStep?: number;
       scrollRatio?: number;
       selectedText?: string;
       paragraphText?: string;
@@ -1837,7 +1843,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     htmlPageSig?: string;
     coordSpace?: "viewport" | "stage" | "element" | "element_box";
     anchorSelector?: string;
+    anchorTargets?: string[];
     anchorText?: string;
+    timingStep?: number;
     scrollRatio?: number;
     rects?: HighlightRect[];
     selectorHint?: string;
@@ -3464,7 +3472,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     htmlPageSig?: string;
     coordSpace?: "viewport" | "stage" | "element" | "element_box";
     anchorSelector?: string;
+    anchorTargets?: string[];
     anchorText?: string;
+    timingStep?: number;
     scrollRatio?: number;
     selectorHint?: string;
     selectedText?: string;
@@ -3526,7 +3536,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         ...(input.htmlPageSig ? { htmlPageSig: input.htmlPageSig } : {}),
         ...(input.coordSpace ? { coordSpace: input.coordSpace } : {}),
         ...(input.anchorSelector ? { anchorSelector: input.anchorSelector } : {}),
+        ...(input.anchorTargets && input.anchorTargets.length > 0 ? { anchorTargets: input.anchorTargets } : {}),
         ...(input.anchorText ? { anchorText: input.anchorText } : {}),
+        ...(typeof input.timingStep === "number" ? { timingStep: input.timingStep } : {}),
         ...(input.scrollRatio !== undefined ? { scrollRatio: input.scrollRatio } : {}),
         selectorHint: input.selectorHint,
         selectedText: input.selectedText,
@@ -3641,6 +3653,15 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     y?: number;
     w?: number;
     h?: number;
+    saveX?: number;
+    saveY?: number;
+    saveW?: number;
+    saveH?: number;
+    coordSpace?: "viewport" | "stage" | "element" | "element_box";
+    anchorSelector?: string;
+    anchorTargets?: string[];
+    anchorText?: string;
+    timingStep?: number;
     rects?: HighlightRect[];
     selectorHint?: string;
     selectedText?: string;
@@ -3707,6 +3728,15 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       y: input.y ?? loc?.rect.y,
       w: input.w ?? loc?.rect.w,
       h: input.h ?? loc?.rect.h,
+      saveX: input.saveX,
+      saveY: input.saveY,
+      saveW: input.saveW,
+      saveH: input.saveH,
+      coordSpace: input.coordSpace,
+      anchorSelector: input.anchorSelector,
+      anchorTargets: input.anchorTargets,
+      anchorText: input.anchorText,
+      timingStep: input.timingStep,
       rects: resolvedRects,
       selectorHint: input.selectorHint,
       selectedText,
@@ -3810,25 +3840,27 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         a.page === pageNum &&
         (a.status !== "resolved" || showResolvedPins || a.id === highlightedAnnId),
     );
+    const pageMetaBoxes = detail?.pages.find((p) => p.page === pageNum)?.boxes ?? [];
     for (const ann of pageAnns) {
-      if (ann.w && ann.h) {
+      const proj = projectAnnotationOnPage(ann, pageMetaBoxes);
+      if (proj.w && proj.h) {
         const boxEl = el(
           "div",
           `dde-ann-rect ${ann.status}${highlightedAnnId === ann.id ? " highlight" : ""}`,
         );
-        boxEl.style.left = `${ann.x * 100}%`;
-        boxEl.style.top = `${ann.y * 100}%`;
-        boxEl.style.width = `${ann.w * 100}%`;
-        boxEl.style.height = `${ann.h * 100}%`;
+        boxEl.style.left = `${proj.x * 100}%`;
+        boxEl.style.top = `${proj.y * 100}%`;
+        boxEl.style.width = `${proj.w * 100}%`;
+        boxEl.style.height = `${proj.h * 100}%`;
         boxEl.title = `#${ann.number}: ${ann.body}`;
         boxEl.addEventListener("click", (e) => {
           e.stopPropagation();
           openAnnotationPopover({
             page: ann.page,
-            x: ann.x,
-            y: ann.y,
-            w: ann.w,
-            h: ann.h,
+            x: proj.x,
+            y: proj.y,
+            w: proj.w,
+            h: proj.h,
             blockId: ann.blockId,
             quote: ann.quote,
             existing: ann,
@@ -3844,8 +3876,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         `dde-pin ${ann.status}${highlightedAnnId === ann.id ? " highlight" : ""}`,
         String(ann.number),
       );
-      pin.style.left = `${ann.x * 100}%`;
-      pin.style.top = `${ann.y * 100}%`;
+      pin.style.left = `${proj.x * 100}%`;
+      pin.style.top = `${proj.y * 100}%`;
       pin.title = `#${ann.number} (${ann.status}): ${ann.body}`;
       pin.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -3855,10 +3887,10 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         refreshAnnotationUi();
         openAnnotationPopover({
           page: ann.page,
-          x: ann.x,
-          y: ann.y,
-          w: ann.w,
-          h: ann.h,
+          x: proj.x,
+          y: proj.y,
+          w: proj.w,
+          h: proj.h,
           blockId: ann.blockId,
           quote: ann.quote,
           existing: ann,
@@ -3927,6 +3959,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         htmlPageSig: a.htmlPageSig,
         coordSpace: a.coordSpace,
         anchorSelector: a.anchorSelector,
+        anchorTargets: a.anchorTargets,
         anchorText: a.anchorText,
         scrollRatio: a.scrollRatio,
       }));
@@ -5188,20 +5221,41 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
 
           // Visual Media ALWAYS keeps the clean rectangular region outline (never replaces it with text-line stripes and never pops up floating rewrite pills!)
           if (isVisual) {
+            const nativeMatch = matchRegionToNativeElements(page.boxes, {
+              x: left,
+              y: top,
+              w: boxW,
+              h: boxH,
+            });
+            const resolvedBlockId = firstBlockId ?? nativeMatch.blockId;
+            const resolvedBlock = resolvedBlockId ? blocksById.get(resolvedBlockId) ?? null : firstBlock;
+            const resolvedSelText = quote || nativeMatch.anchorText || nativeMatch.selectorHint || fallbackLabel;
+            const resolvedParaText =
+              paraParts.length > 0 ? paraParts.join("\n") : resolvedBlock?.text || resolvedSelText;
             const regionRect: HighlightRect[] = [
               { page: page.page, x: left, y: top, w: boxW, h: boxH, kind: "region" },
             ];
             selectTargetForComposer({
-              block: firstBlock,
-              blockId: firstBlockId,
+              block: resolvedBlock,
+              blockId: resolvedBlockId,
               page: page.page,
               x: left,
               y: top,
               w: boxW,
               h: boxH,
+              saveX: nativeMatch.normRect?.x,
+              saveY: nativeMatch.normRect?.y,
+              saveW: nativeMatch.normRect?.w,
+              saveH: nativeMatch.normRect?.h,
+              coordSpace: nativeMatch.primary ? nativeMatch.coordSpace : undefined,
+              anchorSelector: nativeMatch.anchorSelector,
+              anchorTargets: nativeMatch.anchorTargets,
+              anchorText: nativeMatch.anchorText,
+              timingStep: nativeMatch.timingStep,
+              selectorHint: nativeMatch.selectorHint,
               rects: regionRect,
-              selectedText,
-              paragraphText,
+              selectedText: resolvedSelText,
+              paragraphText: resolvedParaText,
               focusInput: false,
             });
             if (!sideOpen) {
@@ -6822,7 +6876,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         ...(target.htmlPageSig ? { htmlPageSig: target.htmlPageSig } : {}),
         ...(target.coordSpace ? { coordSpace: target.coordSpace } : {}),
         ...(target.anchorSelector ? { anchorSelector: target.anchorSelector } : {}),
+        ...(target.anchorTargets && target.anchorTargets.length > 0 ? { anchorTargets: target.anchorTargets } : {}),
         ...(target.anchorText ? { anchorText: target.anchorText } : {}),
+        ...(typeof target.timingStep === "number" ? { timingStep: target.timingStep } : {}),
         ...(effectiveSr !== undefined ? { scrollRatio: effectiveSr } : {}),
         blockId: target.blockId,
         quote: target.selectedText || target.paragraphText,
@@ -6896,7 +6952,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
             htmlPageSig: selectedTarget.htmlPageSig,
             coordSpace: selectedTarget.coordSpace,
             anchorSelector: selectedTarget.anchorSelector,
+            anchorTargets: selectedTarget.anchorTargets,
             anchorText: selectedTarget.anchorText,
+            timingStep: selectedTarget.timingStep,
             scrollRatio: effectiveSr,
             selectorHint: selectedTarget.selectorHint,
             selectedText: selectedTarget.selectedText || undefined,
@@ -6977,7 +7035,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           htmlPageSig: selectedTarget.htmlPageSig,
           coordSpace: selectedTarget.coordSpace,
           anchorSelector: selectedTarget.anchorSelector,
+          anchorTargets: selectedTarget.anchorTargets,
           anchorText: selectedTarget.anchorText,
+          timingStep: selectedTarget.timingStep,
           scrollRatio: effectiveSr,
           selectorHint: selectedTarget.selectorHint,
           selectedText: selectedTarget.selectedText || undefined,
@@ -7478,6 +7538,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       htmlPageSig?: string;
       coordSpace?: "viewport" | "stage" | "element" | "element_box";
       anchorSelector?: string;
+      anchorTargets?: string[];
       anchorText?: string;
       scrollRatio?: number;
       normRect?: { x?: number; y?: number; w?: number; h?: number } | null;
@@ -7505,6 +7566,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           : undefined;
       const anchorSelector =
         typeof data.anchorSelector === "string" && data.anchorSelector.trim() ? data.anchorSelector.trim() : undefined;
+      const anchorTargets = Array.isArray(data.anchorTargets)
+        ? data.anchorTargets.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 8)
+        : undefined;
       const anchorText = typeof data.anchorText === "string" && data.anchorText.trim() ? data.anchorText.trim() : undefined;
       if (selectedTarget && detail && isHtmlExt(detail.ext)) {
         const regionLabel = t("web.boxRegionLabel", {
@@ -7524,6 +7588,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           saveH,
           coordSpace,
           anchorSelector,
+          anchorTargets: anchorTargets && anchorTargets.length > 0 ? anchorTargets : undefined,
           anchorText,
           htmlHash: evHash,
           htmlPageSig: evPageSig,

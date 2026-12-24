@@ -2039,4 +2039,304 @@ describe("Dark Doc Editor core engine", () => {
       await rm(wsB, { recursive: true, force: true });
     }
   });
+
+  it("22. HTML live bridge binds directly to inner semantic DOM elements, extracts inline-child text, and gates marker rendering by ancestor-chain effective visibility & text state", async () => {
+    const { buildLiveHtmlBridgeScript } = await import("../server/html");
+    const rawScript = buildLiveHtmlBridgeScript({ sourceTag: "test-bridge-el", enableTextSelection: false })
+      .replace(/^[\s\S]*?<script[^>]*>/, "")
+      .replace(/<\/script>[\s\S]*$/, "");
+
+    const posted: Array<Record<string, unknown>> = [];
+    let onMsg: ((ev: { data: unknown }) => void) | null = null;
+    const styleByEl = new Map<unknown, { display: string; visibility: string; opacity: string; transform?: string }>();
+    const createdChildren: Array<{ tag: string; textContent: string; style: { cssText: string } }> = [];
+
+    const stageEl = {
+      id: "canvas",
+      nodeType: 1,
+      tagName: "DIV",
+      isConnected: true,
+      parentElement: null as unknown,
+      children: [] as unknown[],
+      innerText: "",
+      getAttribute: () => null,
+      getBoundingClientRect: () => ({ left: 40, top: 200, width: 800, height: 500, right: 840, bottom: 700 }),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    const parentCard = {
+      id: "cardR",
+      nodeType: 1,
+      tagName: "DIV",
+      isConnected: true,
+      parentElement: stageEl,
+      children: [] as unknown[],
+      innerText: "Bellman (1954)：状态即最少必要历史",
+      getAttribute: () => null,
+      getBoundingClientRect: () => ({ left: 440, top: 260, width: 380, height: 400, right: 820, bottom: 660 }),
+      contains: (other: unknown) => other === quoteEl,
+    };
+    const boldChild = { nodeType: 1, tagName: "B", children: [] };
+    const spanChild = { nodeType: 1, tagName: "SPAN", children: [] };
+    const quoteEl = {
+      id: "",
+      nodeType: 1,
+      tagName: "DIV",
+      isConnected: true,
+      parentElement: parentCard,
+      children: [boldChild, spanChild],
+      innerText: "Bellman (1954)：状态即最少必要历史",
+      getAttribute: (k: string) => (k === "data-e" ? "r12e" : null),
+      getBoundingClientRect: () => ({ left: 460, top: 460, width: 340, height: 120, right: 800, bottom: 580 }),
+      contains: () => false,
+    };
+    parentCard.children = [quoteEl];
+    stageEl.children = [parentCard];
+
+    styleByEl.set(stageEl, { display: "block", visibility: "visible", opacity: "1", transform: "scale(0.57)" });
+    styleByEl.set(parentCard, { display: "block", visibility: "visible", opacity: "1" });
+    styleByEl.set(quoteEl, { display: "block", visibility: "visible", opacity: "1" });
+
+    const layerEl = {
+      id: "",
+      style: { position: "", width: "", height: "", cssText: "" },
+      parentNode: {},
+      set innerHTML(v: string) {
+        if (v === "") createdChildren.length = 0;
+      },
+      setAttribute: () => {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 880, height: 900, right: 880, bottom: 900 }),
+      appendChild: (ch: { tag: string; textContent: string; style: { cssText: string } }) => createdChildren.push(ch),
+    };
+
+    const fakeDoc = {
+      documentElement: { clientWidth: 880, clientHeight: 900, scrollHeight: 900, scrollWidth: 880, scrollTop: 0, scrollLeft: 0 },
+      scrollingElement: { clientWidth: 880, clientHeight: 900, scrollHeight: 900, scrollWidth: 880, scrollTop: 0, scrollLeft: 0 },
+      body: { appendChild: () => {}, querySelectorAll: () => [] },
+      querySelector: (sel: string) => {
+        if (sel.includes("#canvas")) return stageEl;
+        if (sel === '[data-e="r12e"]') return quoteEl;
+        if (sel === "#cardR") return parentCard;
+        return null;
+      },
+      querySelectorAll: (sel: string) => {
+        if (sel === '[data-e="r12e"]') return [quoteEl];
+        if (sel === "#cardR") return [parentCard];
+        if (sel.includes("blockquote")) return [parentCard, quoteEl];
+        return [];
+      },
+      createElement: (tag: string) => {
+        if (tag === "div" && createdChildren.length === 0 && !layerEl.id) return layerEl;
+        return { tag, id: "", textContent: "", title: "", style: { cssText: "" }, setAttribute: () => {}, addEventListener: () => {} };
+      },
+      addEventListener: () => {},
+    };
+
+    const fakeWin: Record<string, unknown> = {
+      innerWidth: 880,
+      innerHeight: 900,
+      scrollX: 0,
+      scrollY: 0,
+      location: { hash: "#1-2" },
+      parent: { postMessage: (msg: Record<string, unknown>) => posted.push(msg) },
+      getComputedStyle: (el: unknown) => styleByEl.get(el) ?? { display: "block", visibility: "visible", opacity: "1" },
+      addEventListener: (type: string, fn: (ev: { data: unknown }) => void) => {
+        if (type === "message") onMsg = fn;
+      },
+      dispatchEvent: () => {},
+    };
+
+    const runBridge = new Function("window", "document", "MutationObserver", rawScript);
+    runBridge(fakeWin, fakeDoc, class { observe() {} });
+    expect(onMsg).toBeTruthy();
+
+    // 1. Box tightly over [data-e="r12e"] -> binds directly to the element & extracts full inline-child text
+    onMsg!({
+      data: {
+        source: "dark-doc-editor-paseo",
+        type: "inspect-region",
+        requestId: "el1",
+        left: 455 / 880,
+        top: 455 / 900,
+        width: 350 / 880,
+        height: 130 / 900,
+      },
+    });
+    const reply = posted.find((m) => m.type === "region-info" && m.requestId === "el1");
+    expect(reply).toBeTruthy();
+    expect(reply?.coordSpace).toBe("element");
+    expect(reply?.anchorSelector).toBe('[data-e="r12e"]');
+    expect(String(reply?.text)).toContain("Bellman (1954)");
+    expect(String(reply?.anchorText)).toContain("状态即最少必要历史");
+
+    const marker = {
+      id: "m-bellman",
+      number: 5,
+      status: "open",
+      x: 0,
+      y: 0,
+      w: 1,
+      h: 1,
+      coordSpace: "element",
+      anchorSelector: '[data-e="r12e"]',
+      anchorText: "Bellman (1954)：状态即最少必要历史",
+      htmlHash: "#1-2",
+      body: "Tighten wording",
+    };
+
+    // 2. When ancestor #cardR is hidden (opacity: 0), marker MUST NOT render even if quoteEl itself has opacity: 1
+    styleByEl.set(parentCard, { display: "block", visibility: "visible", opacity: "0" });
+    onMsg!({ data: { source: "dark-doc-editor-paseo", type: "set-markers", markers: [marker] } });
+    expect(createdChildren).toHaveLength(0);
+
+    // 3. When ancestor is visible but quoteEl itself is visibility: hidden -> marker MUST NOT render
+    styleByEl.set(parentCard, { display: "block", visibility: "visible", opacity: "1" });
+    styleByEl.set(quoteEl, { display: "block", visibility: "hidden", opacity: "1" });
+    onMsg!({ data: { source: "dark-doc-editor-paseo", type: "set-markers", markers: [marker] } });
+    expect(createdChildren).toHaveLength(0);
+
+    // 4. When both ancestor & quoteEl become effectively visible -> marker renders right on quoteEl
+    styleByEl.set(quoteEl, { display: "block", visibility: "visible", opacity: "1" });
+    onMsg!({ data: { source: "dark-doc-editor-paseo", type: "set-markers", markers: [marker] } });
+    expect(createdChildren.length).toBeGreaterThanOrEqual(2);
+    expect(createdChildren[0]?.style.cssText).toContain("left:458px");
+    expect(createdChildren[0]?.style.cssText).toContain("top:458px");
+
+    // 5. Same DOM node swaps text to a different state -> text verification hides stale marker
+    quoteEl.innerText = "完全不同的另一阶段内容";
+    onMsg!({ data: { source: "dark-doc-editor-paseo", type: "set-markers", markers: [marker] } });
+    expect(createdChildren).toHaveLength(0);
+  });
+
+  it("23. PPTX OOXML extractor parses slideId, shape geometry with group transforms, <p:timing> click steps, region matching, dynamic projection, and prompt metadata", async () => {
+    const { extractPptxSlideElements } = await import("../server/pptx");
+    const { matchRegionToNativeElements, projectAnnotationOnPage } = await import("../shared/types");
+    const { buildTargetedEditPrompt } = await import("../shared/prompts");
+
+    const zip = new JSZip();
+    zip.file(
+      "ppt/presentation.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+  <p:sldSz cx="10000000" cy="5000000"/>
+</p:presentation>`,
+    );
+    zip.file(
+      "ppt/_rels/presentation.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "ppt/slides/slide1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:nvPr><p:ph type="ctrTitle"/></p:nvPr></p:nvSpPr>
+      <p:spPr><a:xfrm><a:off x="1000000" y="250000"/><a:ext cx="8000000" cy="750000"/></a:xfrm></p:spPr>
+      <p:txBody><a:bodyPr/><a:p><a:r><a:t>核心架构总览</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:grpSp>
+      <p:grpSpPr><a:xfrm><a:off x="5000000" y="2500000"/><a:ext cx="4000000" cy="1500000"/><a:chOff x="0" y="0"/><a:chExt cx="2000000" cy="1500000"/></a:xfrm></p:grpSpPr>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="4" name="Bellman Card"/><p:nvPr/></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2000000" cy="1500000"/></a:xfrm></p:spPr>
+        <p:txBody><a:bodyPr/><a:p><a:r><a:t>核心结论卡片</a:t></a:r></a:p></p:txBody>
+      </p:sp>
+    </p:grpSp>
+    <p:pic>
+      <p:nvPicPr><p:cNvPr id="7" name="Architecture Diagram"/><p:nvPr/></p:nvPicPr>
+      <p:spPr><a:xfrm><a:off x="500000" y="2250000"/><a:ext cx="4000000" cy="2000000"/></a:xfrm></p:spPr>
+    </p:pic>
+  </p:spTree></p:cSld>
+  <p:timing>
+    <p:tnLst><p:par><p:cTn id="1"><p:childTnLst><p:seq><p:cTn id="2" nodeType="mainSeq"><p:childTnLst>
+      <p:par><p:cTn id="3" nodeType="clickEffect" presetClass="entr"><p:childTnLst><p:set><p:cBhvr><p:tgtEl><p:spTgt spid="7"/></p:tgtEl></p:cBhvr></p:set></p:childTnLst></p:cTn></p:par>
+      <p:par><p:cTn id="4" nodeType="clickEffect" presetClass="entr"><p:childTnLst><p:set><p:cBhvr><p:tgtEl><p:spTgt spid="4"/></p:tgtEl></p:cBhvr></p:set></p:childTnLst></p:cTn></p:par>
+    </p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst>
+  </p:timing>
+</p:sld>`,
+    );
+
+    const pptxBuf = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+    const bySlide = await extractPptxSlideElements(pptxBuf);
+    const boxes = bySlide.get(1) ?? [];
+    expect(boxes).toHaveLength(3);
+
+    const titleBox = boxes.find((b) => b.elementId === "sld:256/sp:2");
+    expect(titleBox).toMatchObject({ elementName: "Title 1", blockId: "s:1:sh:0:p:0", elementKind: "shape" });
+    expect(titleBox?.timingStep).toBeUndefined();
+
+    const cardBox = boxes.find((b) => b.elementId === "sld:256/sp:4");
+    expect(cardBox).toMatchObject({
+      elementName: "Bellman Card",
+      blockId: "s:1:sh:1:p:0",
+      timingStep: 2,
+      timingEffect: "entrance",
+    });
+    expect(cardBox!.x).toBeCloseTo(0.5, 4);
+    expect(cardBox!.y).toBeCloseTo(0.5, 4);
+    expect(cardBox!.w).toBeCloseTo(0.4, 4);
+    expect(cardBox!.h).toBeCloseTo(0.3, 4);
+
+    const picBox = boxes.find((b) => b.elementId === "sld:256/sp:7");
+    expect(picBox).toMatchObject({
+      elementName: "Architecture Diagram",
+      elementKind: "picture",
+      blockId: null,
+      timingStep: 1,
+      timingEffect: "entrance",
+    });
+
+    // Tight marquee over grouped card -> binds directly as "element" with timingStep=2
+    const cardMatch = matchRegionToNativeElements(boxes, { x: 0.51, y: 0.51, w: 0.38, h: 0.28 });
+    expect(cardMatch).toMatchObject({
+      coordSpace: "element",
+      anchorSelector: "sld:256/sp:4",
+      timingStep: 2,
+      blockId: "s:1:sh:1:p:0",
+    });
+
+    // Sub-region marquee inside non-text picture -> binds as "element_box" with relative coords inside picture
+    const picMatch = matchRegionToNativeElements(boxes, { x: 0.15, y: 0.55, w: 0.2, h: 0.2 });
+    expect(picMatch.coordSpace).toBe("element_box");
+    expect(picMatch.anchorSelector).toBe("sld:256/sp:7");
+    expect(picMatch.timingStep).toBe(1);
+    expect(picMatch.normRect?.x).toBeCloseTo(0.25, 4);
+    expect(picMatch.normRect?.y).toBeCloseTo(0.25, 4);
+    expect(picMatch.normRect?.w).toBeCloseTo(0.5, 4);
+    expect(picMatch.normRect?.h).toBeCloseTo(0.5, 4);
+
+    // Dynamic projection follows the shape after it moves on the slide
+    const movedBoxes = boxes.map((b) => (b.elementId === "sld:256/sp:4" ? { ...b, x: 0.12, y: 0.22 } : b));
+    const projected = projectAnnotationOnPage(
+      { x: 0, y: 0, w: 1, h: 1, coordSpace: "element", anchorSelector: "sld:256/sp:4" },
+      movedBoxes,
+    );
+    expect(projected.x).toBeCloseTo(0.12, 4);
+    expect(projected.y).toBeCloseTo(0.22, 4);
+    expect(projected.w).toBeCloseTo(0.4, 4);
+    expect(projected.h).toBeCloseTo(0.3, 4);
+
+    // Targeted AI prompt carries unique slide element ID + timing step
+    const zhPrompt = buildTargetedEditPrompt({
+      relPath: "slides/demo.pptx",
+      blockId: "s:1:sh:1:p:0",
+      page: 1,
+      x: 0,
+      y: 0,
+      w: 1,
+      h: 1,
+      anchorSelector: "sld:256/sp:4",
+      timingStep: 2,
+      paragraphText: "核心结论卡片",
+      instruction: "把结论字号调大",
+      locale: "zh-CN",
+    });
+    expect(zhPrompt).toContain("sld:256/sp:4");
+    expect(zhPrompt).toContain("动画第 2 步");
+  });
 });

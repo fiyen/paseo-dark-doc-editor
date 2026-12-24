@@ -155,7 +155,9 @@ export const annotationSchema = z.object({
   htmlPageSig: z.string().max(260).optional(),
   coordSpace: z.enum(["viewport", "stage", "element", "element_box"]).optional(),
   anchorSelector: z.string().max(400).optional(),
+  anchorTargets: z.array(z.string().max(400)).max(8).optional(),
   anchorText: z.string().max(200).optional(),
+  timingStep: z.number().int().min(0).optional(),
   scrollRatio: z.number().min(0).max(1).optional(),
   blockId: z.string().nullable(),
   quote: z.string(),
@@ -206,6 +208,11 @@ export const pageBoxSchema = z.object({
   h: z.number(),
   text: z.string(),
   blockId: z.string().nullable(),
+  elementId: z.string().max(240).optional(),
+  elementName: z.string().max(200).optional(),
+  elementKind: z.enum(["shape", "picture", "table", "chart", "group"]).optional(),
+  timingStep: z.number().int().min(0).optional(),
+  timingEffect: z.enum(["entrance", "emphasis", "exit", "path"]).optional(),
 });
 export type PageBox = z.infer<typeof pageBoxSchema>;
 
@@ -321,4 +328,168 @@ export function stripAiCommentPrefix(text: string): string {
   const trimmed = text.trim();
   const stripped = trimmed.replace(/^[＠@]ai(?:[\s:：,，;；\-—]+)?/i, "").trim();
   return stripped || trimmed;
+}
+
+export interface NativeElementRegionMatch {
+  primary: PageBox | null;
+  coordSpace: "element" | "element_box" | "viewport";
+  anchorSelector?: string;
+  anchorTargets?: string[];
+  anchorText?: string;
+  timingStep?: number;
+  blockId: string | null;
+  normRect: { x: number; y: number; w: number; h: number } | null;
+  selectorHint?: string;
+}
+
+function clampUnit(v: number): number {
+  return Math.max(0, Math.min(1, v));
+}
+
+/**
+ * Match a normalized page marquee box against native document element boxes (e.g. PPTX OOXML shapes/pictures/tables).
+ * Produces scale- and edit-resilient element anchors (`sld:<slideId>/sp:<shapeId>`) plus relative sub-box coordinates.
+ */
+export function matchRegionToNativeElements(
+  boxes: readonly PageBox[],
+  rect: { x: number; y: number; w: number; h: number },
+): NativeElementRegionMatch {
+  const nativeBoxes = boxes.filter((b) => Boolean(b.elementId) && b.w > 0.005 && b.h > 0.005);
+  if (nativeBoxes.length === 0) {
+    return { primary: null, coordSpace: "viewport", blockId: null, normRect: null };
+  }
+  const rx1 = rect.x;
+  const ry1 = rect.y;
+  const rx2 = rect.x + rect.w;
+  const ry2 = rect.y + rect.h;
+  const boxArea = Math.max(1e-6, rect.w * rect.h);
+
+  let best: PageBox | null = null;
+  let bestScore = 0;
+  let bestIou = 0;
+  let bestBoxCov = 0;
+  let bestElCov = 0;
+  const contained: Array<{ box: PageBox; elCov: number; area: number }> = [];
+
+  for (const b of nativeBoxes) {
+    const ix = Math.min(b.x + b.w, rx2) - Math.max(b.x, rx1);
+    const iy = Math.min(b.y + b.h, ry2) - Math.max(b.y, ry1);
+    if (ix <= 0.002 || iy <= 0.002) continue;
+    const inter = ix * iy;
+    const elArea = Math.max(1e-6, b.w * b.h);
+    const boxCov = inter / boxArea;
+    const elCov = inter / elArea;
+    const iou = inter / Math.max(1e-6, elArea + boxArea - inter);
+    if (elCov >= 0.55) contained.push({ box: b, elCov, area: elArea });
+
+    // Prefer specific non-full-slide shapes over background rectangles
+    const isFullBg = b.w > 0.92 && b.h > 0.92;
+    const kindBonus = b.elementKind === "picture" || b.elementKind === "table" || b.elementKind === "chart" ? 1.12 : 1;
+    const score = iou * kindBonus * (isFullBg ? 0.35 : 1);
+    if (score > bestScore) {
+      bestScore = score;
+      best = b;
+      bestIou = iou;
+      bestBoxCov = boxCov;
+      bestElCov = elCov;
+    }
+  }
+
+  const targetIds: string[] = [];
+  for (const c of contained.sort((a, b) => a.area - b.area)) {
+    const id = c.box.elementId!;
+    if (!targetIds.includes(id)) targetIds.push(id);
+    if (targetIds.length >= 6) break;
+  }
+
+  if (!best || (bestIou < 0.15 && bestBoxCov < 0.45 && targetIds.length === 0)) {
+    return { primary: null, coordSpace: "viewport", blockId: null, normRect: null };
+  }
+
+  const hintParts: string[] = [];
+  if (best.elementId) hintParts.push(best.elementId);
+  if (best.elementName) hintParts.push(best.elementName);
+  if (typeof best.timingStep === "number" && best.timingStep > 0) {
+    hintParts.push(`step:${best.timingStep}${best.timingEffect ? `/${best.timingEffect}` : ""}`);
+  }
+  const selectorHint = hintParts.join(" · ");
+  const anchorText = (best.text || best.elementName || "").replace(/\s+/g, " ").trim().slice(0, 180) || undefined;
+
+  // Tight match to a single native element -> bind directly to the element
+  if (bestIou >= 0.45 && bestBoxCov >= 0.65 && bestElCov >= 0.65) {
+    return {
+      primary: best,
+      coordSpace: "element",
+      anchorSelector: best.elementId,
+      ...(targetIds.length > 1 ? { anchorTargets: targetIds } : {}),
+      anchorText,
+      timingStep: best.timingStep,
+      blockId: best.blockId,
+      normRect: { x: 0, y: 0, w: 1, h: 1 },
+      selectorHint,
+    };
+  }
+
+  // Sub-box inside a larger native element (e.g. part of a table, chart, picture, or card)
+  if (bestBoxCov >= 0.65) {
+    const ex = clampUnit((rx1 - best.x) / best.w);
+    const ey = clampUnit((ry1 - best.y) / best.h);
+    const ex2 = clampUnit((Math.min(best.x + best.w, rx2) - best.x) / best.w);
+    const ey2 = clampUnit((Math.min(best.y + best.h, ry2) - best.y) / best.h);
+    const ew = clampUnit(ex2 - ex);
+    const eh = clampUnit(ey2 - ey);
+    return {
+      primary: best,
+      coordSpace: "element_box",
+      anchorSelector: best.elementId,
+      ...(targetIds.length > 1 ? { anchorTargets: targetIds } : {}),
+      anchorText,
+      timingStep: best.timingStep,
+      blockId: best.blockId,
+      normRect: { x: ex, y: ey, w: Math.max(0.02, ew), h: Math.max(0.02, eh) },
+      selectorHint,
+    };
+  }
+
+  // Cross-element marquee: keep page coordinates while binding all hit native elements
+  return {
+    primary: best,
+    coordSpace: "viewport",
+    anchorSelector: best.elementId,
+    ...(targetIds.length > 0 ? { anchorTargets: targetIds } : {}),
+    anchorText,
+    timingStep: best.timingStep,
+    blockId: best.blockId,
+    normRect: null,
+    selectorHint,
+  };
+}
+
+/**
+ * Project a saved annotation onto live page coordinates, dynamically following its bound native element
+ * (e.g. PPTX shape) when `coordSpace` is `"element"` or `"element_box"`.
+ */
+export function projectAnnotationOnPage(
+  ann: Pick<Annotation, "x" | "y" | "w" | "h" | "coordSpace" | "anchorSelector">,
+  boxes: readonly PageBox[],
+): { x: number; y: number; w?: number; h?: number } {
+  if ((ann.coordSpace === "element" || ann.coordSpace === "element_box") && ann.anchorSelector) {
+    const matched = boxes.find((b) => b.elementId === ann.anchorSelector);
+    if (matched && matched.w > 0.005 && matched.h > 0.005) {
+      if (ann.coordSpace === "element") {
+        return { x: matched.x, y: matched.y, w: matched.w, h: matched.h };
+      }
+      const mx = clampUnit(ann.x);
+      const my = clampUnit(ann.y);
+      const mw = clampUnit(Math.min(ann.w ?? 1, 1 - mx));
+      const mh = clampUnit(Math.min(ann.h ?? 1, 1 - my));
+      return {
+        x: matched.x + mx * matched.w,
+        y: matched.y + my * matched.h,
+        w: mw > 0.005 ? mw * matched.w : matched.w,
+        h: mh > 0.005 ? mh * matched.h : matched.h,
+      };
+    }
+  }
+  return { x: ann.x, y: ann.y, w: ann.w, h: ann.h };
 }

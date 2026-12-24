@@ -62,12 +62,18 @@ export function buildAgentFeedbackPrompt(input: FeedbackPromptInput): string {
         const loc = [
           `#${ann.number}`,
           !isImage ? `Page ${ann.page}` : null,
+          ann.htmlHash ? `route \`${ann.htmlHash}\`` : null,
+          ann.anchorSelector ? `element \`${compact(ann.anchorSelector, 120)}\`` : null,
+          typeof ann.timingStep === "number" && ann.timingStep > 0 ? `animation step ${ann.timingStep}` : null,
           ann.blockId ? `blockId \`${ann.blockId}\`` : null,
-          isImage || !ann.blockId ? formatAnnotationCoords(ann, false) : null,
+          isImage || (!ann.blockId && !ann.anchorSelector) ? formatAnnotationCoords(ann, false) : null,
         ]
           .filter(Boolean)
           .join(" · ");
         const lines = [`- **${loc}**`];
+        if (ann.anchorTargets && ann.anchorTargets.length > 1) {
+          lines.push(`  - Bound elements: \`${ann.anchorTargets.join("`, `")}\``);
+        }
         if (ann.quote.trim()) {
           lines.push(`  - Quoted text: "${compact(ann.quote, 200)}"`);
         }
@@ -149,12 +155,18 @@ export function buildAgentFeedbackPrompt(input: FeedbackPromptInput): string {
       const loc = [
         `#${ann.number}`,
         !isImage ? `第 ${ann.page} 页` : null,
+        ann.htmlHash ? `路由 \`${ann.htmlHash}\`` : null,
+        ann.anchorSelector ? `绑定元素 \`${compact(ann.anchorSelector, 120)}\`` : null,
+        typeof ann.timingStep === "number" && ann.timingStep > 0 ? `动画第 ${ann.timingStep} 步` : null,
         ann.blockId ? `位置 \`${ann.blockId}\`` : null,
-        isImage || !ann.blockId ? formatAnnotationCoords(ann, true) : null,
+        isImage || (!ann.blockId && !ann.anchorSelector) ? formatAnnotationCoords(ann, true) : null,
       ]
         .filter(Boolean)
         .join(" · ");
       const lines = [`- **${loc}**`];
+      if (ann.anchorTargets && ann.anchorTargets.length > 1) {
+        lines.push(`  - 关联元素组：\`${ann.anchorTargets.join("`, `")}\``);
+      }
       if (ann.quote.trim()) {
         lines.push(`  - 对应原文：「${compact(ann.quote, 200)}」`);
       }
@@ -232,6 +244,11 @@ export interface TargetedEditPromptInput {
   w?: number | null;
   h?: number | null;
   selectorHint?: string | null;
+  anchorSelector?: string | null;
+  anchorTargets?: readonly string[] | null;
+  anchorText?: string | null;
+  htmlHash?: string | null;
+  timingStep?: number | null;
   selectedText?: string | null;
   paragraphText: string;
   prevText?: string | null;
@@ -277,18 +294,39 @@ export function buildTargetedEditPrompt(input: TargetedEditPromptInput): string 
     const coords = formatBoxCoordsLine(input, zh);
     const locParts = [
       !isImage && input.page ? (zh ? `第 ${input.page} 页` : `Page ${input.page}`) : null,
+      input.htmlHash ? (zh ? `路由 \`${input.htmlHash}\`` : `Route \`${input.htmlHash}\``) : null,
       input.blockId ? `blockId: \`${input.blockId}\`` : null,
+      typeof input.timingStep === "number" && input.timingStep > 0
+        ? zh
+          ? `动画第 ${input.timingStep} 步`
+          : `Animation step ${input.timingStep}`
+        : null,
       coords,
     ].filter(Boolean);
     const targetLines: string[] = [];
     if (locParts.length > 0) {
       targetLines.push(zh ? `- 位置：${locParts.join(" · ")}` : `- Location: ${locParts.join(" · ")}`);
     }
-    if (input.selectorHint?.trim()) {
+    if (input.anchorSelector?.trim()) {
+      const isSlideEl = input.anchorSelector.startsWith("sld:");
       targetLines.push(
         zh
-          ? `- 框内 DOM 元素参考：\`${compact(input.selectorHint, 220)}\``
-          : `- Boxed DOM elements: \`${compact(input.selectorHint, 220)}\``,
+          ? `- 唯一绑定${isSlideEl ? "幻灯片元素" : " DOM 元素"}：\`${compact(input.anchorSelector, 220)}\``
+          : `- Bound ${isSlideEl ? "slide element" : "DOM element"}: \`${compact(input.anchorSelector, 220)}\``,
+      );
+    }
+    if (input.anchorTargets && input.anchorTargets.length > 1) {
+      targetLines.push(
+        zh
+          ? `- 框内关联元素组：\`${input.anchorTargets.join("`, `")}\``
+          : `- Bound element group: \`${input.anchorTargets.join("`, `")}\``,
+      );
+    }
+    if (input.selectorHint?.trim() && input.selectorHint.trim() !== input.anchorSelector?.trim()) {
+      targetLines.push(
+        zh
+          ? `- 框内元素参考：\`${compact(input.selectorHint, 220)}\``
+          : `- Boxed elements: \`${compact(input.selectorHint, 220)}\``,
       );
     }
     const cleanSel = (input.selectedText || input.paragraphText || "").trim();
@@ -474,7 +512,9 @@ export function buildTargetedAskPrompt(input: TargetedEditPromptInput): string {
 
     const locParts = [
       !isImage && input.page ? `Page ${input.page}` : null,
+      input.htmlHash ? `Route \`${input.htmlHash}\`` : null,
       input.blockId ? `blockId: \`${input.blockId}\`` : null,
+      typeof input.timingStep === "number" && input.timingStep > 0 ? `Animation step ${input.timingStep}` : null,
       coords,
       input.blockKindLabel ? `Type: ${input.blockKindLabel}` : null,
       input.sectionHeading ? `Section: ${compact(input.sectionHeading, 80)}` : null,
@@ -482,8 +522,17 @@ export function buildTargetedAskPrompt(input: TargetedEditPromptInput): string {
 
     const targetLines: string[] = [];
     if (locParts.length > 0) targetLines.push(`- Location: ${locParts.join(" · ")}`);
-    if (input.selectorHint?.trim()) {
-      targetLines.push(`- Boxed DOM elements: \`${compact(input.selectorHint, 220)}\``);
+    if (input.anchorSelector?.trim()) {
+      const isSlideEl = input.anchorSelector.startsWith("sld:");
+      targetLines.push(
+        `- Bound ${isSlideEl ? "slide element" : "DOM element"}: \`${compact(input.anchorSelector, 220)}\``,
+      );
+    }
+    if (input.anchorTargets && input.anchorTargets.length > 1) {
+      targetLines.push(`- Bound element group: \`${input.anchorTargets.join("`, `")}\``);
+    }
+    if (input.selectorHint?.trim() && input.selectorHint.trim() !== input.anchorSelector?.trim()) {
+      targetLines.push(`- Boxed elements: \`${compact(input.selectorHint, 220)}\``);
     }
     const cleanSel = input.selectedText?.trim() ?? "";
     const cleanPara = input.paragraphText.trim();
@@ -518,7 +567,9 @@ export function buildTargetedAskPrompt(input: TargetedEditPromptInput): string {
 
   const locParts = [
     !isImage && input.page ? `第 ${input.page} 页` : null,
+    input.htmlHash ? `路由 \`${input.htmlHash}\`` : null,
     input.blockId ? `blockId: \`${input.blockId}\`` : null,
+    typeof input.timingStep === "number" && input.timingStep > 0 ? `动画第 ${input.timingStep} 步` : null,
     coords,
     input.blockKindLabel ? `类型：${input.blockKindLabel}` : null,
     input.sectionHeading ? `所属章节：${compact(input.sectionHeading, 80)}` : null,
@@ -528,8 +579,15 @@ export function buildTargetedAskPrompt(input: TargetedEditPromptInput): string {
   if (locParts.length > 0) {
     targetLines.push(`- 定位：${locParts.join(" · ")}`);
   }
-  if (input.selectorHint?.trim()) {
-    targetLines.push(`- 框内 DOM 元素参考：\`${compact(input.selectorHint, 220)}\``);
+  if (input.anchorSelector?.trim()) {
+    const isSlideEl = input.anchorSelector.startsWith("sld:");
+    targetLines.push(`- 唯一绑定${isSlideEl ? "幻灯片元素" : " DOM 元素"}：\`${compact(input.anchorSelector, 220)}\``);
+  }
+  if (input.anchorTargets && input.anchorTargets.length > 1) {
+    targetLines.push(`- 框内关联元素组：\`${input.anchorTargets.join("`, `")}\``);
+  }
+  if (input.selectorHint?.trim() && input.selectorHint.trim() !== input.anchorSelector?.trim()) {
+    targetLines.push(`- 框内元素参考：\`${compact(input.selectorHint, 220)}\``);
   }
   const cleanSel = input.selectedText?.trim() ?? "";
   const cleanPara = input.paragraphText.trim();

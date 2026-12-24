@@ -152,7 +152,9 @@ export async function addAnnotation(
     htmlPageSig?: string;
     coordSpace?: "viewport" | "stage" | "element" | "element_box";
     anchorSelector?: string;
+    anchorTargets?: string[];
     anchorText?: string;
+    timingStep?: number;
     scrollRatio?: number;
     blockId: string | null;
     quote: string;
@@ -165,6 +167,9 @@ export async function addAnnotation(
 ): Promise<Annotation> {
   const state = await readDocState(root, relPath);
   const status: AnnotationStatus = input.status ?? "open";
+  const cleanTargets = Array.isArray(input.anchorTargets)
+    ? input.anchorTargets.map((s) => s.trim().slice(0, 400)).filter(Boolean).slice(0, 8)
+    : [];
   const annotation: Annotation = {
     id: randomUUID(),
     number: state.nextNumber,
@@ -178,7 +183,11 @@ export async function addAnnotation(
     ...(input.htmlPageSig ? { htmlPageSig: input.htmlPageSig.slice(0, 260) } : {}),
     ...(input.coordSpace ? { coordSpace: input.coordSpace } : {}),
     ...(input.anchorSelector ? { anchorSelector: input.anchorSelector.slice(0, 400) } : {}),
+    ...(cleanTargets.length > 0 ? { anchorTargets: cleanTargets } : {}),
     ...(input.anchorText ? { anchorText: input.anchorText.slice(0, 200) } : {}),
+    ...(typeof input.timingStep === "number" && Number.isFinite(input.timingStep) && input.timingStep >= 0
+      ? { timingStep: Math.round(input.timingStep) }
+      : {}),
     ...(typeof input.scrollRatio === "number" && Number.isFinite(input.scrollRatio)
       ? { scrollRatio: Math.max(0, Math.min(1, input.scrollRatio)) }
       : {}),

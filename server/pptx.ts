@@ -1,6 +1,6 @@
 import path from "node:path";
 import JSZip from "jszip";
-import type { DocBlock, NativeComment } from "../shared/types";
+import type { DocBlock, NativeComment, PageBox } from "../shared/types";
 import {
   type BlockPatch,
   type ParsedDocx,
@@ -512,4 +512,342 @@ export async function patchPptxBuffer(
 
   const out = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
   return { buffer: out, applied };
+}
+
+interface SlideTimingInfo {
+  timingStep: number;
+  timingEffect?: "entrance" | "emphasis" | "exit" | "path";
+}
+
+interface GroupTransform {
+  offX: number;
+  offY: number;
+  extCx: number;
+  extCy: number;
+  chOffX: number;
+  chOffY: number;
+  chExtCx: number;
+  chExtCy: number;
+}
+
+function parseXfrmRect(
+  xml: string,
+): { offX: number; offY: number; extCx: number; extCy: number; chOffX?: number; chOffY?: number; chExtCx?: number; chExtCy?: number } | null {
+  const xfrmMatch = /<(?:a|p):xfrm\b[^>]*>([\s\S]*?)<\/(?:a|p):xfrm>/.exec(xml);
+  if (!xfrmMatch) return null;
+  const body = xfrmMatch[1] ?? "";
+  const offM = /<a:off\b[^>]*\/?>/.exec(body);
+  const extM = /<a:ext\b[^>]*\/?>/.exec(body);
+  if (!offM || !extM) return null;
+  const offX = Number(getAttr(offM[0], "x"));
+  const offY = Number(getAttr(offM[0], "y"));
+  const extCx = Number(getAttr(extM[0], "cx"));
+  const extCy = Number(getAttr(extM[0], "cy"));
+  if (!Number.isFinite(offX) || !Number.isFinite(offY) || !Number.isFinite(extCx) || !Number.isFinite(extCy) || extCx <= 0 || extCy <= 0) {
+    return null;
+  }
+  const chOffM = /<a:chOff\b[^>]*\/?>/.exec(body);
+  const chExtM = /<a:chExt\b[^>]*\/?>/.exec(body);
+  if (chOffM && chExtM) {
+    const chOffX = Number(getAttr(chOffM[0], "x"));
+    const chOffY = Number(getAttr(chOffM[0], "y"));
+    const chExtCx = Number(getAttr(chExtM[0], "cx"));
+    const chExtCy = Number(getAttr(chExtM[0], "cy"));
+    if (Number.isFinite(chOffX) && Number.isFinite(chOffY) && Number.isFinite(chExtCx) && Number.isFinite(chExtCy) && chExtCx > 0 && chExtCy > 0) {
+      return { offX, offY, extCx, extCy, chOffX, chOffY, chExtCx, chExtCy };
+    }
+  }
+  return { offX, offY, extCx, extCy };
+}
+
+function mapEmuRectToSlide(
+  offX: number,
+  offY: number,
+  extCx: number,
+  extCy: number,
+  groupStack: readonly GroupTransform[],
+  slideCx: number,
+  slideCy: number,
+): { x: number; y: number; w: number; h: number } | null {
+  let x = offX;
+  let y = offY;
+  let w = extCx;
+  let h = extCy;
+  for (let i = groupStack.length - 1; i >= 0; i--) {
+    const g = groupStack[i]!;
+    const sx = g.extCx / g.chExtCx;
+    const sy = g.extCy / g.chExtCy;
+    x = g.offX + (x - g.chOffX) * sx;
+    y = g.offY + (y - g.chOffY) * sy;
+    w = w * sx;
+    h = h * sy;
+  }
+  const nx1 = Math.max(0, Math.min(1, x / slideCx));
+  const ny1 = Math.max(0, Math.min(1, y / slideCy));
+  const nx2 = Math.max(0, Math.min(1, (x + w) / slideCx));
+  const ny2 = Math.max(0, Math.min(1, (y + h) / slideCy));
+  const nw = nx2 - nx1;
+  const nh = ny2 - ny1;
+  if (nw < 0.008 || nh < 0.008) return null;
+  return { x: nx1, y: ny1, w: nw, h: nh };
+}
+
+function mapPresetClass(raw: string): SlideTimingInfo["timingEffect"] {
+  const low = raw.toLowerCase();
+  if (low === "entr") return "entrance";
+  if (low === "emph") return "emphasis";
+  if (low === "exit") return "exit";
+  if (low === "path") return "path";
+  return undefined;
+}
+
+/**
+ * Parse standard OOXML `<p:timing>` click sequences and map each target `<p:spTgt spid="..."/>`
+ * to its 1-based animation click step and effect class (`entrance` / `emphasis` / `exit` / `path`).
+ */
+export function parseSlideTimingMap(slideXml: string): Map<string, SlideTimingInfo> {
+  const map = new Map<string, SlideTimingInfo>();
+  const timingMatch = /<p:timing\b[^>]*>([\s\S]*?)<\/p:timing>/.exec(slideXml);
+  if (!timingMatch) return map;
+  const body = timingMatch[1] ?? "";
+  const tokenRe = /<p:cTn\b[^>]*>|<\/p:cTn>|<p:spTgt\b[^>]*\/?>/g;
+  const effectStack: Array<SlideTimingInfo["timingEffect"]> = [];
+  let clickStep = 0;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(body)) !== null) {
+    const tok = m[0];
+    if (tok === "</p:cTn>") {
+      effectStack.pop();
+      continue;
+    }
+    if (tok.startsWith("<p:cTn")) {
+      const nodeType = getAttr(tok, "nodeType");
+      if (nodeType === "clickEffect") clickStep += 1;
+      const ownEff = mapPresetClass(getAttr(tok, "presetClass"));
+      const inherited = ownEff ?? effectStack[effectStack.length - 1];
+      if (!tok.endsWith("/>")) {
+        effectStack.push(inherited);
+      }
+      continue;
+    }
+    if (tok.startsWith("<p:spTgt")) {
+      const spid = getAttr(tok, "spid").trim();
+      if (!spid || map.has(spid)) continue;
+      const eff = effectStack[effectStack.length - 1];
+      map.set(spid, {
+        timingStep: Math.max(1, clickStep),
+        ...(eff ? { timingEffect: eff } : {}),
+      });
+    }
+  }
+  return map;
+}
+
+/**
+ * Extract native OOXML visual element boxes (shapes, text boxes, pictures, tables, charts, grouped shapes)
+ * with permanent `sld:<slideId>/sp:<shapeId>` identity, normalized slide geometry, linked `blockId`,
+ * and `<p:timing>` animation click step.
+ */
+export async function extractPptxSlideElements(buffer: Buffer): Promise<Map<number, PageBox[]>> {
+  const zip = await JSZip.loadAsync(buffer);
+  const presXml = (await zip.file("ppt/presentation.xml")?.async("string")) ?? null;
+  const presRelsXml = (await zip.file("ppt/_rels/presentation.xml.rels")?.async("string")) ?? null;
+
+  // Slide size in EMU (default standard widescreen 16:9 if omitted)
+  let slideCx = 12_192_000;
+  let slideCy = 6_858_000;
+  if (presXml) {
+    const szMatch = /<p:sldSz\b[^>]*\/?>/.exec(presXml);
+    if (szMatch) {
+      const cx = Number(getAttr(szMatch[0], "cx"));
+      const cy = Number(getAttr(szMatch[0], "cy"));
+      if (Number.isFinite(cx) && cx > 0 && Number.isFinite(cy) && cy > 0) {
+        slideCx = cx;
+        slideCy = cy;
+      }
+    }
+  }
+
+  const orderedSlides: Array<{ slidePath: string; slideId: string }> = [];
+  if (presXml && presRelsXml) {
+    const rels = parseRelsXml(presRelsXml, "ppt");
+    const byId = new Map(rels.map((r) => [r.id, r.target]));
+    const sldIdRe = /<p:sldId\b[^>]*\/?>/g;
+    let m: RegExpExecArray | null;
+    while ((m = sldIdRe.exec(presXml)) !== null) {
+      const rId = getAttr(m[0], "r:id");
+      const sldId = getAttr(m[0], "id") || String(orderedSlides.length + 1);
+      const target = rId ? byId.get(rId) : undefined;
+      if (target && zip.file(target)) {
+        orderedSlides.push({ slidePath: target, slideId: sldId });
+      }
+    }
+  }
+  if (orderedSlides.length === 0) {
+    const fallbackPaths = await resolveOrderedSlidePaths(zip);
+    fallbackPaths.forEach((p, idx) => orderedSlides.push({ slidePath: p, slideId: String(idx + 1) }));
+  }
+
+  const result = new Map<number, PageBox[]>();
+
+  for (let idx = 0; idx < orderedSlides.length; idx++) {
+    const slideNumber = idx + 1;
+    const { slidePath, slideId } = orderedSlides[idx]!;
+    const slideXml = await zip.file(slidePath)?.async("string");
+    if (!slideXml) continue;
+
+    const spTreeMatch = /<p:spTree\b[^>]*>/.exec(slideXml);
+    const spTreeClose = slideXml.lastIndexOf("</p:spTree>");
+    if (!spTreeMatch || spTreeClose < 0) continue;
+
+    const timingMap = parseSlideTimingMap(slideXml);
+    const boxes: PageBox[] = [];
+    let shapeIdx = 0;
+    let tableIdx = 0;
+
+    const walk = (start: number, end: number, groupStack: GroupTransform[]) => {
+      const children = findTopLevelElements(slideXml, start, end, ["p:sp", "p:pic", "p:grpSp", "p:graphicFrame"]);
+      for (const node of children) {
+        if (node.tag === "p:grpSp") {
+          const [gStart, gEnd] = innerBounds(slideXml, node.start, node.end);
+          const grpPrs = findTopLevelElements(slideXml, gStart, gEnd, ["p:grpSpPr"]);
+          let pushed = false;
+          if (grpPrs.length > 0) {
+            const grpPrXml = slideXml.slice(grpPrs[0]!.start, grpPrs[0]!.end);
+            const xf = parseXfrmRect(grpPrXml);
+            if (xf && xf.chOffX !== undefined && xf.chOffY !== undefined && xf.chExtCx && xf.chExtCy) {
+              groupStack.push({
+                offX: xf.offX,
+                offY: xf.offY,
+                extCx: xf.extCx,
+                extCy: xf.extCy,
+                chOffX: xf.chOffX,
+                chOffY: xf.chOffY,
+                chExtCx: xf.chExtCx,
+                chExtCy: xf.chExtCy,
+              });
+              pushed = true;
+            }
+          }
+          walk(gStart, gEnd, groupStack);
+          if (pushed) groupStack.pop();
+          continue;
+        }
+
+        const nodeXml = slideXml.slice(node.start, node.end);
+        const cNvPrM = /<p:cNvPr\b[^>]*\/?>/.exec(nodeXml);
+        const spid = cNvPrM ? getAttr(cNvPrM[0], "id").trim() : "";
+        const spName = cNvPrM ? decodeXml(getAttr(cNvPrM[0], "name")).trim() : "";
+
+        if (node.tag === "p:sp") {
+          const [spInnerStart, spInnerEnd] = innerBounds(slideXml, node.start, node.end);
+          const txBodies = findTopLevelElements(slideXml, spInnerStart, spInnerEnd, ["p:txBody"]);
+          let primaryBlockId: string | null = null;
+          const textParts: string[] = [];
+          if (txBodies.length > 0) {
+            const curShapeIdx = shapeIdx;
+            shapeIdx += 1;
+            const [tbStart, tbEnd] = innerBounds(slideXml, txBodies[0]!.start, txBodies[0]!.end);
+            const paraNodes = findTopLevelElements(slideXml, tbStart, tbEnd, ["a:p"]);
+            paraNodes.forEach((pn, pIdx) => {
+              const pXml = slideXml.slice(pn.start, pn.end);
+              const txt = extractDrawingParagraphText(pXml).trim();
+              const hasMath = /<a14:m\b|<m:oMath\b|<m:oMathPara\b/.test(pXml);
+              if (!txt && !hasMath) return;
+              if (!primaryBlockId) primaryBlockId = `s:${slideNumber}:sh:${curShapeIdx}:p:${pIdx}`;
+              if (txt) textParts.push(txt);
+            });
+          }
+          const spPrs = findTopLevelElements(slideXml, spInnerStart, spInnerEnd, ["p:spPr"]);
+          const xf = spPrs.length > 0 ? parseXfrmRect(slideXml.slice(spPrs[0]!.start, spPrs[0]!.end)) : null;
+          if (!xf || !spid) continue;
+          const norm = mapEmuRectToSlide(xf.offX, xf.offY, xf.extCx, xf.extCy, groupStack, slideCx, slideCy);
+          if (!norm) continue;
+          const timing = timingMap.get(spid);
+          boxes.push({
+            ...norm,
+            text: textParts.join(" ").slice(0, 260),
+            blockId: primaryBlockId,
+            elementId: `sld:${slideId}/sp:${spid}`,
+            ...(spName ? { elementName: spName.slice(0, 160) } : {}),
+            elementKind: "shape",
+            ...(timing ? { timingStep: timing.timingStep, ...(timing.timingEffect ? { timingEffect: timing.timingEffect } : {}) } : {}),
+          });
+          continue;
+        }
+
+        if (node.tag === "p:pic") {
+          const [picStart, picEnd] = innerBounds(slideXml, node.start, node.end);
+          const spPrs = findTopLevelElements(slideXml, picStart, picEnd, ["p:spPr"]);
+          const xf = spPrs.length > 0 ? parseXfrmRect(slideXml.slice(spPrs[0]!.start, spPrs[0]!.end)) : null;
+          if (!xf || !spid) continue;
+          const norm = mapEmuRectToSlide(xf.offX, xf.offY, xf.extCx, xf.extCy, groupStack, slideCx, slideCy);
+          if (!norm) continue;
+          const timing = timingMap.get(spid);
+          boxes.push({
+            ...norm,
+            text: spName.slice(0, 200),
+            blockId: null,
+            elementId: `sld:${slideId}/sp:${spid}`,
+            ...(spName ? { elementName: spName.slice(0, 160) } : {}),
+            elementKind: "picture",
+            ...(timing ? { timingStep: timing.timingStep, ...(timing.timingEffect ? { timingEffect: timing.timingEffect } : {}) } : {}),
+          });
+          continue;
+        }
+
+        if (node.tag === "p:graphicFrame") {
+          const tblRelIdx = slideXml.indexOf("<a:tbl", node.start);
+          const hasTbl = tblRelIdx >= 0 && tblRelIdx < node.end;
+          let primaryBlockId: string | null = null;
+          const textParts: string[] = [];
+          if (hasTbl) {
+            const tbls = findTopLevelElements(slideXml, tblRelIdx, node.end, ["a:tbl"]);
+            if (tbls.length > 0) {
+              const curTableIdx = tableIdx;
+              tableIdx += 1;
+              const [tblStart, tblEnd] = innerBounds(slideXml, tbls[0]!.start, tbls[0]!.end);
+              const rows = findTopLevelElements(slideXml, tblStart, tblEnd, ["a:tr"]);
+              rows.forEach((row, rIdx) => {
+                const [trStart, trEnd] = innerBounds(slideXml, row.start, row.end);
+                const cells = findTopLevelElements(slideXml, trStart, trEnd, ["a:tc"]);
+                cells.forEach((cell, cIdx) => {
+                  const [tcStart, tcEnd] = innerBounds(slideXml, cell.start, cell.end);
+                  const txBodies = findTopLevelElements(slideXml, tcStart, tcEnd, ["a:txBody"]);
+                  if (txBodies.length === 0) return;
+                  const [tbStart, tbEnd] = innerBounds(slideXml, txBodies[0]!.start, txBodies[0]!.end);
+                  const paraNodes = findTopLevelElements(slideXml, tbStart, tbEnd, ["a:p"]);
+                  paraNodes.forEach((pn, pIdx) => {
+                    if (!primaryBlockId) primaryBlockId = `s:${slideNumber}:t:${curTableIdx}:r${rIdx}:c${cIdx}:p${pIdx}`;
+                    const txt = extractDrawingParagraphText(slideXml.slice(pn.start, pn.end)).trim();
+                    if (txt && textParts.length < 12) textParts.push(txt);
+                  });
+                });
+              });
+            }
+          }
+          const xf = parseXfrmRect(nodeXml);
+          if (!xf || !spid) continue;
+          const norm = mapEmuRectToSlide(xf.offX, xf.offY, xf.extCx, xf.extCy, groupStack, slideCx, slideCy);
+          if (!norm) continue;
+          const isChart = /\/chart\b|<c:chart\b/i.test(nodeXml);
+          const timing = timingMap.get(spid);
+          boxes.push({
+            ...norm,
+            text: (textParts.join(" ") || spName).slice(0, 260),
+            blockId: primaryBlockId,
+            elementId: `sld:${slideId}/sp:${spid}`,
+            ...(spName ? { elementName: spName.slice(0, 160) } : {}),
+            elementKind: hasTbl ? "table" : isChart ? "chart" : "shape",
+            ...(timing ? { timingStep: timing.timingStep, ...(timing.timingEffect ? { timingEffect: timing.timingEffect } : {}) } : {}),
+          });
+        }
+      }
+    };
+
+    walk(spTreeMatch.index + spTreeMatch[0].length, spTreeClose, []);
+    result.set(slideNumber, boxes);
+  }
+
+  return result;
 }

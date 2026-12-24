@@ -8,9 +8,11 @@ import { promisify } from "node:util";
 import { type DocBlock, type PageBox, type RenderedPage, isHtmlExt, isImageExt } from "../shared/types";
 import { readImageDimensions } from "./image-meta";
 import { decodeXml } from "./ooxml";
+import { extractPptxSlideElements } from "./pptx";
 
 const execFileAsync = promisify(execFile);
 
+const RENDER_CACHE_SCHEMA = "v2-native-el";
 const CACHE_BASE = path.join(os.homedir(), ".cache", "dark-doc-editor");
 const inflight = new Map<string, Promise<RenderedCacheResult>>();
 
@@ -203,7 +205,10 @@ export async function renderDocumentPages(
     };
   }
 
-  const key = createHash("sha1").update(`${absPath}|${version}|${dpi}`).digest("hex").slice(0, 20);
+  const key = createHash("sha1")
+    .update(`${RENDER_CACHE_SCHEMA}|${absPath}|${version}|${dpi}`)
+    .digest("hex")
+    .slice(0, 20);
   const existing = inflight.get(key);
   if (existing) return existing;
 
@@ -340,14 +345,57 @@ async function doRender(
       return na - nb;
     });
 
+  let pptxElementsBySlide: Map<number, PageBox[]> | null = null;
+  if (ext === "pptx") {
+    try {
+      pptxElementsBySlide = await extractPptxSlideElements(await readFile(absPath));
+    } catch {
+      pptxElementsBySlide = null;
+    }
+  }
+
   const pages: RenderedPageMeta[] = outFiles.map((file, idx) => {
+    const pageNum = idx + 1;
     const info = parsedPages[idx];
+    const pdfBoxes = info?.boxes ?? [];
+    const nativeBoxes = pptxElementsBySlide?.get(pageNum) ?? [];
+    let mergedBoxes: PageBox[] = pdfBoxes;
+    if (nativeBoxes.length > 0) {
+      // Enrich PDF text boxes with their enclosing OOXML shape identity & animation timing,
+      // and append all native shapes/pictures/tables/charts so non-text visuals are also element-addressable.
+      const enriched = pdfBoxes.map((pb) => {
+        const cx = pb.x + pb.w / 2;
+        const cy = pb.y + pb.h / 2;
+        let container: PageBox | null = null;
+        let containerArea = Number.POSITIVE_INFINITY;
+        for (const nb of nativeBoxes) {
+          if (cx >= nb.x - 0.01 && cx <= nb.x + nb.w + 0.01 && cy >= nb.y - 0.01 && cy <= nb.y + nb.h + 0.01) {
+            const area = nb.w * nb.h;
+            if (area < containerArea) {
+              containerArea = area;
+              container = nb;
+            }
+          }
+        }
+        if (!container) return pb;
+        return {
+          ...pb,
+          blockId: pb.blockId ?? container.blockId,
+          elementId: container.elementId,
+          ...(container.elementName ? { elementName: container.elementName } : {}),
+          ...(container.elementKind ? { elementKind: container.elementKind } : {}),
+          ...(container.timingStep !== undefined ? { timingStep: container.timingStep } : {}),
+          ...(container.timingEffect ? { timingEffect: container.timingEffect } : {}),
+        };
+      });
+      mergedBoxes = [...enriched, ...nativeBoxes];
+    }
     return {
-      page: idx + 1,
+      page: pageNum,
       width: info?.width ?? 595,
       height: info?.height ?? 842,
       pngPath: path.join(outDir, file),
-      boxes: info?.boxes ?? [],
+      boxes: mergedBoxes,
     };
   });
 
