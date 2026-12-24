@@ -1149,26 +1149,63 @@ export function NativeDocEditor({
     }
   }, []);
 
-  const handleLiveHtmlMessage = useCallback((raw: unknown) => {
-    if (!raw || typeof raw !== "object") return;
-    const ev = raw as Record<string, unknown>;
-    if (ev.source !== "dark-doc-editor-mobile-html") return;
-    if (ev.type === "region-info") {
-      const reqId = typeof ev.requestId === "string" ? ev.requestId : "";
-      if (reqId && reqId !== String(liveHtmlReqSeqRef.current)) return;
-      const text = typeof ev.text === "string" ? ev.text.trim() : "";
-      const selectorHint = typeof ev.selectorHint === "string" ? ev.selectorHint.trim() : "";
-      const quote = selectorHint ? (text ? `${text}\n[${selectorHint}]` : `[${selectorHint}]`) : text;
-      setPageSelection((prev) => {
-        if (!prev || !prev.isRegion) return prev;
-        return {
-          ...prev,
-          selectedText: text || prev.selectedText,
-          quote: quote || prev.quote,
-        };
-      });
-    }
-  }, []);
+  const handleLiveHtmlMessage = useCallback(
+    (raw: unknown) => {
+      if (!raw || typeof raw !== "object") return;
+      const ev = raw as Record<string, unknown>;
+      if (ev.source !== "dark-doc-editor-mobile-html") return;
+      if (ev.type === "region-info") {
+        const reqId = typeof ev.requestId === "string" ? ev.requestId : "";
+        if (reqId && reqId !== String(liveHtmlReqSeqRef.current)) return;
+        const text = typeof ev.text === "string" ? ev.text.trim() : "";
+        const selectorHint = typeof ev.selectorHint === "string" ? ev.selectorHint.trim() : "";
+        const quote = selectorHint ? (text ? `${text}\n[${selectorHint}]` : `[${selectorHint}]`) : text;
+        setPageSelection((prev) => {
+          if (!prev || !prev.isRegion) return prev;
+          return {
+            ...prev,
+            selectedText: text || prev.selectedText,
+            quote: quote || prev.quote,
+          };
+        });
+        return;
+      }
+      if (ev.type === "free-selection") {
+        if (boxModeRef.current || hasCropBoxRef.current) return;
+        const selectedText = typeof ev.selectedText === "string" ? ev.selectedText.trim() : "";
+        if (selectedText.length < 2) return;
+        const paragraphText = typeof ev.paragraphText === "string" ? ev.paragraphText.trim() : "";
+        const selectorHint = typeof ev.selectorHint === "string" ? ev.selectorHint.trim() : "";
+        const baseQuote = paragraphText || selectedText;
+        const quote = selectorHint ? `${baseQuote}\n[${selectorHint}]` : baseQuote;
+        const normSel = selectedText.replace(/\s+/g, "").toLowerCase();
+        const matchedBlock =
+          normSel.length >= 4 && detail
+            ? detail.blocks.find((b) => {
+                const nt = b.text.replace(/\s+/g, "").toLowerCase();
+                return nt.length > 0 && (nt.includes(normSel) || normSel.includes(nt));
+              })
+            : undefined;
+        setRecentSentBanner(null);
+        setPageSelection({
+          page: 1,
+          x: 0.5,
+          y: 0.5,
+          blockIds: matchedBlock ? [matchedBlock.id] : [],
+          boxes: [],
+          selectedText,
+          quote,
+          isFree: true,
+          isRegion: false,
+        });
+        return;
+      }
+      if (ev.type === "clear-selection") {
+        setPageSelection((prev) => (prev?.isFree ? null : prev));
+      }
+    },
+    [detail],
+  );
 
   const handleLiveHtmlMessageRef = useRef(handleLiveHtmlMessage);
   handleLiveHtmlMessageRef.current = handleLiveHtmlMessage;
@@ -1353,7 +1390,9 @@ export function NativeDocEditor({
       setBoxMode(false);
       setHasCropBox(false);
       setPageSelection(null);
-      if (canUseHtmlFrame) {
+      if (isLiveHtmlActive) {
+        postToLiveHtml({ type: "clear-selection" });
+      } else if (canUseHtmlFrame) {
         postToPageFrame({ type: "set-box-mode", boxMode: false });
         postToPageFrame({ type: "clear-selection" });
       }
@@ -1544,7 +1583,9 @@ export function NativeDocEditor({
       setPageSelection(null);
       setBoxMode(false);
       setHasCropBox(false);
-      if (canUseHtmlFrame) {
+      if (isLiveHtmlActive) {
+        postToLiveHtml({ type: "clear-selection" });
+      } else if (canUseHtmlFrame) {
         postToPageFrame({ type: "set-box-mode", boxMode: false });
         postToPageFrame({ type: "clear-selection" });
       }
@@ -1712,7 +1753,7 @@ export function NativeDocEditor({
           borderBottomColor: colors.border,
         }}
       >
-        {tab === "pages" && detail && detail.pages.length > 0 ? (
+        {tab === "pages" && detail && (isLiveHtmlActive || detail.pages.length > 0) ? (
           <>
             {/* Always-accessible document/PPT/HTML/image switcher right on the leftmost Doc tab! */}
             {renderDocSwitcherPill(true)}
@@ -2635,7 +2676,9 @@ export function NativeDocEditor({
                         hasCropBoxRef.current = false;
                         setHasCropBox(false);
                       }
-                      if (canUseHtmlFrame) {
+                      if (isLiveHtmlActive) {
+                        postToLiveHtml({ type: "clear-selection" });
+                      } else if (canUseHtmlFrame) {
                         if (wasRegion) postToPageFrame({ type: "set-box-mode", boxMode: false });
                         postToPageFrame({ type: "clear-selection" });
                       }

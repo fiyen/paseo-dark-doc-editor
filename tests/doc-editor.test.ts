@@ -1851,6 +1851,8 @@ describe("Dark Doc Editor core engine", () => {
       expect(res.html).toContain('src="../../../etc/passwd"');
       expect(res.html).toContain('data-dde-shim="1"');
       expect(res.html).toContain('data-dde-mobile-live="1"');
+      expect(res.html).toContain("selectionchange");
+      expect(res.html).toContain("free-selection");
       expect(res.resourceDomains).toContain("https://fonts.googleapis.com/");
       expect(res.resourceDomains).toContain("https://fonts.gstatic.com/");
     } finally {
