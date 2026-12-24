@@ -536,6 +536,8 @@ export const koMessages: Record<MessageKey, string> = {
   "mobile.redrawBoxBtn": "다시 그리기",
   "mobile.longPressDrawHint": "원하는 곳을 길게 눌러 드래그로 영역 지정 · 스와이프 이동",
   "mobile.anchorReadyHint": "시작점 고정 · 드래그하여 선택",
+  "mobile.landscapeBtn": "가로 보기",
+  "mobile.portraitBtn": "세로 보기",
   "mobile.viewChatReplyBtn": "대화 보기 →",
   "mobile.sentStayToast": "\"{{title}}\"에 전송됨",
   "mobile.collapseComposer": "접기",

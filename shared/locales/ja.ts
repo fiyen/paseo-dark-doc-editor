@@ -536,6 +536,8 @@ export const jaMessages: Record<MessageKey, string> = {
   "mobile.redrawBoxBtn": "描き直す",
   "mobile.longPressDrawHint": "長押しで起点を作りドラッグで範囲指定 · スワイプ移動可",
   "mobile.anchorReadyHint": "起点決定 · ドラッグで囲む",
+  "mobile.landscapeBtn": "横画面",
+  "mobile.portraitBtn": "縦画面",
   "mobile.viewChatReplyBtn": "返信を見る →",
   "mobile.sentStayToast": "「{{title}}」に送信しました",
   "mobile.collapseComposer": "閉じる",

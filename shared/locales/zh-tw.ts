@@ -536,6 +536,8 @@ export const zhTwMessages: Record<MessageKey, string> = {
   "mobile.redrawBoxBtn": "重畫",
   "mobile.longPressDrawHint": "長按任意處定起點並拖出選框 · 輕滑移圖 · 雙指縮放",
   "mobile.anchorReadyHint": "起點已定 · 拖動拉框",
+  "mobile.landscapeBtn": "橫屏",
+  "mobile.portraitBtn": "豎屏",
   "mobile.viewChatReplyBtn": "看回覆 →",
   "mobile.sentStayToast": "已發給「{{title}}」",
   "mobile.collapseComposer": "收起輸入",

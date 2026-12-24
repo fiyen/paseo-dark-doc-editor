@@ -534,6 +534,8 @@ export const enMessages = {
   "mobile.redrawBoxBtn": "Redraw",
   "mobile.longPressDrawHint": "Long-press anywhere to start box, drag to size · swipe to pan",
   "mobile.anchorReadyHint": "Start point set · Drag to draw",
+  "mobile.landscapeBtn": "Landscape",
+  "mobile.portraitBtn": "Portrait",
   "mobile.viewChatReplyBtn": "View Chat →",
   "mobile.sentStayToast": "Sent to \"{{title}}\"",
   "mobile.collapseComposer": "Collapse",

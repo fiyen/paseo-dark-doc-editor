@@ -22,6 +22,7 @@ interface NativeCropOverlayProps {
   containerWidth: number;
   containerHeight: number;
   bottomReservedPx?: number;
+  rotated90?: boolean;
   accentColor: string;
   sizeLabel?: string;
   onChange: (next: ViewportCropRect) => void;
@@ -98,6 +99,7 @@ export function NativeCropOverlay({
   containerWidth,
   containerHeight,
   bottomReservedPx = 112,
+  rotated90 = false,
   accentColor,
   sizeLabel,
   onChange,
@@ -110,6 +112,7 @@ export function NativeCropOverlay({
     containerWidth,
     containerHeight,
     bottomReservedPx,
+    rotated90,
     onChange,
     onCommit,
   });
@@ -118,6 +121,7 @@ export function NativeCropOverlay({
     containerWidth,
     containerHeight,
     bottomReservedPx,
+    rotated90,
     onChange,
     onCommit,
   };
@@ -176,10 +180,12 @@ export function NativeCropOverlay({
         const px = Number.isFinite(pt.pageX) ? pt.pageX : evt.nativeEvent.pageX;
         const py = Number.isFinite(pt.pageY) ? pt.pageY : evt.nativeEvent.pageY;
         if (!Number.isFinite(px) || !Number.isFinite(py)) return;
-        const { containerWidth: cw, containerHeight: ch, bottomReservedPx: br } = latestRef.current;
+        const { containerWidth: cw, containerHeight: ch, bottomReservedPx: br, rotated90: rot } = latestRef.current;
         if (cw <= 10 || ch <= 10) return;
-        const dxPx = px - start.pageX;
-        const dyPx = py - start.pageY;
+        const rawDx = px - start.pageX;
+        const rawDy = py - start.pageY;
+        const dxPx = rot ? rawDy : rawDx;
+        const dyPx = rot ? -rawDx : rawDy;
         const minX = Math.min(0.06, EDGE_SAFE_PX / cw);
         const maxRight = Math.max(minX + MIN_W, 1 - minX);
         const minY = Math.min(0.05, EDGE_SAFE_PX / ch);
@@ -538,6 +544,7 @@ export interface NativeDrawOverlayProps {
   containerWidth: number;
   containerHeight: number;
   bottomReservedPx?: number;
+  rotated90?: boolean;
   anchorReadyLabel: string;
   onDrawComplete: (rect: ViewportCropRect) => void;
   onPanStart?: () => void;
@@ -611,6 +618,7 @@ export function NativeDrawOverlay({
   containerWidth,
   containerHeight,
   bottomReservedPx = 14,
+  rotated90 = false,
   anchorReadyLabel,
   onDrawComplete,
   onPanStart,
@@ -627,6 +635,7 @@ export function NativeDrawOverlay({
     containerWidth,
     containerHeight,
     bottomReservedPx,
+    rotated90,
     onDrawComplete,
     onPanStart,
     onPanBy,
@@ -640,6 +649,7 @@ export function NativeDrawOverlay({
     containerWidth,
     containerHeight,
     bottomReservedPx,
+    rotated90,
     onDrawComplete,
     onPanStart,
     onPanBy,
@@ -818,8 +828,14 @@ export function NativeDrawOverlay({
       },
       onResponderMove: (evt: GestureResponderEvent) => {
         const touches = evt.nativeEvent.touches ?? [];
-        const { containerWidth: cw, containerHeight: ch, bottomReservedPx: br, onPanBy: panFn, onPinchMove: pinchMoveFn } =
-          latestRef.current;
+        const {
+          containerWidth: cw,
+          containerHeight: ch,
+          bottomReservedPx: br,
+          rotated90: rot,
+          onPanBy: panFn,
+          onPinchMove: pinchMoveFn,
+        } = latestRef.current;
         if (cw <= 10 || ch <= 10) return;
         if (touches.length >= 2) {
           const curG = gestureRef.current;
@@ -854,8 +870,10 @@ export function NativeDrawOverlay({
           if (moved > MOVE_SLOP_PX) {
             clearTimer();
             const now = Date.now();
-            const dx = -(px - g.lastPageX);
-            const dy = -(py - g.lastPageY);
+            const rawDx = px - g.lastPageX;
+            const rawDy = py - g.lastPageY;
+            const dx = -(rot ? rawDy : rawDx);
+            const dy = -(rot ? -rawDx : rawDy);
             gestureRef.current = {
               kind: "panning",
               lastPageX: px,
@@ -875,8 +893,10 @@ export function NativeDrawOverlay({
         if (g.kind === "panning") {
           const now = Date.now();
           const dt = Math.max(1, now - g.lastMoveAt);
-          const dx = -(px - g.lastPageX);
-          const dy = -(py - g.lastPageY);
+          const rawDx = px - g.lastPageX;
+          const rawDy = py - g.lastPageY;
+          const dx = -(rot ? rawDy : rawDx);
+          const dy = -(rot ? -rawDx : rawDy);
           g.lastPageX = px;
           g.lastPageY = py;
           g.velX = g.velX * 0.45 + (dx / dt) * 0.55;
@@ -897,8 +917,12 @@ export function NativeDrawOverlay({
 
         if (g.kind === "drawing") {
           const maxY = Math.max(EDGE_SAFE_PX + 24, ch - Math.min(br, ch * 0.45));
-          const curX = safeClamp(g.startLocalX + (px - g.startPageX), EDGE_SAFE_PX, cw - EDGE_SAFE_PX);
-          const curY = safeClamp(g.startLocalY + (py - g.startPageY), EDGE_SAFE_PX, maxY);
+          const rawDx = px - g.startPageX;
+          const rawDy = py - g.startPageY;
+          const dxLocal = rot ? rawDy : rawDx;
+          const dyLocal = rot ? -rawDx : rawDy;
+          const curX = safeClamp(g.startLocalX + dxLocal, EDGE_SAFE_PX, cw - EDGE_SAFE_PX);
+          const curY = safeClamp(g.startLocalY + dyLocal, EDGE_SAFE_PX, maxY);
           g.curLocalX = curX;
           g.curLocalY = curY;
           const dragged = Math.hypot(curX - g.startLocalX, curY - g.startLocalY) >= 8;

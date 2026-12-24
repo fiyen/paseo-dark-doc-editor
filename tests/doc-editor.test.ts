@@ -1797,6 +1797,7 @@ describe("Dark Doc Editor core engine", () => {
     expect(cropSrc).not.toContain("HIT_FILL_ACTIVE");
     expect(cropSrc).toContain("export function NativeDrawOverlay");
     expect(cropSrc).toContain("LONG_PRESS_MS");
+    expect(cropSrc).toContain("rotated90");
 
     const webSrc = await readFile(path.join(process.cwd(), "client/web.ts"), "utf8");
     expect(webSrc).toContain("function pruneResolvedVisualMarkers(");
@@ -1806,6 +1807,8 @@ describe("Dark Doc Editor core engine", () => {
 
     expect(nativeSrc).toContain("getHtmlSourceRpc");
     expect(nativeSrc).toContain("dark-doc-mobile-live-html-frame");
+    expect(nativeSrc).toContain("isLandscapeRotated");
+    expect(nativeSrc).toContain('rotate: "90deg"');
   });
 
   it("20. prepareLiveHtmlForFrame bundles local CSS/woff2/JS/images, strips woff/ttf fallbacks, blocks traversal, and extracts CSP domains", async () => {

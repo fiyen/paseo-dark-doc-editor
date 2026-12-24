@@ -182,6 +182,7 @@ export function NativeDocEditor({
   const hasCropBoxRef = useRef(false);
   hasCropBoxRef.current = hasCropBox;
   const [redrawHintVisible, setRedrawHintVisible] = useState(false);
+  const [landscapeMode, setLandscapeMode] = useState(false);
   const [viewportCropRect, setViewportCropRect] = useState<ViewportCropRect>(DEFAULT_VIEWPORT_CROP_RECT);
   const viewportCropRectRef = useRef<ViewportCropRect>(DEFAULT_VIEWPORT_CROP_RECT);
   viewportCropRectRef.current = viewportCropRect;
@@ -534,6 +535,17 @@ export function NativeDocEditor({
     const timer = setTimeout(() => setRedrawHintVisible(false), 3500);
     return () => clearTimeout(timer);
   }, [redrawHintVisible]);
+
+  useEffect(() => {
+    if (tab !== "pages") setLandscapeMode(false);
+  }, [tab]);
+
+  useEffect(() => {
+    // Return to portrait before opening portrait-locked mobile soft keyboard so typing is always upright
+    if (landscapeMode && (inlineDocCompose !== null || draftPin !== null || inlineEditing || quoteTrimOpen)) {
+      setLandscapeMode(false);
+    }
+  }, [landscapeMode, inlineDocCompose, draftPin, inlineEditing, quoteTrimOpen]);
 
   useEffect(() => {
     if (!pageSelection) setInlineDocCompose(null);
@@ -1149,6 +1161,16 @@ export function NativeDocEditor({
     }
   }, []);
 
+  useEffect(() => {
+    if (!isLiveHtmlActive) return;
+    const t1 = setTimeout(() => postToLiveHtml({ type: "trigger-resize" }), 90);
+    const t2 = setTimeout(() => postToLiveHtml({ type: "trigger-resize" }), 280);
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
+  }, [landscapeMode, isLiveHtmlActive, postToLiveHtml]);
+
   const handleLiveHtmlMessage = useCallback(
     (raw: unknown) => {
       if (!raw || typeof raw !== "object") return;
@@ -1725,6 +1747,12 @@ export function NativeDocEditor({
     backgroundColor: accentFill ? colors.accent : active ? colors.surface2 : "transparent",
   });
 
+  const isLandscapeRotated = Boolean(
+    landscapeMode && tab === "pages" && detail && viewerSize.height > viewerSize.width && viewerSize.width > 0,
+  );
+  const activeViewerWidth = isLandscapeRotated ? viewerSize.height : viewerSize.width;
+  const activeViewerHeight = isLandscapeRotated ? viewerSize.width : viewerSize.height;
+
   return (
     <View
       ref={rootRef}
@@ -1740,16 +1768,17 @@ export function NativeDocEditor({
           paddingBottom: Platform.OS === "android" && !(tab === "chat" && !selectedTarget) ? keyboardInset : 0,
         }}
       >
-      {/* Single ultra-compact 44dp contextual top bar (NO duplicate back button or 2-line subtitle!) */}
+      {/* Single ultra-compact 44dp contextual top bar (collapsed via style in landscape so HtmlFrame NEVER unmounts!) */}
       <View
         style={{
-          height: 44,
+          height: isLandscapeRotated ? 0 : 44,
+          overflow: "hidden",
           flexDirection: "row",
           alignItems: "center",
           paddingHorizontal: 8,
           gap: 4,
           backgroundColor: colors.surface0,
-          borderBottomWidth: 1,
+          borderBottomWidth: isLandscapeRotated ? 0 : 1,
           borderBottomColor: colors.border,
         }}
       >
@@ -1875,6 +1904,20 @@ export function NativeDocEditor({
                     </Text>
                   </Pressable>
                 ) : null}
+
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={landscapeMode ? t("mobile.portraitBtn") : t("mobile.landscapeBtn")}
+                  hitSlop={HIT_SLOP}
+                  onPress={() => setLandscapeMode((prev) => !prev)}
+                  style={[iconBtnStyle(landscapeMode), { width: 32, height: 32 }]}
+                >
+                  <Icon
+                    name={landscapeMode ? "RotateCcw" : "RotateCw"}
+                    size={15}
+                    color={landscapeMode ? colors.accent : colors.foreground}
+                  />
+                </Pressable>
               </>
             ) : (
               <>
@@ -2271,6 +2314,20 @@ export function NativeDocEditor({
             }}
             style={{ flex: 1, position: "relative", display: tab === "pages" ? "flex" : "none" }}
           >
+            <View
+              style={
+                isLandscapeRotated
+                  ? {
+                      position: "absolute",
+                      left: (viewerSize.width - viewerSize.height) / 2,
+                      top: (viewerSize.height - viewerSize.width) / 2,
+                      width: viewerSize.height,
+                      height: viewerSize.width,
+                      transform: [{ rotate: "90deg" }],
+                    }
+                  : { flex: 1, minHeight: 0, position: "relative" }
+              }
+            >
             {isLiveHtmlActive && liveHtmlDoc ? (
               <View style={{ flex: 1, minHeight: 0 }}>
                 <HtmlFrame
@@ -2459,9 +2516,10 @@ export function NativeDocEditor({
               hasCropBox ? (
                 <NativeCropOverlay
                   rect={viewportCropRect}
-                  containerWidth={viewerSize.width}
-                  containerHeight={viewerSize.height}
-                  bottomReservedPx={inlineDocCompose ? 168 : 114}
+                  containerWidth={activeViewerWidth}
+                  containerHeight={activeViewerHeight}
+                  bottomReservedPx={isLandscapeRotated ? (inlineDocCompose ? 140 : 88) : inlineDocCompose ? 168 : 114}
+                  rotated90={isLandscapeRotated}
                   accentColor={ASK_BLUE}
                   sizeLabel={
                     pageSelection?.isRegion && pageSelection.w && pageSelection.h
@@ -2480,9 +2538,10 @@ export function NativeDocEditor({
                 />
               ) : canUseHtmlFrame && (!isLiveHtmlActive || boxMode) ? (
                 <NativeDrawOverlay
-                  containerWidth={viewerSize.width}
-                  containerHeight={viewerSize.height}
+                  containerWidth={activeViewerWidth}
+                  containerHeight={activeViewerHeight}
                   bottomReservedPx={isLiveHtmlActive ? 54 : 14}
+                  rotated90={isLandscapeRotated}
                   anchorReadyLabel={t("mobile.anchorReadyHint")}
                   onDrawComplete={(drawnRect) => {
                     viewportCropRectRef.current = drawnRect;
@@ -3049,6 +3108,87 @@ export function NativeDocEditor({
                 </Pressable>
               </View>
             ) : null}
+
+            {/* Floating ultra-compact Landscape mini-toolbar (top-right corner, 98% unobstructed view!) */}
+            {isLandscapeRotated ? (
+              <View
+                style={{
+                  position: "absolute",
+                  top: 8,
+                  right: 10,
+                  zIndex: 25,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                }}
+              >
+                {isLiveHtmlActive || hasCropBox || !canUseHtmlFrame ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={boxMode || hasCropBox ? t("mobile.boxModeActiveBtn") : t("mobile.boxModeBtn")}
+                    hitSlop={HIT_SLOP}
+                    onPress={toggleBoxMode}
+                    style={{
+                      height: 30,
+                      paddingHorizontal: 9,
+                      borderRadius: 999,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 4,
+                      backgroundColor: boxMode || hasCropBox ? colors.accent : "rgba(15, 23, 42, 0.72)",
+                      borderWidth: 1,
+                      borderColor: boxMode || hasCropBox ? colors.accent : "rgba(255, 255, 255, 0.24)",
+                    }}
+                  >
+                    <Icon name="Square" size={12} color="#ffffff" />
+                    <Text style={{ color: "#ffffff", fontSize: 11.5, fontWeight: "700" }}>
+                      {boxMode || hasCropBox ? t("mobile.boxModeActiveBtn") : t("mobile.boxModeBtn")}
+                    </Text>
+                  </Pressable>
+                ) : null}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("common.refresh")}
+                  hitSlop={HIT_SLOP}
+                  onPress={() => void loadListAndDoc(selectedPath, true)}
+                  style={{
+                    width: 30,
+                    height: 30,
+                    borderRadius: 999,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: "rgba(15, 23, 42, 0.72)",
+                    borderWidth: 1,
+                    borderColor: "rgba(255, 255, 255, 0.24)",
+                  }}
+                >
+                  <Icon name="RefreshCw" size={13} color="#ffffff" />
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("mobile.portraitBtn")}
+                  hitSlop={HIT_SLOP}
+                  onPress={() => setLandscapeMode(false)}
+                  style={{
+                    height: 30,
+                    paddingHorizontal: 10,
+                    borderRadius: 999,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    backgroundColor: "rgba(15, 23, 42, 0.78)",
+                    borderWidth: 1,
+                    borderColor: "rgba(255, 255, 255, 0.28)",
+                  }}
+                >
+                  <Icon name="RotateCcw" size={13} color="#ffffff" />
+                  <Text style={{ color: "#ffffff", fontSize: 11.5, fontWeight: "700" }}>
+                    {t("mobile.portraitBtn")}
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
+            </View>
           </View>
         ) : null}
 
@@ -3351,8 +3491,8 @@ export function NativeDocEditor({
         ) : null}
       </View>
 
-      {/* Native Android-style Bottom Navigation Bar (hidden while soft keyboard is open) */}
-      {!keyboardVisible ? (
+      {/* Native Android-style Bottom Navigation Bar (hidden while soft keyboard or full-screen landscape is active) */}
+      {!keyboardVisible && !isLandscapeRotated ? (
         <View
           style={{
             flexDirection: "row",
