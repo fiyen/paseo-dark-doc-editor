@@ -28,11 +28,9 @@
     }
   },
   "media": [
-    "assets/screenshot-desktop-workspace.jpg",
-    "assets/screenshot-desktop-targeted-edit.jpg",
-    "assets/screenshot-mobile-doc.jpg",
-    "assets/screenshot-mobile-chat.jpg",
-    "assets/screenshot-mobile-notes.jpg"
+    "assets/screenshot-en-desktop-editor.jpg",
+    "assets/screenshot-en-mobile-doc.jpg",
+    "assets/screenshot-en-mobile-notes.jpg"
   ],
   "build": [
     ["npm", "ci", "--omit=dev", "--ignore-scripts"]

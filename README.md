@@ -10,20 +10,36 @@ Dual-mode Word & WPS document editor and AI collaboration workspace plugin for [
 
 ## Screenshots / 界面预览
 
-### Desktop / Web — ONLYOFFICE + Native `AgentChat` Split Workspace
-![Desktop ONLYOFFICE & AgentChat workspace](assets/screenshot-desktop-workspace.jpg)
+### Desktop / Web — English UI (ONLYOFFICE Edit + Native `AgentChat` & Targeted Revision)
+![Desktop English ONLYOFFICE & AgentChat workspace](assets/screenshot-en-desktop-editor.jpg)
 
-### Desktop — Targeted Paragraph Selection & Instant Edit / Q&A
-![Targeted paragraph edit and Q&A](assets/screenshot-desktop-targeted-edit.jpg)
-
-### Mobile (Android / iOS) — Document Pages, Native `AgentChat`, and Pin Annotations
+### Mobile (Android / iOS) — English UI (Document Pages & Review Notes)
 <table>
   <tr>
-    <td align="center" width="33%"><img src="assets/screenshot-mobile-doc.jpg" alt="Mobile document page viewer" /><br/><sub>Paginated Document View</sub></td>
-    <td align="center" width="33%"><img src="assets/screenshot-mobile-chat.jpg" alt="Mobile native AgentChat" /><br/><sub>Native AgentChat</sub></td>
-    <td align="center" width="33%"><img src="assets/screenshot-mobile-notes.jpg" alt="Mobile pin annotations" /><br/><sub>Annotations & Resolution</sub></td>
+    <td align="center" width="50%"><img src="assets/screenshot-en-mobile-doc.jpg" alt="Mobile document page viewer (English UI)" /><br/><sub>Paginated Document View & Selection Bar</sub></td>
+    <td align="center" width="50%"><img src="assets/screenshot-en-mobile-notes.jpg" alt="Mobile page notes and resolution (English UI)" /><br/><sub>Page Notes & Agent Resolution</sub></td>
   </tr>
 </table>
+
+<details>
+<summary>简体中文界面截图 / Simplified Chinese UI Screenshots</summary>
+
+#### 桌面端 — ONLYOFFICE 编辑与原生 `AgentChat` 同屏协同
+![Desktop Chinese ONLYOFFICE & AgentChat workspace](assets/screenshot-desktop-workspace.jpg)
+
+#### 桌面端 — 定向选中段落与原地改文 / 只读问答
+![Targeted paragraph edit and Q&A](assets/screenshot-desktop-targeted-edit.jpg)
+
+#### 移动端（Android / iOS）— 文档 / 会话 / 标记三栏视图
+<table>
+  <tr>
+    <td align="center" width="33%"><img src="assets/screenshot-mobile-doc.jpg" alt="Mobile document page viewer (zh-CN)" /><br/><sub>分页文档阅读</sub></td>
+    <td align="center" width="33%"><img src="assets/screenshot-mobile-chat.jpg" alt="Mobile native AgentChat (zh-CN)" /><br/><sub>原生会话协同</sub></td>
+    <td align="center" width="33%"><img src="assets/screenshot-mobile-notes.jpg" alt="Mobile pin annotations (zh-CN)" /><br/><sub>标记与自动结单</sub></td>
+  </tr>
+</table>
+
+</details>
 
 ---
 
