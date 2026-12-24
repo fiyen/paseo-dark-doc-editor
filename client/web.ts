@@ -1828,6 +1828,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   let iframeBoxRectEl: MinimalElement | null = null;
   let liveHtmlHash = "";
   let liveHtmlScrollRatio = 0;
+  let pendingLiveHtmlRestore: { relPath: string; hash?: string; scrollRatio?: number } | null = null;
   let pendingHtmlRegionReq: { requestId: string; left: number; top: number; width: number; height: number } | null = null;
   let selectedTarget: {
     blockId: string | null;
@@ -4264,11 +4265,11 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       toolbar.appendChild(paperBtn);
     }
 
-    // Refresh
+    // Refresh current document only (never re-fetches global agent sessions)
     const refreshBtn = el("button", "dde-btn subtle", loading ? t("common.refreshing") : t("common.refresh"));
     refreshBtn.disabled = loading;
     refreshBtn.addEventListener("click", () => {
-      void reloadAll(true);
+      void reloadAll(true, { refreshAgentsToo: false });
     });
     toolbar.appendChild(refreshBtn);
 
@@ -7209,6 +7210,13 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   async function seamlessReloadOnlyOffice(relPath: string, restoreBlockId?: string | null): Promise<void> {
     if (destroyed || selectedRelPath !== relPath || mode !== "onlyoffice") return;
     if (detail && isHtmlExt(detail.ext)) {
+      if (liveHtmlHash || liveHtmlScrollRatio > 0.002) {
+        pendingLiveHtmlRestore = {
+          relPath,
+          ...(liveHtmlHash ? { hash: liveHtmlHash } : {}),
+          ...(liveHtmlScrollRatio > 0.002 ? { scrollRatio: liveHtmlScrollRatio } : {}),
+        };
+      }
       await loadDoc(relPath);
       return;
     }
@@ -7434,7 +7442,11 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     }
   }
 
-  async function reloadAll(forceReloadDoc = false): Promise<void> {
+  async function reloadAll(
+    forceReloadDoc = false,
+    opts?: { refreshAgentsToo?: boolean },
+  ): Promise<void> {
+    const refreshAgentsToo = opts?.refreshAgentsToo !== false;
     try {
       if (mode === "canvas") captureCanvasReadPos();
       engine = await options.api.getEngineStatus();
@@ -7444,10 +7456,12 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
 
       if (selectedRelPath) {
         const targetRel = selectedRelPath;
-        const sideTasks = Promise.all([refreshList(), refreshAgents()]).catch(() => {});
+        const sideTasks = (
+          refreshAgentsToo ? Promise.all([refreshList(), refreshAgents()]) : refreshList()
+        ).catch(() => {});
         if (forceReloadDoc || !detail || detail.relPath !== targetRel) {
           const sameDocOpen = Boolean(detail && detail.relPath === targetRel);
-          if (sameDocOpen && mode === "onlyoffice" && ooIframe && engine?.onlyofficeAvailable) {
+          if (sameDocOpen && mode === "onlyoffice" && ooIframe && (isHtmlExt(detail!.ext) || engine?.onlyofficeAvailable)) {
             await Promise.all([seamlessReloadOnlyOffice(targetRel), sideTasks]);
           } else if (sameDocOpen && mode === "canvas" && pageNodes.size > 0) {
             await Promise.all([incrementalRefreshCanvas(targetRel), sideTasks]);
@@ -7462,7 +7476,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         return;
       }
 
-      await Promise.all([refreshList(), refreshAgents()]);
+      await (refreshAgentsToo ? Promise.all([refreshList(), refreshAgents()]) : refreshList());
       if (selectedRelPath && (forceReloadDoc || !detail || detail.relPath !== selectedRelPath)) {
         await loadDoc(selectedRelPath);
       } else {
@@ -7652,6 +7666,27 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         ooLoadingBanner = null;
       }
       syncLiveHtmlMarkersToIframe();
+      if (
+        pendingLiveHtmlRestore &&
+        pendingLiveHtmlRestore.relPath === selectedRelPath &&
+        ooIframe?.contentWindow
+      ) {
+        const restore = pendingLiveHtmlRestore;
+        pendingLiveHtmlRestore = null;
+        try {
+          ooIframe.contentWindow.postMessage(
+            {
+              source: "dark-doc-editor-paseo",
+              type: "restore-position",
+              ...(restore.hash ? { hash: restore.hash } : {}),
+              ...(typeof restore.scrollRatio === "number" ? { scrollRatio: restore.scrollRatio } : {}),
+            },
+            "*",
+          );
+        } catch {
+          // ignore
+        }
+      }
     } else if (data.type === "plugin-ready") {
       ooPluginReady = true;
       renderToolbar();

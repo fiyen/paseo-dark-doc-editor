@@ -50,6 +50,7 @@ import {
   dispatchBlockEditRpc,
   editBlockTextRpc,
   getDocumentRpc,
+  getDocumentVersionRpc,
   getHtmlSourceRpc,
   getPageImageRpc,
   getWorkspaceSessionRpc,
@@ -145,6 +146,7 @@ export function NativeDocEditor({
 
   const callListDocs = useRpc(listDocumentsRpc);
   const callGetDoc = useRpc(getDocumentRpc);
+  const callGetDocVersion = useRpc(getDocumentVersionRpc);
   const callGetHtmlSource = useRpc(getHtmlSourceRpc);
   const callGetPageImage = useRpc(getPageImageRpc);
   const callGetWorkspaceSession = useRpc(getWorkspaceSessionRpc);
@@ -545,6 +547,101 @@ export function NativeDocEditor({
     };
   }, [workspaceId]);
 
+  const lastKnownVersionRef = useRef<string>("");
+  const fastPollUntilRef = useRef<number>(0);
+  const refreshingDocRef = useRef<boolean>(false);
+  const agentsLoadedForWsRef = useRef<string | null>(null);
+
+  /** Lightweight single-document refresh: never re-fetches global sessions or scans all workspace files. */
+  const refreshCurrentDoc = useCallback(
+    async (opts?: { forceReloadHtml?: boolean; silent?: boolean }) => {
+      const curPath = selectedPathRef.current;
+      if (!curPath || refreshingDocRef.current) return;
+      refreshingDocRef.current = true;
+      if (!opts?.silent) setLoading(true);
+      try {
+        const ext = curPath.split(".").pop()?.toLowerCase() ?? "";
+        const isHtml = isHtmlExt(ext);
+        const shouldReloadHtml = Boolean(isHtml && opts?.forceReloadHtml);
+        if (shouldReloadHtml) {
+          pendingRestorePosRef.current = {
+            relPath: curPath,
+            page: currentPageRef.current,
+            scrollRatio: scrollRatioRef.current,
+            scrollTop: scrollTopRef.current,
+            htmlHash: htmlHashRef.current || undefined,
+          };
+        }
+        // Snapshot version BEFORE fetching detail so concurrent edits/resolves during fetch are never missed by the next poll.
+        const verInfo = await callGetDocVersion({ workspaceId, relPath: curPath }).catch(() => null);
+        const [rawDocDetail, htmlSrc] = await Promise.all([
+          callGetDoc({
+            workspaceId,
+            relPath: curPath,
+            renderPages: !isHtml,
+            includeOnlyoffice: false,
+            locale,
+          }),
+          shouldReloadHtml
+            ? callGetHtmlSource({ workspaceId, relPath: curPath }).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        if (selectedPathRef.current !== curPath) return;
+
+        let docDetail = rawDocDetail;
+        if (shouldReloadHtml && htmlSrc) {
+          setLiveHtmlDoc({
+            relPath: curPath,
+            version: htmlSrc.version,
+            html: htmlSrc.html,
+            resourceDomains: htmlSrc.resourceDomains,
+            connectDomains: htmlSrc.connectDomains,
+          });
+          setLiveHtmlReloadSeq((s) => s + 1);
+        } else if (isHtml && !liveHtmlDoc && docDetail.pages.length === 0) {
+          docDetail = await callGetDoc({
+            workspaceId,
+            relPath: curPath,
+            renderPages: true,
+            includeOnlyoffice: false,
+            locale,
+          });
+          if (selectedPathRef.current !== curPath) return;
+        }
+
+        if (verInfo?.version) {
+          lastKnownVersionRef.current = verInfo.version;
+        }
+        setDetail((prev) => {
+          // For HTML live mode, keep existing rendered pages if any while updating annotations/blocks/state immediately
+          if (prev && prev.relPath === docDetail.relPath && isHtml && docDetail.pages.length === 0 && prev.pages.length > 0) {
+            return { ...docDetail, pages: prev.pages };
+          }
+          return docDetail;
+        });
+        setSelectedNativeIds(
+          docDetail.nativeComments
+            .filter((c) => !c.resolved && isAiNativeComment(c.text))
+            .map((c) => c.id),
+        );
+        if (!opts?.silent) {
+          setSelectedEditIds([]);
+        }
+      } catch (err) {
+        if (!opts?.silent) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        refreshingDocRef.current = false;
+        if (!opts?.silent) setLoading(false);
+      }
+    },
+    [callGetDoc, callGetDocVersion, callGetHtmlSource, liveHtmlDoc, locale, workspaceId],
+  );
+
+  const refreshCurrentDocRef = useRef(refreshCurrentDoc);
+  refreshCurrentDocRef.current = refreshCurrentDoc;
+
   const loadListAndDoc = useCallback(
     async (targetPath: string | null, forceReloadHtml = false) => {
       // Save outgoing document's exact reading position before switching to another document
@@ -554,9 +651,12 @@ export function NativeDocEditor({
       setLoading(true);
       setError(null);
       try {
+        const needAgents = agentsLoadedForWsRef.current !== workspaceId;
         const [listRes, agentList, savedSession] = await Promise.all([
           callListDocs({ workspaceId }),
-          listWorkspaceAgents(paseo, workspaceId, agentId, locale).catch(() => [] as AgentOption[]),
+          needAgents
+            ? listWorkspaceAgents(paseo, workspaceId, agentId, locale).catch(() => [] as AgentOption[])
+            : Promise.resolve(null),
           callGetWorkspaceSession({ workspaceId }).catch(() => null),
         ]);
         if (savedSession) {
@@ -567,13 +667,16 @@ export function NativeDocEditor({
           };
         }
         setDocs(listRes.documents);
-        setAgents(agentList);
-        const sessionAgentId = savedSession?.lastAgentId ?? workspaceSessionRef.current.lastAgentId ?? null;
-        setSelectedAgentId((prev) => {
-          if (prev && agentList.some((a) => a.id === prev)) return prev;
-          if (sessionAgentId && agentList.some((a) => a.id === sessionAgentId)) return sessionAgentId;
-          return agentList[0]?.id ?? null;
-        });
+        if (agentList !== null) {
+          agentsLoadedForWsRef.current = workspaceId;
+          setAgents(agentList);
+          const sessionAgentId = savedSession?.lastAgentId ?? workspaceSessionRef.current.lastAgentId ?? null;
+          setSelectedAgentId((prev) => {
+            if (prev && agentList.some((a) => a.id === prev)) return prev;
+            if (sessionAgentId && agentList.some((a) => a.id === sessionAgentId)) return sessionAgentId;
+            return agentList[0]?.id ?? null;
+          });
+        }
 
         const rememberedPath = savedSession?.lastRelPath ?? workspaceSessionRef.current.lastRelPath ?? null;
         const rememberedValid =
@@ -582,6 +685,7 @@ export function NativeDocEditor({
         setSelectedPath(chosen);
         selectedPathRef.current = chosen;
         if (!chosen) {
+          lastKnownVersionRef.current = "";
           setDetail(null);
           setLiveHtmlDoc(null);
           return;
@@ -608,7 +712,7 @@ export function NativeDocEditor({
 
         const chosenExt = chosen.split(".").pop()?.toLowerCase() ?? "";
         const chosenIsHtml = isHtmlExt(chosenExt);
-        const [rawDocDetail, htmlSrc] = await Promise.all([
+        const [rawDocDetail, htmlSrc, verInfo] = await Promise.all([
           callGetDoc({
             workspaceId,
             relPath: chosen,
@@ -619,6 +723,7 @@ export function NativeDocEditor({
           chosenIsHtml
             ? callGetHtmlSource({ workspaceId, relPath: chosen }).catch(() => null)
             : Promise.resolve(null),
+          callGetDocVersion({ workspaceId, relPath: chosen }).catch(() => null),
         ]);
 
         let docDetail = rawDocDetail;
@@ -645,6 +750,7 @@ export function NativeDocEditor({
             });
           }
         }
+        lastKnownVersionRef.current = verInfo?.version ?? docDetail.version;
         setDetail(docDetail);
         setSelectedNativeIds(
           docDetail.nativeComments
@@ -671,6 +777,7 @@ export function NativeDocEditor({
     [
       callListDocs,
       callGetDoc,
+      callGetDocVersion,
       callGetHtmlSource,
       callGetWorkspaceSession,
       callSaveWorkspaceSession,
@@ -684,8 +791,61 @@ export function NativeDocEditor({
   const loadListAndDocRef = useRef(loadListAndDoc);
   loadListAndDocRef.current = loadListAndDoc;
   useEffect(() => {
+    agentsLoadedForWsRef.current = null;
+    lastKnownVersionRef.current = "";
     void loadListAndDocRef.current(initialRelPath);
   }, [workspaceId, initialRelPath]);
+
+  // Lightweight background version polling (stat + state.json only; zero agent/file-list scans):
+  // automatically reflects resolved notes in-place and reloads edited files while keeping reading position!
+  useEffect(() => {
+    if (!selectedPath) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const schedule = () => {
+      if (cancelled) return;
+      const delay = Date.now() < fastPollUntilRef.current ? 900 : 2500;
+      timer = setTimeout(() => {
+        timer = null;
+        if (cancelled) return;
+        const curPath = selectedPathRef.current;
+        if (!curPath || refreshingDocRef.current) {
+          schedule();
+          return;
+        }
+        void callGetDocVersion({ workspaceId, relPath: curPath })
+          .then((info) => {
+            if (cancelled || selectedPathRef.current !== curPath) return;
+            const prevVer = lastKnownVersionRef.current;
+            if (!prevVer) {
+              lastKnownVersionRef.current = info.version;
+              return;
+            }
+            if (info.version !== prevVer) {
+              const prevFileVer = prevVer.split("|")[0];
+              const nextFileVer = info.version.split("|")[0];
+              lastKnownVersionRef.current = info.version;
+              if (prevFileVer !== nextFileVer) {
+                // Keep fast polling briefly after a file write so a follow-up doc_editor_resolve_notes call is caught within 900ms.
+                fastPollUntilRef.current = Math.max(fastPollUntilRef.current, Date.now() + 15_000);
+                void refreshCurrentDocRef.current({ forceReloadHtml: true, silent: true });
+              } else {
+                void refreshCurrentDocRef.current({ forceReloadHtml: false, silent: true });
+              }
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            schedule();
+          });
+      }, delay);
+    };
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [workspaceId, selectedPath, callGetDocVersion]);
 
   useEffect(() => {
     if (!editingPageRef.current) setPageDraft(String(currentPage));
@@ -1776,7 +1936,7 @@ export function NativeDocEditor({
       setActionBlock(null);
       setInlineEditing(false);
       notify(t("mobile.savedDocx"), "success");
-      await loadListAndDoc(selectedPath);
+      await refreshCurrentDoc({ forceReloadHtml: true });
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), "error");
     } finally {
@@ -1862,6 +2022,7 @@ export function NativeDocEditor({
           locale,
         });
         await sendMessageToAgent(paseo, targetAgentId, res.prompt);
+        fastPollUntilRef.current = Date.now() + 60_000;
         if (res.annotation) {
           setDetail((prev) => (prev ? { ...prev, annotations: [...prev.annotations, res.annotation!] } : prev));
         }
@@ -1885,10 +2046,11 @@ export function NativeDocEditor({
         locale,
       });
       await sendMessageToAgent(paseo, targetAgentId, prepared.prompt);
+      fastPollUntilRef.current = Date.now() + 60_000;
       resetExtraInstruction("");
       setTab("chat");
       notify(t("mobile.batchSentNotice", { title: chosen?.title ?? "Agent" }), "success");
-      await loadListAndDoc(selectedPath);
+      await refreshCurrentDoc({ forceReloadHtml: false, silent: true });
     } catch (err) {
       notify(t("web.sendFailToast", { error: err instanceof Error ? err.message : String(err) }), "error");
     } finally {
@@ -1946,6 +2108,9 @@ export function NativeDocEditor({
         locale,
       });
       await sendMessageToAgent(paseo, targetAgentId, res.prompt);
+      if (!isAsk) {
+        fastPollUntilRef.current = Date.now() + 60_000;
+      }
       if (!isAsk && res.annotation) {
         setDetail((prev) => (prev ? { ...prev, annotations: [...prev.annotations, res.annotation!] } : prev));
       }
@@ -2342,7 +2507,7 @@ export function NativeDocEditor({
               accessibilityRole="button"
               accessibilityLabel={t("common.refresh")}
               hitSlop={HIT_SLOP}
-              onPress={() => void loadListAndDoc(selectedPath, true)}
+              onPress={() => void refreshCurrentDoc({ forceReloadHtml: true })}
               style={[iconBtnStyle(), { width: 30, height: 32 }]}
             >
               {loading ? (
@@ -2399,7 +2564,7 @@ export function NativeDocEditor({
               accessibilityRole="button"
               accessibilityLabel={t("common.refresh")}
               hitSlop={HIT_SLOP}
-              onPress={() => void loadListAndDoc(selectedPath)}
+              onPress={() => void refreshCurrentDoc({ forceReloadHtml: false })}
               style={iconBtnStyle()}
             >
               {loading ? (
@@ -3924,7 +4089,7 @@ export function NativeDocEditor({
                   accessibilityRole="button"
                   accessibilityLabel={t("common.refresh")}
                   hitSlop={HIT_SLOP}
-                  onPress={() => void loadListAndDoc(selectedPath, true)}
+                  onPress={() => void refreshCurrentDoc({ forceReloadHtml: true })}
                   style={{
                     width: 30,
                     height: 30,

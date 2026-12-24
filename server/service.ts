@@ -357,9 +357,14 @@ export async function getDocumentVersionInfo(
     }
   }
   const openAnnotations = state.annotations.filter(isAnnotationOpen).length;
+  const sentAnnotations = state.annotations.filter((a) => a.status === "sent").length;
+  const annStamp = state.annotations.reduce(
+    (mx, a) => Math.max(mx, a.resolvedAt ?? 0, a.sentAt ?? 0, a.createdAt ?? 0),
+    0,
+  );
   const pendingUserEdits = state.userEdits.filter((e) => !e.acknowledged).length;
   const conflictStamp = state.lastStaleConflict?.at ?? 0;
-  const stateVer = `${state.annotations.length}:${openAnnotations}:${pendingUserEdits}:${nativeComments}:${conflictStamp}`;
+  const stateVer = `${state.annotations.length}:${openAnnotations}:${sentAnnotations}:${pendingUserEdits}:${nativeComments}:${conflictStamp}:${annStamp}`;
   const lastAgentPatch =
     state.lastAgentPatch && state.lastAgentPatch.version === fileVer ? state.lastAgentPatch : null;
   const lastOoSave = bridge?.getLastOnlyOfficeSave(absPath);

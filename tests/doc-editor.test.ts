@@ -2470,4 +2470,53 @@ describe("Dark Doc Editor core engine", () => {
     expect(zhPrompt).toContain("sld:256/sp:4");
     expect(zhPrompt).toContain("动画第 2 步");
   });
+
+  it("24. scopes agent listing to current workspace, tracks all annotation status transitions in document version, and decouples mobile/desktop auto-refresh from session reloads", async () => {
+    const { addAnnotation, updateAnnotation } = await import("../server/store");
+    const { getDocumentVersionInfo } = await import("../server/service");
+
+    const ws = await mkdtemp(path.join(os.tmpdir(), "dde-ver-poll-"));
+    try {
+      const htmlPath = path.join(ws, "deck.html");
+      await writeFile(htmlPath, "<html><body><h1>Deck</h1></body></html>", "utf8");
+      const v0 = await getDocumentVersionInfo(ws, "deck.html");
+      const ann = await addAnnotation(ws, "deck.html", {
+        page: 1,
+        x: 0.2,
+        y: 0.2,
+        blockId: null,
+        quote: "Deck",
+        body: "Fix title",
+      });
+      const vOpen = await getDocumentVersionInfo(ws, "deck.html");
+      expect(vOpen.version).not.toBe(v0.version);
+
+      // open -> sent transition MUST bump version even though openAnnotations count stays 1!
+      await updateAnnotation(ws, "deck.html", ann.id, { status: "sent" }, Date.now() + 10);
+      const vSent = await getDocumentVersionInfo(ws, "deck.html");
+      expect(vSent.version).not.toBe(vOpen.version);
+
+      // sent -> resolved transition MUST bump version!
+      await updateAnnotation(ws, "deck.html", ann.id, { status: "resolved", resolution: "Done" }, Date.now() + 20);
+      const vResolved = await getDocumentVersionInfo(ws, "deck.html");
+      expect(vResolved.version).not.toBe(vSent.version);
+      expect(vResolved.openAnnotations).toBe(0);
+    } finally {
+      await rm(ws, { recursive: true, force: true });
+    }
+
+    const agentsSrc = await readFile(path.join(process.cwd(), "client/agents.ts"), "utf8");
+    expect(agentsSrc).toContain("filter: { workspaceId, excludeSubagents: true }");
+    expect(agentsSrc).not.toContain("limit: 150");
+
+    const nativeSrc = await readFile(path.join(process.cwd(), "client/native-editor.tsx"), "utf8");
+    expect(nativeSrc).toContain("getDocumentVersionRpc");
+    expect(nativeSrc).toContain("refreshCurrentDoc");
+    expect(nativeSrc).toContain("fastPollUntilRef");
+    expect(nativeSrc).toContain("refreshCurrentDoc({ forceReloadHtml: true })");
+
+    const webSrc = await readFile(path.join(process.cwd(), "client/web.ts"), "utf8");
+    expect(webSrc).toContain("reloadAll(true, { refreshAgentsToo: false })");
+    expect(webSrc).toContain("pendingLiveHtmlRestore");
+  });
 });
