@@ -1927,6 +1927,75 @@ describe("Dark Doc Editor core engine", () => {
       const webSrc = await readFile(path.join(process.cwd(), "client/web.ts"), "utf8");
       expect(webSrc).toContain("function syncLiveHtmlMarkersToIframe(");
       expect(webSrc).toContain('data.type === "pin-tap"');
+
+      // Execute the real bridge script against a vertically letterboxed #canvas (top=200px, left=40px)
+      // to verify stage-normalized width/height subtract cr.left and cr.top and never inflate downward
+      const { buildLiveHtmlBridgeScript } = await import("../server/html");
+      const rawScript = buildLiveHtmlBridgeScript({ sourceTag: "test-bridge", enableTextSelection: false })
+        .replace(/^[\s\S]*?<script[^>]*>/, "")
+        .replace(/<\/script>[\s\S]*$/, "");
+      const posted: Array<Record<string, unknown>> = [];
+      let onMsg: ((ev: { data: unknown }) => void) | null = null;
+      const stageRect = { left: 40, top: 200, width: 800, height: 500, right: 840, bottom: 700 };
+      const fakeStage = {
+        id: "canvas",
+        nodeType: 1,
+        tagName: "DIV",
+        children: [],
+        innerText: "Slide body",
+        getBoundingClientRect: () => stageRect,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      };
+      const fakeDoc = {
+        documentElement: { clientWidth: 880, clientHeight: 900, scrollHeight: 900, scrollWidth: 880, scrollTop: 0, scrollLeft: 0 },
+        scrollingElement: { clientWidth: 880, clientHeight: 900, scrollHeight: 900, scrollWidth: 880, scrollTop: 0, scrollLeft: 0 },
+        body: { appendChild: () => {}, querySelectorAll: () => [] },
+        querySelector: (sel: string) => (sel.includes("#canvas") ? fakeStage : null),
+        querySelectorAll: () => [],
+        createElement: () => ({ id: "", style: {}, setAttribute: () => {}, appendChild: () => {}, addEventListener: () => {} }),
+        addEventListener: () => {},
+      };
+      const fakeWin: Record<string, unknown> = {
+        innerWidth: 880,
+        innerHeight: 900,
+        scrollX: 0,
+        scrollY: 0,
+        location: { hash: "#1-2" },
+        parent: { postMessage: (msg: Record<string, unknown>) => posted.push(msg) },
+        getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1", transform: "scale(0.57)" }),
+        addEventListener: (type: string, fn: (ev: { data: unknown }) => void) => {
+          if (type === "message") onMsg = fn;
+        },
+        dispatchEvent: () => {},
+      };
+      const runBridge = new Function("window", "document", "MutationObserver", rawScript);
+      runBridge(fakeWin, fakeDoc, class { observe() {} });
+      expect(onMsg).toBeTruthy();
+      // Select box inside #canvas from (x=440, y=450) to (x=760, y=600) in viewport (880x900)
+      // Relative to #canvas (left=40, top=200, w=800, h=500): expected normRect = (0.50, 0.50, 0.40, 0.30)
+      onMsg!({
+        data: {
+          source: "dark-doc-editor-paseo",
+          type: "inspect-region",
+          requestId: "r1",
+          left: 440 / 880,
+          top: 450 / 900,
+          width: 320 / 880,
+          height: 150 / 900,
+        },
+      });
+      const regionReply = posted.find((m) => m.type === "region-info" && m.requestId === "r1");
+      expect(regionReply).toBeTruthy();
+      expect(regionReply?.coordSpace).toBe("stage");
+      expect(regionReply?.anchorSelector).toBe("#canvas");
+      const nr = regionReply?.normRect as { x: number; y: number; w: number; h: number };
+      expect(nr.x).toBeCloseTo(0.5, 4);
+      expect(nr.y).toBeCloseTo(0.5, 4);
+      expect(nr.w).toBeCloseTo(0.4, 4);
+      expect(nr.h).toBeCloseTo(0.3, 4);
+      expect(nr.x + nr.w).toBeLessThanOrEqual(1);
+      expect(nr.y + nr.h).toBeLessThanOrEqual(1);
     } finally {
       await rm(ws, { recursive: true, force: true });
     }
