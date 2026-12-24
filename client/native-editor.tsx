@@ -1318,12 +1318,39 @@ export function NativeDocEditor({
     }
   }, []);
 
+  const liveHtmlMarkers = useMemo(() => {
+    if (!detail || !isLiveHtmlActive) return [];
+    return detail.annotations
+      .filter((a) => a.status !== "resolved")
+      .map((a) => ({
+        id: a.id,
+        number: a.number,
+        status: a.status,
+        x: a.x,
+        y: a.y,
+        w: a.w,
+        h: a.h,
+        body: a.body,
+        htmlHash: a.htmlHash,
+        scrollRatio: a.scrollRatio,
+      }));
+  }, [detail, isLiveHtmlActive]);
+
+  const liveHtmlMarkersRef = useRef(liveHtmlMarkers);
+  liveHtmlMarkersRef.current = liveHtmlMarkers;
+
+  useEffect(() => {
+    if (!isLiveHtmlActive) return;
+    postToLiveHtml({ type: "set-markers", markers: liveHtmlMarkers });
+  }, [isLiveHtmlActive, liveHtmlMarkers, postToLiveHtml]);
+
   const handleLiveHtmlMessage = useCallback(
     (raw: unknown) => {
       if (!raw || typeof raw !== "object") return;
       const ev = raw as Record<string, unknown>;
       if (ev.source !== "dark-doc-editor-mobile-html") return;
       if (ev.type === "ready") {
+        postToLiveHtml({ type: "set-markers", markers: liveHtmlMarkersRef.current });
         const pending = pendingRestorePosRef.current;
         if (pending && pending.relPath === selectedPathRef.current) {
           pendingRestorePosRef.current = null;
@@ -1336,6 +1363,10 @@ export function NativeDocEditor({
             });
           }
         }
+        return;
+      }
+      if (ev.type === "pin-tap") {
+        setTab("feedback");
         return;
       }
       if (ev.type === "position-change") {
@@ -1388,11 +1419,17 @@ export function NativeDocEditor({
                 return nt.length > 0 && (nt.includes(normSel) || normSel.includes(nt));
               })
             : undefined;
+        const sx = typeof ev.x === "number" && Number.isFinite(ev.x) ? ev.x : 0.5;
+        const sy = typeof ev.y === "number" && Number.isFinite(ev.y) ? ev.y : 0.5;
+        const sw = typeof ev.w === "number" && Number.isFinite(ev.w) && ev.w > 0.005 ? ev.w : undefined;
+        const sh = typeof ev.h === "number" && Number.isFinite(ev.h) && ev.h > 0.005 ? ev.h : undefined;
         setRecentSentBanner(null);
         setPageSelection({
           page: 1,
-          x: 0.5,
-          y: 0.5,
+          x: sx,
+          y: sy,
+          w: sw,
+          h: sh,
           blockIds: matchedBlock ? [matchedBlock.id] : [],
           boxes: [],
           selectedText,
@@ -1581,6 +1618,8 @@ export function NativeDocEditor({
         y: draftPin.y,
         w: draftPin.w,
         h: draftPin.h,
+        ...(isLiveHtmlActive && htmlHashRef.current ? { htmlHash: htmlHashRef.current } : {}),
+        ...(isLiveHtmlActive ? { scrollRatio: scrollRatioRef.current } : {}),
         blockId: draftPin.blockId,
         quote: draftPin.quote,
         body: cleanBody,
@@ -1767,6 +1806,8 @@ export function NativeDocEditor({
         y: pageSelection.y ?? loc?.centerY ?? 0.5,
         w: pageSelection.w ?? loc?.rect.w,
         h: pageSelection.h ?? loc?.rect.h,
+        ...(isLiveHtmlActive && htmlHashRef.current ? { htmlHash: htmlHashRef.current } : {}),
+        ...(isLiveHtmlActive ? { scrollRatio: scrollRatioRef.current } : {}),
         selectedText: pageSelection.selectedText,
         paragraphText: pageSelection.quote,
         instruction: cleanInst,
@@ -3842,7 +3883,22 @@ export function NativeDocEditor({
                     ) : null}
                     <View style={{ flexDirection: "row", gap: 8, marginTop: 4, flexWrap: "wrap" }}>
                       <Pressable
-                        onPress={() => jumpToPage(ann.page, true)}
+                        onPress={() => {
+                          if (isLiveHtmlActive) {
+                            setTab("pages");
+                            if (ann.htmlHash || (typeof ann.scrollRatio === "number" && ann.scrollRatio > 0)) {
+                              setTimeout(() => {
+                                postToLiveHtml({
+                                  type: "restore-position",
+                                  ...(ann.htmlHash ? { hash: ann.htmlHash } : {}),
+                                  ...(typeof ann.scrollRatio === "number" ? { scrollRatio: ann.scrollRatio } : {}),
+                                });
+                              }, 60);
+                            }
+                          } else {
+                            jumpToPage(ann.page, true);
+                          }
+                        }}
                         style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.surface2 }}
                       >
                         <Text style={{ color: colors.foreground, fontSize: 12 }}>

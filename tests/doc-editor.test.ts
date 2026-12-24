@@ -1861,6 +1861,8 @@ describe("Dark Doc Editor core engine", () => {
       expect(res.html).toContain("free-selection");
       expect(res.html).toContain("restore-position");
       expect(res.html).toContain("position-change");
+      expect(res.html).toContain("set-markers");
+      expect(res.html).toContain("__dde-live-markers__");
       expect(res.resourceDomains).toContain("https://fonts.googleapis.com/");
       expect(res.resourceDomains).toContain("https://fonts.gstatic.com/");
     } finally {

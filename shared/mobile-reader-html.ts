@@ -1615,7 +1615,7 @@ export function buildMobilePageFrameHtml(
       var taX = taRect.left + Math.max(0, Math.min(1, Number(msg.rx) || 0)) * taRect.width;
       var taY = taRect.top + Math.max(0, Math.min(1, Number(msg.ry) || 0)) * taRect.height;
       var taEl = document.elementFromPoint(taX, taY);
-      var pinBtn = taEl && taEl.closest ? taEl.closest(".pin-badge") : null;
+      var pinBtn = taEl && taEl.closest ? taEl.closest(".pin-dot, .comment-chip") : null;
       if (pinBtn) {
         pinBtn.click();
       }

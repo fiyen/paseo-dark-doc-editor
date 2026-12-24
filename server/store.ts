@@ -148,6 +148,8 @@ export async function addAnnotation(
     y: number;
     w?: number;
     h?: number;
+    htmlHash?: string;
+    scrollRatio?: number;
     blockId: string | null;
     quote: string;
     body: string;
@@ -168,6 +170,10 @@ export async function addAnnotation(
     y: input.y,
     ...(input.w !== undefined ? { w: input.w } : {}),
     ...(input.h !== undefined ? { h: input.h } : {}),
+    ...(input.htmlHash ? { htmlHash: input.htmlHash.startsWith("#") ? input.htmlHash : `#${input.htmlHash}` } : {}),
+    ...(typeof input.scrollRatio === "number" && Number.isFinite(input.scrollRatio)
+      ? { scrollRatio: Math.max(0, Math.min(1, input.scrollRatio)) }
+      : {}),
     blockId: input.blockId,
     quote: input.quote,
     body: input.body.trim(),

@@ -151,6 +151,8 @@ export const annotationSchema = z.object({
   y: z.number().min(0).max(1),
   w: z.number().min(0).max(1).optional(),
   h: z.number().min(0).max(1).optional(),
+  htmlHash: z.string().max(240).optional(),
+  scrollRatio: z.number().min(0).max(1).optional(),
   blockId: z.string().nullable(),
   quote: z.string(),
   body: z.string(),

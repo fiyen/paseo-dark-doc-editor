@@ -554,6 +554,8 @@ export async function prepareTargetedBlockDispatch(input: {
   y?: number;
   w?: number;
   h?: number;
+  htmlHash?: string;
+  scrollRatio?: number;
   selectorHint?: string;
   selectedText?: string;
   paragraphText?: string;
@@ -613,6 +615,8 @@ export async function prepareTargetedBlockDispatch(input: {
       y: input.y ?? 0.5,
       w: input.w,
       h: input.h,
+      htmlHash: input.htmlHash,
+      scrollRatio: input.scrollRatio,
       blockId: resolvedBlockId,
       quote: quoteSource,
       body: input.instruction.trim(),
