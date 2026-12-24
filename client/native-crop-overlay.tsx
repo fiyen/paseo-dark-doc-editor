@@ -1,4 +1,4 @@
-import { useMemo, useRef } from "react";
+import { useMemo, useRef, useState } from "react";
 import { PanResponder, Text, View } from "react-native";
 
 export interface ViewportCropRect {
@@ -9,9 +9,9 @@ export interface ViewportCropRect {
 }
 
 export const DEFAULT_VIEWPORT_CROP_RECT: ViewportCropRect = {
-  x: 0.14,
+  x: 0.16,
   y: 0.16,
-  w: 0.72,
+  w: 0.68,
   h: 0.34,
 };
 
@@ -30,11 +30,18 @@ interface NativeCropOverlayProps {
 
 const MIN_W = 0.1;
 const MIN_H = 0.06;
-const EDGE_SAFE_PX = 6;
+const EDGE_SAFE_PX = 8;
+const CORNER_HIT = 52;
+const EDGE_HIT = 44;
 const MASK_COLOR = "rgba(15, 23, 42, 0.34)";
+// Non-zero alpha ensures Android RN Fabric never flattens or skips hit-testing on transparent touch targets!
+const HIT_FILL_IDLE = "rgba(37, 99, 235, 0.015)";
+const HIT_FILL_ACTIVE = "rgba(56, 189, 248, 0.18)";
 
-function clamp(v: number, lo: number, hi: number): number {
-  return Math.max(lo, Math.min(hi, v));
+function safeClamp(v: number, lo: number, hi: number): number {
+  const a = Math.min(lo, hi);
+  const b = Math.max(lo, hi);
+  return Math.max(a, Math.min(b, v));
 }
 
 function computeNextRect(
@@ -53,26 +60,26 @@ function computeNextRect(
   let nh = orig.h;
 
   if (mode === "move") {
-    nx = clamp(orig.x + dxNorm, minX, Math.max(minX, maxRight - orig.w));
-    ny = clamp(orig.y + dyNorm, minY, Math.max(minY, maxBottom - orig.h));
+    nx = safeClamp(orig.x + dxNorm, minX, Math.max(minX, maxRight - orig.w));
+    ny = safeClamp(orig.y + dyNorm, minY, Math.max(minY, maxBottom - orig.h));
     return { x: nx, y: ny, w: nw, h: nh };
   }
 
   if (mode.includes("w")) {
     const right = orig.x + orig.w;
-    nx = clamp(orig.x + dxNorm, minX, right - MIN_W);
-    nw = right - nx;
+    nx = safeClamp(orig.x + dxNorm, minX, Math.max(minX, right - MIN_W));
+    nw = Math.max(MIN_W, right - nx);
   }
   if (mode.includes("e")) {
-    nw = clamp(orig.w + dxNorm, MIN_W, maxRight - orig.x);
+    nw = safeClamp(orig.w + dxNorm, MIN_W, Math.max(MIN_W, maxRight - orig.x));
   }
   if (mode.includes("n")) {
     const bottom = orig.y + orig.h;
-    ny = clamp(orig.y + dyNorm, minY, bottom - MIN_H);
-    nh = bottom - ny;
+    ny = safeClamp(orig.y + dyNorm, minY, Math.max(minY, bottom - MIN_H));
+    nh = Math.max(MIN_H, bottom - ny);
   }
   if (mode.includes("s")) {
-    nh = clamp(orig.h + dyNorm, MIN_H, maxBottom - orig.y);
+    nh = safeClamp(orig.h + dyNorm, MIN_H, Math.max(MIN_H, maxBottom - orig.y));
   }
 
   return { x: nx, y: ny, w: nw, h: nh };
@@ -81,14 +88,17 @@ function computeNextRect(
 /**
  * Pure React Native screen-space adjustable crop window (WeChat / iOS Photos style).
  *
- * Key gesture design:
- * - Outer container uses `pointerEvents="box-none"` and all 4 dim mask strips use `pointerEvents="none"`,
- *   so 1-finger drags OUTSIDE the box and 2-finger pinch-zoom pass straight through to `<HtmlFrame>`.
- * - The crop interior and all 8 handles claim 1-finger touches synchronously via native `PanResponder`
- *   with `onStartShouldSetPanResponderCapture`, `onPanResponderTerminationRequest: () => false`, and
- *   `onShouldBlockNativeResponder: () => true`, which calls Android `requestDisallowInterceptTouchEvent(true)`
- *   immediately on touch-down so Paseo's host sidebar drawer / swipe navigation NEVER pops out when dragging
- *   handles left or right!
+ * Android RN 0.86 Fabric hit-testing guarantees:
+ * 1. ALL 9 touch targets (4 corners, 4 full-length edge strips, interior move zone) are direct
+ *    children of the full-screen overlay with 100% positive coordinates (ZERO negative offsets
+ *    outside a small parent box, which Android clips from hit-testing!).
+ * 2. Every touch target sets `collapsable={false}` and a non-zero alpha `backgroundColor` so
+ *    RN Fabric never optimizes away or skips transparent touch regions.
+ * 3. Uses absolute `pageX`/`pageY` deltas from touch-down so moving handles never jitter/drift.
+ * 4. Every handle claims 1-finger touches synchronously via `PanResponder` with
+ *    `onPanResponderTerminationRequest: () => false` and `onShouldBlockNativeResponder: () => true`,
+ *    preventing Paseo's host sidebar drawer from stealing left/right drags, while everything OUTSIDE
+ *    the box passes straight through (`pointerEvents="box-none"`) for smooth scrolling & pinch-zoom.
  */
 export function NativeCropOverlay({
   rect,
@@ -100,6 +110,8 @@ export function NativeCropOverlay({
   onChange,
   onCommit,
 }: NativeCropOverlayProps) {
+  const [activeMode, setActiveMode] = useState<CropHandleMode | null>(null);
+
   const latestRef = useRef({
     rect,
     containerWidth,
@@ -117,7 +129,11 @@ export function NativeCropOverlay({
     onCommit,
   };
 
-  const dragOriginRef = useRef<ViewportCropRect | null>(null);
+  const dragStartRef = useRef<{
+    orig: ViewportCropRect;
+    pageX: number;
+    pageY: number;
+  } | null>(null);
   const currentDraftRef = useRef<ViewportCropRect>(rect);
   currentDraftRef.current = rect;
 
@@ -132,25 +148,34 @@ export function NativeCropOverlay({
         onMoveShouldSetPanResponderCapture: (evt) => evt.nativeEvent.touches.length === 1,
         onPanResponderTerminationRequest: () => false,
         onShouldBlockNativeResponder: () => true,
-        onPanResponderGrant: () => {
-          dragOriginRef.current = { ...latestRef.current.rect };
+        onPanResponderGrant: (evt) => {
+          const pt = evt.nativeEvent.touches[0] ?? evt.nativeEvent;
+          dragStartRef.current = {
+            orig: { ...latestRef.current.rect },
+            pageX: pt.pageX,
+            pageY: pt.pageY,
+          };
           currentDraftRef.current = { ...latestRef.current.rect };
+          setActiveMode(mode);
         },
-        onPanResponderMove: (evt, gestureState) => {
+        onPanResponderMove: (evt) => {
           if (evt.nativeEvent.touches.length > 1) return;
-          const orig = dragOriginRef.current;
-          if (!orig) return;
+          const start = dragStartRef.current;
+          if (!start) return;
+          const pt = evt.nativeEvent.touches[0] ?? evt.nativeEvent;
           const { containerWidth: cw, containerHeight: ch, bottomReservedPx: br } = latestRef.current;
           if (cw <= 10 || ch <= 10) return;
-          const minX = Math.min(0.08, EDGE_SAFE_PX / cw);
+          const dxPx = pt.pageX - start.pageX;
+          const dyPx = pt.pageY - start.pageY;
+          const minX = Math.min(0.06, EDGE_SAFE_PX / cw);
           const maxRight = Math.max(minX + MIN_W, 1 - minX);
-          const minY = Math.min(0.06, EDGE_SAFE_PX / ch);
-          const maxBottom = Math.max(minY + MIN_H + 0.08, Math.min(0.98, (ch - br) / ch));
+          const minY = Math.min(0.05, EDGE_SAFE_PX / ch);
+          const maxBottom = Math.max(minY + MIN_H + 0.06, Math.min(0.98, (ch - br) / ch));
           const next = computeNextRect(
-            orig,
+            start.orig,
             mode,
-            gestureState.dx / cw,
-            gestureState.dy / ch,
+            dxPx / cw,
+            dyPx / ch,
             minX,
             maxRight,
             minY,
@@ -160,14 +185,16 @@ export function NativeCropOverlay({
           latestRef.current.onChange(next);
         },
         onPanResponderRelease: () => {
-          if (dragOriginRef.current) {
-            dragOriginRef.current = null;
+          setActiveMode(null);
+          if (dragStartRef.current) {
+            dragStartRef.current = null;
             latestRef.current.onCommit(currentDraftRef.current);
           }
         },
         onPanResponderTerminate: () => {
-          if (dragOriginRef.current) {
-            dragOriginRef.current = null;
+          setActiveMode(null);
+          if (dragStartRef.current) {
+            dragStartRef.current = null;
             latestRef.current.onCommit(currentDraftRef.current);
           }
         },
@@ -178,14 +205,43 @@ export function NativeCropOverlay({
 
   if (containerWidth <= 10 || containerHeight <= 10) return null;
 
-  const leftPx = Math.round(rect.x * containerWidth);
-  const topPx = Math.round(rect.y * containerHeight);
-  const boxW = Math.max(36, Math.round(rect.w * containerWidth));
-  const boxH = Math.max(28, Math.round(rect.h * containerHeight));
-  const rightPx = Math.min(containerWidth, leftPx + boxW);
-  const bottomPx = Math.min(containerHeight, topPx + boxH);
+  const cw = containerWidth;
+  const ch = containerHeight;
+  const leftPx = Math.round(rect.x * cw);
+  const topPx = Math.round(rect.y * ch);
+  const boxW = Math.max(44, Math.round(rect.w * cw));
+  const boxH = Math.max(36, Math.round(rect.h * ch));
+  const rightPx = Math.min(cw, leftPx + boxW);
+  const bottomPx = Math.min(ch, topPx + boxH);
   const pillInside = topPx < 28;
   const displayLabel = sizeLabel || `${Math.round(rect.w * 100)}% × ${Math.round(rect.h * 100)}%`;
+  const frameBorderColor = activeMode ? "#38bdf8" : "#ffffff";
+
+  // Full-screen-relative positive coordinates for all 9 touch hitboxes (NEVER clipped by inner parent!)
+  const halfC = CORNER_HIT / 2;
+  const halfE = EDGE_HIT / 2;
+  const nwLeft = safeClamp(leftPx - halfC, 0, cw - CORNER_HIT);
+  const nwTop = safeClamp(topPx - halfC, 0, ch - CORNER_HIT);
+  const neLeft = safeClamp(rightPx - halfC, 0, cw - CORNER_HIT);
+  const neTop = safeClamp(topPx - halfC, 0, ch - CORNER_HIT);
+  const swLeft = safeClamp(leftPx - halfC, 0, cw - CORNER_HIT);
+  const swTop = safeClamp(bottomPx - halfC, 0, ch - CORNER_HIT);
+  const seLeft = safeClamp(rightPx - halfC, 0, cw - CORNER_HIT);
+  const seTop = safeClamp(bottomPx - halfC, 0, ch - CORNER_HIT);
+
+  const horizEdgeLeft = Math.min(cw - 24, leftPx + halfC);
+  const horizEdgeW = Math.max(24, boxW - CORNER_HIT);
+  const vertEdgeTop = Math.min(ch - 24, topPx + halfC);
+  const vertEdgeH = Math.max(24, boxH - CORNER_HIT);
+
+  const nTop = safeClamp(topPx - halfE, 0, ch - EDGE_HIT);
+  const sTop = safeClamp(bottomPx - halfE, 0, ch - EDGE_HIT);
+  const wLeft = safeClamp(leftPx - halfE, 0, cw - EDGE_HIT);
+  const eLeft = safeClamp(rightPx - halfE, 0, cw - EDGE_HIT);
+
+  const moveInset = 22;
+  const moveW = Math.max(0, boxW - moveInset * 2);
+  const moveH = Math.max(0, boxH - moveInset * 2);
 
   return (
     <View
@@ -199,27 +255,27 @@ export function NativeCropOverlay({
         zIndex: 15,
       }}
     >
-      {/* 4 non-blocking translucent dim masks around the bright crop window */}
+      {/* 1. 4 non-blocking translucent dim masks around the bright crop window */}
       <View
         pointerEvents="none"
-        style={{ position: "absolute", top: 0, left: 0, right: 0, height: Math.max(0, topPx), backgroundColor: MASK_COLOR }}
+        style={{ position: "absolute", top: 0, left: 0, right: 0, height: Math.max(0, topPx), backgroundColor: MASK_COLOR, zIndex: 5 }}
       />
       <View
         pointerEvents="none"
-        style={{ position: "absolute", top: bottomPx, left: 0, right: 0, bottom: 0, backgroundColor: MASK_COLOR }}
+        style={{ position: "absolute", top: bottomPx, left: 0, right: 0, bottom: 0, backgroundColor: MASK_COLOR, zIndex: 5 }}
       />
       <View
         pointerEvents="none"
-        style={{ position: "absolute", top: topPx, left: 0, width: Math.max(0, leftPx), height: boxH, backgroundColor: MASK_COLOR }}
+        style={{ position: "absolute", top: topPx, left: 0, width: Math.max(0, leftPx), height: boxH, backgroundColor: MASK_COLOR, zIndex: 5 }}
       />
       <View
         pointerEvents="none"
-        style={{ position: "absolute", top: topPx, left: rightPx, right: 0, height: boxH, backgroundColor: MASK_COLOR }}
+        style={{ position: "absolute", top: topPx, left: rightPx, right: 0, height: boxH, backgroundColor: MASK_COLOR, zIndex: 5 }}
       />
 
-      {/* Bright adjustable crop window */}
+      {/* 2. Purely visual bright crop frame + grid + L-brackets + edge bars (pointerEvents="none") */}
       <View
-        pointerEvents="box-none"
+        pointerEvents="none"
         style={{
           position: "absolute",
           left: leftPx,
@@ -227,13 +283,12 @@ export function NativeCropOverlay({
           width: boxW,
           height: boxH,
           borderWidth: 2,
-          borderColor: "#ffffff",
+          borderColor: frameBorderColor,
           borderRadius: 3,
+          zIndex: 10,
         }}
       >
-        {/* Subtle outer accent outline + rule-of-thirds grid */}
         <View
-          pointerEvents="none"
           style={{
             position: "absolute",
             top: -3,
@@ -246,26 +301,13 @@ export function NativeCropOverlay({
             opacity: 0.9,
           }}
         />
-        <View
-          pointerEvents="none"
-          style={{ position: "absolute", left: "33.3%", top: 0, bottom: 0, width: 1, backgroundColor: "rgba(255,255,255,0.28)" }}
-        />
-        <View
-          pointerEvents="none"
-          style={{ position: "absolute", left: "66.6%", top: 0, bottom: 0, width: 1, backgroundColor: "rgba(255,255,255,0.28)" }}
-        />
-        <View
-          pointerEvents="none"
-          style={{ position: "absolute", top: "33.3%", left: 0, right: 0, height: 1, backgroundColor: "rgba(255,255,255,0.28)" }}
-        />
-        <View
-          pointerEvents="none"
-          style={{ position: "absolute", top: "66.6%", left: 0, right: 0, height: 1, backgroundColor: "rgba(255,255,255,0.28)" }}
-        />
+        <View style={{ position: "absolute", left: "33.3%", top: 0, bottom: 0, width: 1, backgroundColor: "rgba(255,255,255,0.28)" }} />
+        <View style={{ position: "absolute", left: "66.6%", top: 0, bottom: 0, width: 1, backgroundColor: "rgba(255,255,255,0.28)" }} />
+        <View style={{ position: "absolute", top: "33.3%", left: 0, right: 0, height: 1, backgroundColor: "rgba(255,255,255,0.28)" }} />
+        <View style={{ position: "absolute", top: "66.6%", left: 0, right: 0, height: 1, backgroundColor: "rgba(255,255,255,0.28)" }} />
 
-        {/* Compact dimension pill */}
+        {/* Dimension pill */}
         <View
-          pointerEvents="none"
           style={{
             position: "absolute",
             left: 4,
@@ -279,158 +321,147 @@ export function NativeCropOverlay({
           <Text style={{ color: "#ffffff", fontSize: 10.5, fontWeight: "700" }}>{displayLabel}</Text>
         </View>
 
-        {/* Interior drag-to-move zone (synchronous RN responder blocks host sidebar swipe!) */}
+        {/* Visual Corner L-Brackets */}
+        <View style={{ position: "absolute", left: -2, top: -2, width: 20, height: 20, borderTopWidth: 4, borderLeftWidth: 4, borderColor: frameBorderColor, borderTopLeftRadius: 2 }} />
+        <View style={{ position: "absolute", right: -2, top: -2, width: 20, height: 20, borderTopWidth: 4, borderRightWidth: 4, borderColor: frameBorderColor, borderTopRightRadius: 2 }} />
+        <View style={{ position: "absolute", left: -2, bottom: -2, width: 20, height: 20, borderBottomWidth: 4, borderLeftWidth: 4, borderColor: frameBorderColor, borderBottomLeftRadius: 2 }} />
+        <View style={{ position: "absolute", right: -2, bottom: -2, width: 20, height: 20, borderBottomWidth: 4, borderRightWidth: 4, borderColor: frameBorderColor, borderBottomRightRadius: 2 }} />
+
+        {/* Visual Edge Midpoint Pills */}
+        <View style={{ position: "absolute", top: -3, left: "50%", marginLeft: -15, width: 30, height: 5, borderRadius: 2.5, backgroundColor: frameBorderColor, borderWidth: 0.5, borderColor: "rgba(15,23,42,0.55)" }} />
+        <View style={{ position: "absolute", bottom: -3, left: "50%", marginLeft: -15, width: 30, height: 5, borderRadius: 2.5, backgroundColor: frameBorderColor, borderWidth: 0.5, borderColor: "rgba(15,23,42,0.55)" }} />
+        <View style={{ position: "absolute", left: -3, top: "50%", marginTop: -15, width: 5, height: 30, borderRadius: 2.5, backgroundColor: frameBorderColor, borderWidth: 0.5, borderColor: "rgba(15,23,42,0.55)" }} />
+        <View style={{ position: "absolute", right: -3, top: "50%", marginTop: -15, width: 5, height: 30, borderRadius: 2.5, backgroundColor: frameBorderColor, borderWidth: 0.5, borderColor: "rgba(15,23,42,0.55)" }} />
+      </View>
+
+      {/* 3. Interior Move Touch Target (direct child of full-screen overlay, collapsable={false}, non-zero alpha!) */}
+      {moveW > 12 && moveH > 12 ? (
         <View
+          collapsable={false}
           {...responders.move.panHandlers}
           style={{
             position: "absolute",
-            top: 14,
-            left: 14,
-            right: 14,
-            bottom: 14,
+            left: leftPx + moveInset,
+            top: topPx + moveInset,
+            width: moveW,
+            height: moveH,
+            backgroundColor: activeMode === "move" ? "rgba(56, 189, 248, 0.08)" : HIT_FILL_IDLE,
+            zIndex: 20,
           }}
         />
+      ) : null}
 
-        {/* 4 Edge Midpoint Handles */}
-        <View
-          {...responders.n.panHandlers}
-          style={{
-            position: "absolute",
-            top: -12,
-            left: "50%",
-            marginLeft: -24,
-            width: 48,
-            height: 28,
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <View style={{ width: 26, height: 4, borderRadius: 2, backgroundColor: "#ffffff", borderWidth: 0.5, borderColor: "rgba(15,23,42,0.55)" }} />
-        </View>
-        <View
-          {...responders.s.panHandlers}
-          style={{
-            position: "absolute",
-            bottom: -12,
-            left: "50%",
-            marginLeft: -24,
-            width: 48,
-            height: 28,
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <View style={{ width: 26, height: 4, borderRadius: 2, backgroundColor: "#ffffff", borderWidth: 0.5, borderColor: "rgba(15,23,42,0.55)" }} />
-        </View>
-        <View
-          {...responders.w.panHandlers}
-          style={{
-            position: "absolute",
-            left: -12,
-            top: "50%",
-            marginTop: -24,
-            width: 28,
-            height: 48,
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <View style={{ width: 4, height: 26, borderRadius: 2, backgroundColor: "#ffffff", borderWidth: 0.5, borderColor: "rgba(15,23,42,0.55)" }} />
-        </View>
-        <View
-          {...responders.e.panHandlers}
-          style={{
-            position: "absolute",
-            right: -12,
-            top: "50%",
-            marginTop: -24,
-            width: 28,
-            height: 48,
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <View style={{ width: 4, height: 26, borderRadius: 2, backgroundColor: "#ffffff", borderWidth: 0.5, borderColor: "rgba(15,23,42,0.55)" }} />
-        </View>
+      {/* 4. 4 Full-Length Edge Resize Touch Strips (44dp thick across entire edge!) */}
+      <View
+        collapsable={false}
+        {...responders.n.panHandlers}
+        style={{
+          position: "absolute",
+          left: horizEdgeLeft,
+          top: nTop,
+          width: horizEdgeW,
+          height: EDGE_HIT,
+          backgroundColor: activeMode === "n" ? HIT_FILL_ACTIVE : HIT_FILL_IDLE,
+          zIndex: 25,
+        }}
+      />
+      <View
+        collapsable={false}
+        {...responders.s.panHandlers}
+        style={{
+          position: "absolute",
+          left: horizEdgeLeft,
+          top: sTop,
+          width: horizEdgeW,
+          height: EDGE_HIT,
+          backgroundColor: activeMode === "s" ? HIT_FILL_ACTIVE : HIT_FILL_IDLE,
+          zIndex: 25,
+        }}
+      />
+      <View
+        collapsable={false}
+        {...responders.w.panHandlers}
+        style={{
+          position: "absolute",
+          left: wLeft,
+          top: vertEdgeTop,
+          width: EDGE_HIT,
+          height: vertEdgeH,
+          backgroundColor: activeMode === "w" ? HIT_FILL_ACTIVE : HIT_FILL_IDLE,
+          zIndex: 25,
+        }}
+      />
+      <View
+        collapsable={false}
+        {...responders.e.panHandlers}
+        style={{
+          position: "absolute",
+          left: eLeft,
+          top: vertEdgeTop,
+          width: EDGE_HIT,
+          height: vertEdgeH,
+          backgroundColor: activeMode === "e" ? HIT_FILL_ACTIVE : HIT_FILL_IDLE,
+          zIndex: 25,
+        }}
+      />
 
-        {/* 4 Corner L-Bracket Handles (44x44dp touch targets, synchronous RN responder) */}
-        <View
-          {...responders.nw.panHandlers}
-          style={{ position: "absolute", left: -14, top: -14, width: 44, height: 44 }}
-        >
-          <View
-            pointerEvents="none"
-            style={{
-              position: "absolute",
-              left: 12,
-              top: 12,
-              width: 18,
-              height: 18,
-              borderTopWidth: 3.5,
-              borderLeftWidth: 3.5,
-              borderColor: "#ffffff",
-              borderTopLeftRadius: 2,
-            }}
-          />
-        </View>
-        <View
-          {...responders.ne.panHandlers}
-          style={{ position: "absolute", right: -14, top: -14, width: 44, height: 44 }}
-        >
-          <View
-            pointerEvents="none"
-            style={{
-              position: "absolute",
-              right: 12,
-              top: 12,
-              width: 18,
-              height: 18,
-              borderTopWidth: 3.5,
-              borderRightWidth: 3.5,
-              borderColor: "#ffffff",
-              borderTopRightRadius: 2,
-            }}
-          />
-        </View>
-        <View
-          {...responders.sw.panHandlers}
-          style={{ position: "absolute", left: -14, bottom: -14, width: 44, height: 44 }}
-        >
-          <View
-            pointerEvents="none"
-            style={{
-              position: "absolute",
-              left: 12,
-              bottom: 12,
-              width: 18,
-              height: 18,
-              borderBottomWidth: 3.5,
-              borderLeftWidth: 3.5,
-              borderColor: "#ffffff",
-              borderBottomLeftRadius: 2,
-            }}
-          />
-        </View>
-        <View
-          {...responders.se.panHandlers}
-          style={{ position: "absolute", right: -14, bottom: -14, width: 44, height: 44 }}
-        >
-          <View
-            pointerEvents="none"
-            style={{
-              position: "absolute",
-              right: 12,
-              bottom: 12,
-              width: 18,
-              height: 18,
-              borderBottomWidth: 3.5,
-              borderRightWidth: 3.5,
-              borderColor: "#ffffff",
-              borderBottomRightRadius: 2,
-            }}
-          />
-        </View>
-      </View>
+      {/* 5. 4 Huge 52x52dp Corner Resize Touch Targets (highest zIndex, 100% inside screen bounds!) */}
+      <View
+        collapsable={false}
+        {...responders.nw.panHandlers}
+        style={{
+          position: "absolute",
+          left: nwLeft,
+          top: nwTop,
+          width: CORNER_HIT,
+          height: CORNER_HIT,
+          borderRadius: 10,
+          backgroundColor: activeMode === "nw" ? HIT_FILL_ACTIVE : HIT_FILL_IDLE,
+          zIndex: 30,
+        }}
+      />
+      <View
+        collapsable={false}
+        {...responders.ne.panHandlers}
+        style={{
+          position: "absolute",
+          left: neLeft,
+          top: neTop,
+          width: CORNER_HIT,
+          height: CORNER_HIT,
+          borderRadius: 10,
+          backgroundColor: activeMode === "ne" ? HIT_FILL_ACTIVE : HIT_FILL_IDLE,
+          zIndex: 30,
+        }}
+      />
+      <View
+        collapsable={false}
+        {...responders.sw.panHandlers}
+        style={{
+          position: "absolute",
+          left: swLeft,
+          top: swTop,
+          width: CORNER_HIT,
+          height: CORNER_HIT,
+          borderRadius: 10,
+          backgroundColor: activeMode === "sw" ? HIT_FILL_ACTIVE : HIT_FILL_IDLE,
+          zIndex: 30,
+        }}
+      />
+      <View
+        collapsable={false}
+        {...responders.se.panHandlers}
+        style={{
+          position: "absolute",
+          left: seLeft,
+          top: seTop,
+          width: CORNER_HIT,
+          height: CORNER_HIT,
+          borderRadius: 10,
+          backgroundColor: activeMode === "se" ? HIT_FILL_ACTIVE : HIT_FILL_IDLE,
+          zIndex: 30,
+        }}
+      />
     </View>
   );
 }

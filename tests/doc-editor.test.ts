@@ -1772,6 +1772,8 @@ describe("Dark Doc Editor core engine", () => {
     expect(cropSrc).toContain("onPanResponderTerminationRequest: () => false");
     expect(cropSrc).toContain("onShouldBlockNativeResponder: () => true");
     expect(cropSrc).toContain('pointerEvents="box-none"');
+    expect(cropSrc).toContain("collapsable={false}");
+    expect(cropSrc).toContain("pt.pageX - start.pageX");
 
     const webSrc = await readFile(path.join(process.cwd(), "client/web.ts"), "utf8");
     expect(webSrc).toContain("function pruneResolvedVisualMarkers(");
