@@ -1,11 +1,71 @@
 import { tr, type UiLocale } from "./i18n";
-import type { DocSummary } from "./types";
+import { type DocSummary, isSlideExt } from "./types";
+
+export type DocCategoryFilter = "all" | "word" | "ppt";
 
 const TEMP_OR_ARCHIVE_RE =
   /(?:^|\/)(?:过程文件|备份|历史版本|旧版|归档|草稿|临时|backup|backups|bak|archive|archives|old|tmp|temp|drafts?)(?:\/|$)|(?:_bak|\.bak|备份|副本|废稿|旧版|_old|-old|初版备份|测试稿|\(1\)|\(2\)|（1）|（2）)/i;
 
 export function isTempOrBackupDoc(doc: Pick<DocSummary, "relPath" | "name" | "folder">): boolean {
   return TEMP_OR_ARCHIVE_RE.test(doc.relPath) || TEMP_OR_ARCHIVE_RE.test(doc.name);
+}
+
+export function matchesDocCategory(doc: Pick<DocSummary, "ext">, category: DocCategoryFilter): boolean {
+  if (category === "all") return true;
+  const slide = isSlideExt(doc.ext);
+  return category === "ppt" ? slide : !slide;
+}
+
+export function formatDocTypeBadge(ext: string): { label: string; isSlide: boolean } {
+  return {
+    label: ext.toUpperCase(),
+    isSlide: isSlideExt(ext),
+  };
+}
+
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 KB";
+  if (bytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+  const mb = bytes / (1024 * 1024);
+  return `${mb >= 10 ? Math.round(mb) : mb.toFixed(1)} MB`;
+}
+
+export function formatExactDateTime(mtimeMs: number): string {
+  const d = new Date(mtimeMs);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function formatModifiedDateTime(
+  mtimeMs: number,
+  now: number = Date.now(),
+  locale: UiLocale | string = "zh-CN",
+): string {
+  const d = new Date(mtimeMs);
+  const today = new Date(now);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (
+    d.getFullYear() === today.getFullYear() &&
+    d.getMonth() === today.getMonth() &&
+    d.getDate() === today.getDate()
+  ) {
+    return tr(locale, "time.today", { hm });
+  }
+  const yesterday = new Date(now - 86_400_000);
+  if (
+    d.getFullYear() === yesterday.getFullYear() &&
+    d.getMonth() === yesterday.getMonth() &&
+    d.getDate() === yesterday.getDate()
+  ) {
+    return tr(locale, "time.yesterday", { hm });
+  }
+  if (d.getFullYear() === today.getFullYear()) {
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`;
+  }
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
 export function docPendingCount(doc: Pick<DocSummary, "openAnnotations" | "nativeComments" | "pendingUserEdits">): number {

@@ -122,9 +122,11 @@ export interface ScannedDoc {
 export async function scanWorkspaceDocs(root: string, maxFiles = 300): Promise<ScannedDoc[]> {
   const results: ScannedDoc[] = [];
   const realRoot = await realpath(root).catch(() => root);
+  // Scan generously before sorting by mtimeMs so newly modified PPT/Word files in later folders are never dropped.
+  const maxScan = Math.max(maxFiles * 6, 2000);
 
   async function walk(dir: string, depth: number): Promise<void> {
-    if (depth > 10 || results.length >= maxFiles) return;
+    if (depth > 10 || results.length >= maxScan) return;
     let entries;
     try {
       entries = await readdir(dir, { withFileTypes: true });
@@ -132,7 +134,7 @@ export async function scanWorkspaceDocs(root: string, maxFiles = 300): Promise<S
       return;
     }
     for (const entry of entries) {
-      if (results.length >= maxFiles) return;
+      if (results.length >= maxScan) return;
       if (entry.name.startsWith("~$") || entry.name.startsWith(".~lock")) continue;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
@@ -177,5 +179,5 @@ export async function scanWorkspaceDocs(root: string, maxFiles = 300): Promise<S
 
   await walk(realRoot, 0);
   results.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return results;
+  return results.length > maxFiles ? results.slice(0, maxFiles) : results;
 }

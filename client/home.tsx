@@ -8,12 +8,22 @@ import {
 import { Icon, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { type ComponentType, useState } from "react";
-import { ActivityIndicator, Platform, Pressable, ScrollView, Text, TextInput, View } from "react-native";
-import { formatRelativeTime, isTempOrBackupDoc, matchesDocQuery } from "../shared/doc-organize";
+import { ActivityIndicator, Platform, Pressable, ScrollView, Text, View } from "react-native";
+import {
+  type DocCategoryFilter,
+  docPendingCount,
+  formatDocTypeBadge,
+  formatFileSize,
+  formatModifiedDateTime,
+  isTempOrBackupDoc,
+  matchesDocCategory,
+  matchesDocQuery,
+} from "../shared/doc-organize";
 import { getEngineStatusRpc, listHomeRpc } from "../shared/rpc";
 import { DEFAULT_SETTINGS, editorSettings } from "../shared/settings";
 import { DOC_SCREEN_ID, HOME_SCREEN_ID, SETTINGS_ID } from "./handoff";
 import { usePluginI18n } from "./i18n";
+import { ImeSafeTextInput } from "./ime-safe-input";
 import { NativeDocEditor } from "./native-editor";
 import { useDocEditorApi } from "./panel";
 import { WebDocWorkspaceHost } from "./web-workspace";
@@ -37,12 +47,15 @@ export function createHomeScreen(client: PluginClientContext): ComponentType<Plu
     const callListHome = useRpc(listHomeRpc);
     const callEngineStatus = useRpc(getEngineStatusRpc);
     const [filter, setFilter] = useState("");
+    const [filterResetSeq, setFilterResetSeq] = useState(0);
+    const [category, setCategory] = useState<DocCategoryFilter>("all");
     const [hideTemp, setHideTemp] = useState(true);
 
     const homeQuery = useQuery({
       queryKey: ["dark-doc-editor", "home"],
       queryFn: () => callListHome({}),
-      refetchInterval: 10_000,
+      refetchInterval: 30_000,
+      retry: 1,
     });
 
     const engineQuery = useQuery({
@@ -53,11 +66,13 @@ export function createHomeScreen(client: PluginClientContext): ComponentType<Plu
 
     const workspaces = homeQuery.data?.workspaces ?? [];
     const hasQuery = filter.trim().length > 0;
+    const totalAllRawDocs = workspaces.reduce((sum, ws) => sum + ws.documents.length, 0);
     const totalTempCount = workspaces.reduce(
       (sum, ws) => sum + ws.documents.filter((d) => isTempOrBackupDoc(d)).length,
       0,
     );
-    const visibleWorkspaces = workspaces
+
+    const baseWorkspaces = workspaces
       .map((ws) => ({
         ...ws,
         documents: ws.documents.filter((d) => {
@@ -74,7 +89,33 @@ export function createHomeScreen(client: PluginClientContext): ComponentType<Plu
       }))
       .filter((ws) => ws.documents.length > 0);
 
+    let allCategoryCount = 0;
+    let wordCategoryCount = 0;
+    let pptCategoryCount = 0;
+    for (const ws of baseWorkspaces) {
+      for (const d of ws.documents) {
+        allCategoryCount += 1;
+        if (matchesDocCategory(d, "ppt")) pptCategoryCount += 1;
+        else wordCategoryCount += 1;
+      }
+    }
+
+    const visibleWorkspaces = baseWorkspaces
+      .map((ws) => ({
+        ...ws,
+        documents: ws.documents.filter((d) => matchesDocCategory(d, category)),
+      }))
+      .filter((ws) => ws.documents.length > 0)
+      .sort((a, b) => (b.documents[0]?.mtimeMs ?? 0) - (a.documents[0]?.mtimeMs ?? 0));
+
     const totalDocs = visibleWorkspaces.reduce((sum, ws) => sum + ws.documents.length, 0);
+    const slideAccent = colors.statusWarning ?? colors.accent;
+
+    const categoryChips: Array<{ id: DocCategoryFilter; label: string; isSlide?: boolean }> = [
+      { id: "all", label: t("home.filterAll", { count: allCategoryCount }) },
+      { id: "word", label: t("home.filterWord", { count: wordCategoryCount }) },
+      { id: "ppt", label: t("home.filterPpt", { count: pptCategoryCount }), isSlide: true },
+    ];
 
     return (
       <ScrollView
@@ -153,47 +194,72 @@ export function createHomeScreen(client: PluginClientContext): ComponentType<Plu
         ) : null}
 
         <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}>
-          <TextInput
-            value={filter}
-            onChangeText={setFilter}
-            placeholder={
-              layout.compact
-                ? t("home.searchCompact", { count: totalDocs })
-                : t("home.searchFull")
-            }
-            placeholderTextColor={colors.foregroundMuted}
+          <View
             style={{
               flex: 1,
+              flexDirection: "row",
+              alignItems: "center",
               backgroundColor: colors.surface1,
-              color: colors.foreground,
               borderColor: colors.border,
               borderWidth: 1,
               borderRadius: 8,
-              paddingHorizontal: 10,
-              paddingVertical: layout.compact ? 8 : 9,
-              fontSize: 13.5,
-            }}
-          />
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setHideTemp((v) => !v)}
-            style={{
-              paddingHorizontal: layout.compact ? 9 : 10,
-              paddingVertical: layout.compact ? 8 : 9,
-              borderRadius: 8,
-              borderWidth: 1,
-              borderColor: hideTemp ? colors.accent : colors.border,
-              backgroundColor: hideTemp ? colors.surface2 : colors.surface1,
+              paddingRight: filter ? 6 : 0,
             }}
           >
-            <Text style={{ color: colors.foreground, fontSize: 12 }}>
-              {hideTemp
-                ? layout.compact
-                  ? t("home.hideTempCompact")
-                  : t("home.hideTempFull", { count: totalTempCount })
-                : t("home.showTemp")}
-            </Text>
+            <ImeSafeTextInput
+              initialValue={filter}
+              resetKey={filterResetSeq}
+              onValueChange={setFilter}
+              placeholder={
+                layout.compact
+                  ? t("home.searchCompact", { count: allCategoryCount })
+                  : t("home.searchFull")
+              }
+              placeholderTextColor={colors.foregroundMuted}
+              style={{
+                flex: 1,
+                color: colors.foreground,
+                paddingHorizontal: 10,
+                paddingVertical: layout.compact ? 8 : 9,
+                fontSize: 13.5,
+              }}
+            />
+            {filter ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => {
+                  setFilter("");
+                  setFilterResetSeq((n) => n + 1);
+                }}
+                style={{ padding: 4 }}
+              >
+                <Icon name="X" size={14} color={colors.foregroundMuted} />
+              </Pressable>
+            ) : null}
+          </View>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("home.refreshBtn")}
+            onPress={() => void homeQuery.refetch()}
+            style={{
+              width: 36,
+              height: 36,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: colors.border,
+              backgroundColor: colors.surface1,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            {homeQuery.isFetching ? (
+              <ActivityIndicator size="small" color={colors.accent} />
+            ) : (
+              <Icon name="RefreshCw" size={15} color={colors.foreground} />
+            )}
           </Pressable>
+
           {layout.compact ? (
             <Pressable
               accessibilityRole="button"
@@ -215,6 +281,101 @@ export function createHomeScreen(client: PluginClientContext): ComponentType<Plu
           ) : null}
         </View>
 
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+          {categoryChips.map((chip) => {
+            const active = category === chip.id;
+            const activeColor = chip.isSlide ? slideAccent : colors.accent;
+            return (
+              <Pressable
+                key={chip.id}
+                accessibilityRole="button"
+                onPress={() => setCategory(chip.id)}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: 999,
+                  borderWidth: 1,
+                  borderColor: active ? activeColor : colors.border,
+                  backgroundColor: active ? colors.surface2 : colors.surface1,
+                }}
+              >
+                <Text
+                  style={{
+                    color: active ? activeColor : colors.foreground,
+                    fontSize: 12,
+                    fontWeight: active ? "700" : "500",
+                  }}
+                >
+                  {chip.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setHideTemp((v) => !v)}
+            style={{
+              marginLeft: "auto",
+              paddingHorizontal: 9,
+              paddingVertical: 5,
+              borderRadius: 999,
+              borderWidth: 1,
+              borderColor: hideTemp && !hasQuery ? colors.accent : colors.border,
+              backgroundColor: hideTemp && !hasQuery ? colors.surface2 : colors.surface1,
+            }}
+          >
+            <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, fontWeight: "500" }}>
+              {hideTemp
+                ? layout.compact
+                  ? t("home.hideTempCompact")
+                  : t("home.hideTempFull", { count: totalTempCount })
+                : t("home.showTemp")}
+            </Text>
+          </Pressable>
+        </View>
+
+        {homeQuery.isError ? (
+          <View
+            style={{
+              backgroundColor: colors.surface1,
+              borderColor: colors.statusDanger,
+              borderWidth: 1,
+              borderRadius: 10,
+              padding: 12,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+            }}
+          >
+            <Text style={{ flex: 1, color: colors.statusDanger, fontSize: 12.5 }}>
+              {t("home.loadError", {
+                error:
+                  homeQuery.error instanceof Error
+                    ? homeQuery.error.message
+                    : String(homeQuery.error),
+              })}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => void homeQuery.refetch()}
+              style={{
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: 7,
+                backgroundColor: colors.surface2,
+                borderWidth: 1,
+                borderColor: colors.border,
+              }}
+            >
+              <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                {t("home.retryBtn")}
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+
         {homeQuery.isLoading ? (
           <View style={{ paddingVertical: 32, alignItems: "center", gap: 8 }}>
             <ActivityIndicator color={colors.accent} />
@@ -232,79 +393,127 @@ export function createHomeScreen(client: PluginClientContext): ComponentType<Plu
             }}
           >
             <Text style={{ color: colors.foreground, fontWeight: "600" }}>
-              {t("home.emptyTitle")}
+              {totalAllRawDocs > 0 ? t("home.emptyFilterTitle") : t("home.emptyTitle")}
             </Text>
             <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>
-              {t("home.emptyDesc")}
+              {totalAllRawDocs > 0 ? t("home.emptyFilterDesc") : t("home.emptyDesc")}
             </Text>
           </View>
         ) : (
-          visibleWorkspaces.map((ws) => (
-            <View key={ws.workspaceId} style={{ gap: 8 }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 12.5, fontWeight: "600" }}>
-                {ws.project}
-                {ws.workspace && ws.workspace !== ws.project ? ` · ${ws.workspace}` : ""} ({ws.documents.length})
-              </Text>
-              {ws.documents.map((doc) => {
-                const pending = doc.openAnnotations + doc.nativeComments;
-                return (
-                  <Pressable
-                    key={`${ws.workspaceId}:${doc.relPath}`}
-                    accessibilityRole="button"
-                    onPress={() =>
-                      openScreen({
-                        screenId: DOC_SCREEN_ID,
-                        params: { workspaceId: ws.workspaceId, relPath: doc.relPath },
-                      })
-                    }
-                    style={{
-                      backgroundColor: colors.surface1,
-                      borderColor: colors.border,
-                      borderWidth: 1,
-                      borderRadius: 10,
-                      padding: 13,
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
-                    }}
+          visibleWorkspaces.map((ws) => {
+            const latestMtime = ws.documents[0]?.mtimeMs;
+            return (
+              <View key={ws.workspaceId} style={{ gap: 7 }}>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    paddingHorizontal: 2,
+                  }}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={{ flex: 1, color: colors.foregroundMuted, fontSize: 12.5, fontWeight: "600" }}
                   >
-                    <View style={{ flex: 1, gap: 3 }}>
-                      <Text
-                        numberOfLines={1}
-                        style={{ color: colors.foreground, fontWeight: "600", fontSize: 14 }}
-                      >
-                        {doc.name}
-                      </Text>
-                      <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
-                        {doc.folder ? `${doc.folder}/ · ` : ""}
-                        {formatRelativeTime(doc.mtimeMs, undefined, locale)} ·{" "}
-                        {Math.max(1, Math.round(doc.size / 1024))} KB
-                      </Text>
-                    </View>
-                    {pending > 0 ? (
-                      <View
-                        style={{
-                          paddingHorizontal: 8,
-                          paddingVertical: 3,
-                          borderRadius: 999,
-                          backgroundColor: colors.accent,
-                        }}
-                      >
-                        <Text style={{ color: colors.accentForeground, fontSize: 11.5, fontWeight: "700" }}>
-                          {t("home.pendingCount", { count: pending })}
+                    {ws.project}
+                    {ws.workspace && ws.workspace !== ws.project ? ` · ${ws.workspace}` : ""} ({ws.documents.length})
+                  </Text>
+                  {latestMtime ? (
+                    <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                      {t("home.workspaceLatest", {
+                        time: formatModifiedDateTime(latestMtime, undefined, locale),
+                      })}
+                    </Text>
+                  ) : null}
+                </View>
+                {ws.documents.map((doc) => {
+                  const pending = docPendingCount(doc);
+                  const badge = formatDocTypeBadge(doc.ext);
+                  const badgeColor = badge.isSlide ? slideAccent : colors.accent;
+                  const isTemp = isTempOrBackupDoc(doc);
+                  return (
+                    <Pressable
+                      key={`${ws.workspaceId}:${doc.relPath}`}
+                      accessibilityRole="button"
+                      onPress={() =>
+                        openScreen({
+                          screenId: DOC_SCREEN_ID,
+                          params: { workspaceId: ws.workspaceId, relPath: doc.relPath },
+                        })
+                      }
+                      style={{
+                        backgroundColor: colors.surface1,
+                        borderColor: colors.border,
+                        borderWidth: 1,
+                        borderRadius: 10,
+                        paddingHorizontal: layout.compact ? 11 : 13,
+                        paddingVertical: layout.compact ? 10 : 12,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                      }}
+                    >
+                      <View style={{ flex: 1, gap: 4 }}>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                          <View
+                            style={{
+                              paddingHorizontal: 5,
+                              paddingVertical: 1.5,
+                              borderRadius: 4,
+                              borderWidth: 1,
+                              borderColor: badgeColor,
+                              backgroundColor: colors.surface2,
+                            }}
+                          >
+                            <Text style={{ color: badgeColor, fontSize: 10, fontWeight: "700" }}>
+                              {badge.label}
+                            </Text>
+                          </View>
+                          <Text
+                            numberOfLines={layout.compact ? 2 : 1}
+                            style={{
+                              flex: 1,
+                              color: colors.foreground,
+                              fontWeight: "600",
+                              fontSize: layout.compact ? 13.5 : 14,
+                            }}
+                          >
+                            {doc.name}
+                          </Text>
+                        </View>
+                        <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
+                          {formatModifiedDateTime(doc.mtimeMs, undefined, locale)} · {formatFileSize(doc.size)}
+                          {doc.folder ? ` · ${doc.folder}/` : ""}
+                          {isTemp ? ` · ${t("web.pickerTempBadge")}` : ""}
                         </Text>
                       </View>
-                    ) : (
-                      <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-                        {t("home.openAction")}
-                      </Text>
-                    )}
-                  </Pressable>
-                );
-              })}
-            </View>
-          ))
+                      {pending > 0 ? (
+                        <View
+                          style={{
+                            paddingHorizontal: 8,
+                            paddingVertical: 3,
+                            borderRadius: 999,
+                            backgroundColor: colors.accent,
+                          }}
+                        >
+                          <Text style={{ color: colors.accentForeground, fontSize: 11.5, fontWeight: "700" }}>
+                            {t("home.pendingCount", { count: pending })}
+                          </Text>
+                        </View>
+                      ) : (
+                        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+                          {t("home.openAction")}
+                        </Text>
+                      )}
+                    </Pressable>
+                  );
+                })}
+              </View>
+            );
+          })
         )}
       </ScrollView>
     );

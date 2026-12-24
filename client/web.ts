@@ -25,11 +25,17 @@ import {
   matchTextToBlock,
 } from "../shared/block-locate";
 import {
+  type DocCategoryFilter,
   docPendingCount,
+  formatDocTypeBadge,
+  formatExactDateTime,
+  formatFileSize,
+  formatModifiedDateTime,
   formatRelativeTime,
   groupDocsByFolder,
   groupDocsByRecency,
   isTempOrBackupDoc,
+  matchesDocCategory,
   matchesDocQuery,
 } from "../shared/doc-organize";
 import {
@@ -570,6 +576,14 @@ const EDITOR_CSS = `
   flex-direction: column;
   gap: 8px;
 }
+.dde-picker-search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.dde-picker-search-row .dde-input {
+  flex: 1;
+}
 .dde-picker-filters {
   display: flex;
   align-items: center;
@@ -636,6 +650,28 @@ const EDITOR_CSS = `
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+.dde-picker-row-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.dde-ext-badge {
+  flex-shrink: 0;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--dde-accent);
+  color: var(--dde-accent);
+  background: color-mix(in srgb, var(--dde-accent) 10%, var(--dde-surface));
+}
+.dde-ext-badge.slide {
+  border-color: var(--dde-warning);
+  color: var(--dde-warning);
+  background: color-mix(in srgb, var(--dde-warning) 12%, var(--dde-surface));
 }
 .dde-picker-row-title {
   font-size: 13px;
@@ -1695,6 +1731,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   let pickerEl: MinimalElement | null = null;
   let pickerQuery = "";
   let pickerView: PickerView = "recent";
+  let pickerCategory: DocCategoryFilter = "all";
   let pickerHideTemp = true;
   let pickerFocusIdx = 0;
   const collapsedFolders = new Set<string>();
@@ -2825,15 +2862,21 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     const backdrop = el("div", "dde-picker-backdrop");
     const panel = el("div", "dde-picker-panel");
     const top = el("div", "dde-picker-top");
+    const searchRow = el("div", "dde-picker-search-row");
     const searchInput = el("input", "dde-input");
     searchInput.placeholder = t("web.pickerSearchPlaceholder");
     searchInput.value = pickerQuery;
+
+    const refreshPickerBtn = el("button", "dde-btn subtle", "↻");
+    refreshPickerBtn.title = t("web.pickerRefreshTitle");
 
     const filtersBar = el("div", "dde-picker-filters");
     const listWrap = el("div", "dde-picker-list");
     const foot = el("div", "dde-picker-foot");
 
-    top.appendChild(searchInput);
+    searchRow.appendChild(searchInput);
+    searchRow.appendChild(refreshPickerBtn);
+    top.appendChild(searchRow);
     top.appendChild(filtersBar);
     panel.appendChild(top);
     panel.appendChild(listWrap);
@@ -2875,6 +2918,40 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       }
       filtersBar.appendChild(viewGroup);
 
+      // Base filter before category so All / Word / PPT counts stay accurate
+      const baseFiltered = documents.filter((d) => {
+        if (!matchesDocQuery(d, pickerQuery)) return false;
+        if (pickerView === "pending" && docPendingCount(d) === 0) return false;
+        if (!hasQuery && pickerHideTemp && isTempOrBackupDoc(d) && !pinnedDocs.has(d.relPath) && d.relPath !== selectedRelPath) {
+          return false;
+        }
+        return true;
+      });
+
+      let wordCount = 0;
+      let pptCount = 0;
+      for (const d of baseFiltered) {
+        if (matchesDocCategory(d, "ppt")) pptCount += 1;
+        else wordCount += 1;
+      }
+
+      const catGroup = el("div", "dde-group");
+      const cats: Array<{ id: DocCategoryFilter; label: string }> = [
+        { id: "all", label: t("home.filterAll", { count: baseFiltered.length }) },
+        { id: "word", label: t("home.filterWord", { count: wordCount }) },
+        { id: "ppt", label: t("home.filterPpt", { count: pptCount }) },
+      ];
+      for (const c of cats) {
+        const btn = el("button", `dde-btn${pickerCategory === c.id ? " active" : ""}`, c.label);
+        btn.addEventListener("click", () => {
+          pickerCategory = c.id;
+          pickerFocusIdx = 0;
+          renderPickerContent();
+        });
+        catGroup.appendChild(btn);
+      }
+      filtersBar.appendChild(catGroup);
+
       // Hide temp/backup toggle
       const hideBtn = el(
         "button",
@@ -2892,15 +2969,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       });
       filtersBar.appendChild(hideBtn);
 
-      // Filter documents
-      const filtered = documents.filter((d) => {
-        if (!matchesDocQuery(d, pickerQuery)) return false;
-        if (pickerView === "pending" && docPendingCount(d) === 0) return false;
-        if (!hasQuery && pickerHideTemp && isTempOrBackupDoc(d) && !pinnedDocs.has(d.relPath) && d.relPath !== selectedRelPath) {
-          return false;
-        }
-        return true;
-      });
+      const filtered = baseFiltered.filter((d) => matchesDocCategory(d, pickerCategory));
 
       flatSelectable = [];
 
@@ -2912,28 +2981,32 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         const isPinned = pinnedDocs.has(doc.relPath);
         const pending = docPendingCount(doc);
         const isTemp = isTempOrBackupDoc(doc);
+        const badge = formatDocTypeBadge(doc.ext);
 
         const row = el(
           "div",
           `dde-picker-row${isCurrent ? " current" : ""}${idx === pickerFocusIdx ? " kbd-active" : ""}`,
         );
         const mainCol = el("div", "dde-picker-row-main");
-        const titleLine = el("div", "dde-picker-row-title", doc.name);
+        const titleWrap = el("div", "dde-picker-row-title-wrap");
+        titleWrap.appendChild(el("span", `dde-ext-badge${badge.isSlide ? " slide" : ""}`, badge.label));
+        titleWrap.appendChild(el("div", "dde-picker-row-title", doc.name));
         const subParts = [
           doc.folder || t("group.rootShort"),
-          `.${doc.ext}`,
-          `${Math.max(1, Math.round(doc.size / 1024))} KB`,
+          formatFileSize(doc.size),
           isTemp ? t("web.pickerTempBadge") : null,
         ].filter(Boolean);
         const subLine = el("div", "dde-picker-row-sub", subParts.join(" · "));
-        mainCol.appendChild(titleLine);
+        mainCol.appendChild(titleWrap);
         mainCol.appendChild(subLine);
 
         const meta = el("div", "dde-picker-row-meta");
         if (pending > 0) {
           meta.appendChild(el("span", "dde-pill open", t("home.pendingCount", { count: pending })));
         }
-        meta.appendChild(el("span", undefined, formatRelativeTime(doc.mtimeMs, undefined, currentLocale)));
+        const timeEl = el("span", undefined, formatModifiedDateTime(doc.mtimeMs, undefined, currentLocale));
+        timeEl.title = `${formatExactDateTime(doc.mtimeMs)} (${formatRelativeTime(doc.mtimeMs, undefined, currentLocale)})`;
+        meta.appendChild(timeEl);
 
         const star = el("button", `dde-star-btn${isPinned ? " pinned" : ""}`, isPinned ? "★" : "☆");
         star.title = isPinned ? t("web.pickerUnpinTitle") : t("web.pickerPinTitle");
@@ -3030,6 +3103,23 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       }
     });
 
+    const triggerPickerRefresh = () => {
+      refreshPickerBtn.disabled = true;
+      refreshPickerBtn.textContent = "…";
+      void refreshList()
+        .then(() => {
+          if (destroyed) return;
+          renderToolbar();
+          if (pickerEl) renderPickerContent();
+        })
+        .catch(() => {})
+        .finally(() => {
+          refreshPickerBtn.disabled = false;
+          refreshPickerBtn.textContent = "↻";
+        });
+    };
+    refreshPickerBtn.addEventListener("click", triggerPickerRefresh);
+
     panel.addEventListener("click", (e) => e.stopPropagation());
     backdrop.addEventListener("click", closePicker);
     root.appendChild(backdrop);
@@ -3038,6 +3128,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     renderToolbar();
     renderPickerContent();
     searchInput.focus();
+    // Refresh workspace file list in background so newly added PPTX/DOCX files show up immediately
+    triggerPickerRefresh();
   }
 
   function syncZoomAndPaper(): void {

@@ -420,6 +420,32 @@ async function collectAllPptxParts(zip: JSZip): Promise<{
   return { spans, partXmlMap, nativeComments };
 }
 
+/**
+ * Fast lightweight PPTX badge inspection for directory listings & version polls:
+ * only reads the ZIP central directory + comment XML parts, skipping all slide/notes/media XMLs.
+ */
+export async function inspectPptxBadges(
+  buffer: Buffer,
+): Promise<{ nativeComments: Array<{ id: string; text: string; resolved: boolean }>; trackedChangesCount: number }> {
+  const zip = await JSZip.loadAsync(buffer);
+  const commentPaths = Object.keys(zip.files).filter((name) => /^ppt\/comments\/comment\d+\.xml$/i.test(name));
+  if (commentPaths.length === 0) {
+    return { nativeComments: [], trackedChangesCount: 0 };
+  }
+  const authorsXml = (await zip.file("ppt/commentAuthors.xml")?.async("string")) ?? null;
+  const authors = parseCommentAuthorsXml(authorsXml);
+  const nativeComments: Array<{ id: string; text: string; resolved: boolean }> = [];
+  for (const cmPath of commentPaths) {
+    const slideNum = Number.parseInt(/comment(\d+)\.xml$/i.exec(cmPath)?.[1] ?? "1", 10) || 1;
+    const cmXml = await zip.file(cmPath)?.async("string");
+    if (!cmXml) continue;
+    for (const c of parseSlideCommentsXml(cmXml, slideNum, authors, null)) {
+      nativeComments.push({ id: c.id, text: c.text, resolved: c.resolved });
+    }
+  }
+  return { nativeComments, trackedChangesCount: 0 };
+}
+
 export async function parsePptxBuffer(buffer: Buffer): Promise<ParsedDocx> {
   const zip = await JSZip.loadAsync(buffer);
   const { spans, nativeComments } = await collectAllPptxParts(zip);

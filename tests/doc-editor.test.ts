@@ -35,10 +35,15 @@ import {
   matchTextToBlock,
 } from "../shared/block-locate";
 import {
+  formatDocTypeBadge,
+  formatExactDateTime,
+  formatFileSize,
+  formatModifiedDateTime,
   formatRelativeTime,
   groupDocsByFolder,
   groupDocsByRecency,
   isTempOrBackupDoc,
+  matchesDocCategory,
   matchesDocQuery,
 } from "../shared/doc-organize";
 import { computeAndroidKeyboardInset } from "../shared/keyboard-inset";
@@ -59,10 +64,19 @@ import { sendMessageToAgent } from "../client/agents";
 import { computeNonEmptyTransition } from "../shared/ime-input";
 import { LocalBridgeServer, signJwtHs256 } from "../server/bridge";
 import { extractPptxFontNames } from "../server/fonts";
-import { computeBlockDiffs, parseDocxBuffer, parseOoxmlBuffer, patchDocxBuffer, patchOoxmlBuffer } from "../server/ooxml";
+import {
+  computeBlockDiffs,
+  inspectOoxmlBadges,
+  parseDocxBuffer,
+  parseOoxmlBuffer,
+  patchDocxBuffer,
+  patchOoxmlBuffer,
+} from "../server/ooxml";
 import { renderDocumentPages } from "../server/renderer";
 import {
+  clearOoxmlBadgeCache,
   editDocumentBlocks,
+  listWorkspaceDocSummaries,
   getDocumentVersionInfo,
   prepareAgentFeedback,
   prepareTargetedBlockDispatch,
@@ -1094,10 +1108,10 @@ describe("Dark Doc Editor core engine", () => {
     expect(computeNonEmptyTransition(true, "中文编辑测试")).toBeNull();
     expect(computeNonEmptyTransition(true, "   ")).toBe(false);
 
-    // 2. Verify native-editor.tsx uses ImeSafeTextInput for all multiline editors and never binds controlled value=
+    // 2. Verify native-editor.tsx uses ImeSafeTextInput for all multiline editors and search input, never controlled value=
     const nativeSrc = await readFile(path.resolve("client/native-editor.tsx"), "utf8");
     const imeMatches = nativeSrc.match(/<ImeSafeTextInput\b/g) ?? [];
-    expect(imeMatches.length).toBe(4);
+    expect(imeMatches.length).toBe(5);
     expect(nativeSrc).not.toMatch(/<TextInput[^>]*\bmultiline\b[^>]*\bvalue=/s);
 
     // 3. Verify ImeSafeTextInput itself never passes controlled value= to HostTextInput
@@ -1365,4 +1379,79 @@ describe("Dark Doc Editor core engine", () => {
       await bridge.close();
     }
   }, 45_000);
+
+  it("formats file sizes, modified timestamps, Word/PPT category filters, and fast-caches mixed workspace listings", async () => {
+    // 1. Human-readable file sizes
+    expect(formatFileSize(0)).toBe("0 KB");
+    expect(formatFileSize(512)).toBe("1 KB");
+    expect(formatFileSize(45 * 1024)).toBe("45 KB");
+    expect(formatFileSize(2.36 * 1024 * 1024)).toBe("2.4 MB");
+    expect(formatFileSize(14.6 * 1024 * 1024)).toBe("15 MB");
+
+    // 2. Concrete modified date/time across today, yesterday, earlier same year, and prior year
+    const now = new Date(2026, 11, 24, 15, 30, 0).getTime();
+    const todayTs = new Date(2026, 11, 24, 9, 5, 0).getTime();
+    const yesterdayTs = new Date(2026, 11, 23, 21, 59, 0).getTime();
+    const sameYearTs = new Date(2026, 10, 8, 14, 12, 0).getTime();
+    const lastYearTs = new Date(2025, 4, 3, 8, 0, 0).getTime();
+
+    expect(formatModifiedDateTime(todayTs, now, "zh-CN")).toBe("今天 09:05");
+    expect(formatModifiedDateTime(todayTs, now, "en")).toBe("Today 09:05");
+    expect(formatModifiedDateTime(yesterdayTs, now, "zh-CN")).toBe("昨天 21:59");
+    expect(formatModifiedDateTime(sameYearTs, now, "zh-CN")).toBe("11-08 14:12");
+    expect(formatModifiedDateTime(lastYearTs, now, "zh-CN")).toBe("2025-05-03");
+    expect(formatExactDateTime(sameYearTs)).toBe("2026-11-08 14:12");
+
+    // 3. Category filters and format badges
+    expect(matchesDocCategory({ ext: "pptx" }, "all")).toBe(true);
+    expect(matchesDocCategory({ ext: "pptx" }, "ppt")).toBe(true);
+    expect(matchesDocCategory({ ext: "pptx" }, "word")).toBe(false);
+    expect(matchesDocCategory({ ext: "docx" }, "word")).toBe(true);
+    expect(matchesDocCategory({ ext: "docx" }, "ppt")).toBe(false);
+    expect(formatDocTypeBadge("pptx")).toEqual({ label: "PPTX", isSlide: true });
+    expect(formatDocTypeBadge("docx")).toEqual({ label: "DOCX", isSlide: false });
+
+    // 4. Lightweight OOXML badge inspection & cached workspace summary listing for mixed DOCX + PPTX
+    clearOoxmlBadgeCache();
+    const tmpWs = await mkdtemp(path.join(os.tmpdir(), "dde-mixed-list-"));
+    const docxBuf = await createRichTestDocx();
+
+    const pptZip = new JSZip();
+    pptZip.file(
+      "ppt/presentation.xml",
+      `<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>`,
+    );
+    pptZip.file(
+      "ppt/commentAuthors.xml",
+      `<p:cmAuthorLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cmAuthor id="0" name="Reviewer"/></p:cmAuthorLst>`,
+    );
+    pptZip.file(
+      "ppt/comments/comment1.xml",
+      `<p:cmLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cm authorId="0" dt="2026-12-24T04:00:00.000" idx="1"><p:text>@ai sharpen slide summary</p:text></p:cm></p:cmLst>`,
+    );
+    const pptxBuf = await pptZip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+
+    const docxBadges = await inspectOoxmlBadges("docx", docxBuf);
+    expect(docxBadges.trackedChangesCount).toBeGreaterThanOrEqual(0);
+    const pptxBadges = await inspectOoxmlBadges("pptx", pptxBuf);
+    expect(pptxBadges.nativeComments).toHaveLength(1);
+    expect(isAiNativeComment(pptxBadges.nativeComments[0]!.text)).toBe(true);
+
+    await writeFile(path.join(tmpWs, "report.docx"), docxBuf);
+    await writeFile(path.join(tmpWs, "roadmap.pptx"), pptxBuf);
+
+    // fastMode skips cold ZIP reads but still returns both DOCX and PPTX immediately
+    const fastList = await listWorkspaceDocSummaries(tmpWs, { fastMode: true });
+    expect(fastList.documents.map((d) => d.ext).sort()).toEqual(["docx", "pptx"]);
+
+    // Full mode inspects badges and warms the in-memory cache
+    const fullList = await listWorkspaceDocSummaries(tmpWs);
+    const pptSummary = fullList.documents.find((d) => d.ext === "pptx");
+    expect(pptSummary).toBeDefined();
+    expect(pptSummary?.nativeComments).toBe(1);
+
+    // Subsequent fastMode call immediately reuses the warmed badge cache
+    const cachedFastList = await listWorkspaceDocSummaries(tmpWs, { fastMode: true });
+    expect(cachedFastList.documents.find((d) => d.ext === "pptx")?.nativeComments).toBe(1);
+  });
 });

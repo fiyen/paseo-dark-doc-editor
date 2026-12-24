@@ -41,6 +41,7 @@ import {
   getDocumentVersionInfo,
   listWorkspaceDocSummaries,
   loadDocumentDetail,
+  mapWithConcurrency,
   prepareAgentFeedback,
   prepareTargetedBlockDispatch,
 } from "./service";
@@ -91,18 +92,24 @@ export function registerHandlers(
 
   server.handle(listHomeRpc, async (_input, { paseo }) => {
     const workspaces = await listWorkspaces(paseo);
-    const items = await Promise.all(
-      workspaces.map(async (ws) => {
-        const { documents } = await listWorkspaceDocSummaries(ws.directory).catch(() => ({ documents: [] }));
-        return {
-          workspaceId: ws.id,
-          project: ws.project,
-          workspace: ws.name,
-          directory: ws.directory,
-          documents,
-        };
-      }),
-    );
+    const items = await mapWithConcurrency(workspaces, 6, async (ws) => {
+      // Use fastMode on multi-workspace Home scan so hundreds of MB of cold DOCX/PPTX files never stall RPCs.
+      const { documents } = await listWorkspaceDocSummaries(ws.directory, { fastMode: true }).catch(() => ({
+        documents: [],
+      }));
+      return {
+        workspaceId: ws.id,
+        project: ws.project,
+        workspace: ws.name,
+        directory: ws.directory,
+        documents,
+      };
+    });
+    items.sort((a, b) => {
+      const aLatest = a.documents[0]?.mtimeMs ?? 0;
+      const bLatest = b.documents[0]?.mtimeMs ?? 0;
+      return bLatest - aLatest;
+    });
     return { workspaces: items };
   });
 

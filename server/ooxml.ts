@@ -1,12 +1,17 @@
 import { randomUUID } from "node:crypto";
 import JSZip from "jszip";
 import type { DocBlock, DocExt, NativeComment, TrackedChange, UserEditRecord } from "../shared/types";
-import { parsePptxBuffer, patchPptxBuffer } from "./pptx";
+import { inspectPptxBadges, parsePptxBuffer, patchPptxBuffer } from "./pptx";
 
 export interface ParsedDocx {
   blocks: DocBlock[];
   nativeComments: NativeComment[];
   trackedChanges: TrackedChange[];
+}
+
+export interface OoxmlBadgeSummary {
+  nativeComments: Array<{ id: string; text: string; resolved: boolean }>;
+  trackedChangesCount: number;
 }
 
 interface ParagraphSpan {
@@ -559,6 +564,43 @@ export async function patchDocxBuffer(
   zip.file("word/document.xml", updatedXml);
   const out = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
   return { buffer: out, applied };
+}
+
+/**
+ * Fast lightweight OOXML badge inspection for directory listing & version polls:
+ * extracts comment summaries and tracked-change counts without building full paragraph/slide trees.
+ */
+export async function inspectOoxmlBadges(ext: DocExt, buffer: Buffer): Promise<OoxmlBadgeSummary> {
+  if (ext === "pptx") {
+    return inspectPptxBadges(buffer);
+  }
+  const zip = await JSZip.loadAsync(buffer);
+  const commentsFile = zip.file("word/comments.xml");
+  let nativeComments: Array<{ id: string; text: string; resolved: boolean }> = [];
+  if (commentsFile) {
+    const commentsXml = await commentsFile.async("string");
+    const commentsExtXml = (await zip.file("word/commentsExtended.xml")?.async("string")) ?? null;
+    nativeComments = parseCommentsXml(commentsXml, commentsExtXml, new Map()).map((c) => ({
+      id: c.id,
+      text: c.text,
+      resolved: c.resolved,
+    }));
+  }
+
+  let trackedChangesCount = 0;
+  const docFile = zip.file("word/document.xml");
+  if (docFile) {
+    const documentXml = await docFile.async("string");
+    const tcRe = /<w:(?:ins|del)\b[^>]*>([\s\S]*?)<\/w:(?:ins|del)>/g;
+    let m: RegExpExecArray | null;
+    while ((m = tcRe.exec(documentXml)) !== null) {
+      if (/<w:(?:t|delText)\b/.test(m[1] ?? "")) {
+        trackedChangesCount += 1;
+      }
+    }
+  }
+
+  return { nativeComments, trackedChangesCount };
 }
 
 /** Unified OOXML parser supporting both .docx and .pptx losslessly. */

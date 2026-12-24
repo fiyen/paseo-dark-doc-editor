@@ -28,10 +28,86 @@ import {
 } from "../shared/types";
 import type { LocalBridgeServer } from "./bridge";
 import { checkOnlyofficeHealth } from "./bridge";
-import { computeBlockDiffs, parseOoxmlBuffer, patchOoxmlBuffer, type BlockPatch } from "./ooxml";
+import {
+  computeBlockDiffs,
+  inspectOoxmlBadges,
+  type OoxmlBadgeSummary,
+  parseOoxmlBuffer,
+  patchOoxmlBuffer,
+  type BlockPatch,
+} from "./ooxml";
 import { attachPageUrls, convertLegacyDocument, renderDocumentPages } from "./renderer";
 import * as store from "./store";
 import { makeFileVersion, resolveDocPath, scanWorkspaceDocs } from "./workspace";
+
+const MAX_BADGE_CACHE_ENTRIES = 2000;
+const MAX_LIST_INSPECT_BYTES = 24 * 1024 * 1024;
+const COLD_LIST_BADGE_BUDGET_MS = 450;
+
+interface CachedBadgeEntry {
+  version: string;
+  summary: OoxmlBadgeSummary;
+}
+
+const ooxmlBadgeCache = new Map<string, CachedBadgeEntry>();
+const inFlightListQueries = new Map<string, Promise<{ documents: DocSummary[]; version: string }>>();
+
+function recordOoxmlBadgeCache(absPath: string, version: string, summary: OoxmlBadgeSummary): void {
+  if (ooxmlBadgeCache.has(absPath)) {
+    ooxmlBadgeCache.delete(absPath);
+  } else if (ooxmlBadgeCache.size >= MAX_BADGE_CACHE_ENTRIES) {
+    const oldestKey = ooxmlBadgeCache.keys().next().value;
+    if (oldestKey) ooxmlBadgeCache.delete(oldestKey);
+  }
+  ooxmlBadgeCache.set(absPath, { version, summary });
+}
+
+export function clearOoxmlBadgeCache(): void {
+  ooxmlBadgeCache.clear();
+}
+
+async function getCachedOrInspectBadges(
+  absPath: string,
+  ext: DocSummary["ext"],
+  version: string,
+  size: number,
+  allowDiskRead: boolean,
+): Promise<OoxmlBadgeSummary | null> {
+  if (!isEditableOoxmlExt(ext)) return null;
+  const cached = ooxmlBadgeCache.get(absPath);
+  if (cached && cached.version === version) {
+    return cached.summary;
+  }
+  if (!allowDiskRead || size > MAX_LIST_INSPECT_BYTES) return null;
+  try {
+    const buf = await readFile(absPath);
+    const summary = await inspectOoxmlBadges(ext, buf);
+    recordOoxmlBadgeCache(absPath, version, summary);
+    return summary;
+  } catch {
+    return null;
+  }
+}
+
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  await Promise.all(
+    Array.from({ length: limit }, async () => {
+      while (cursor < items.length) {
+        const idx = cursor++;
+        results[idx] = await worker(items[idx]!, idx);
+      }
+    }),
+  );
+  return results;
+}
 
 function mergeNativeCommentResolutions(
   comments: readonly NativeComment[],
@@ -51,28 +127,56 @@ function mergeNativeCommentResolutions(
   });
 }
 
-export async function listWorkspaceDocSummaries(root: string): Promise<{ documents: DocSummary[]; version: string }> {
-  const scanned = await scanWorkspaceDocs(root);
-  const documents: DocSummary[] = await Promise.all(
-    scanned.map(async (doc) => {
+function countPendingAiBadgeComments(
+  summary: OoxmlBadgeSummary | null,
+  resolutions: Record<string, store.NativeCommentResolution>,
+): { nativeComments: number; trackedChanges: number } {
+  if (!summary) return { nativeComments: 0, trackedChanges: 0 };
+  let nativeComments = 0;
+  for (const c of summary.nativeComments) {
+    const resolved = c.resolved || Boolean(resolutions[c.id]?.resolved);
+    if (!resolved && isAiNativeComment(c.text)) nativeComments += 1;
+  }
+  return { nativeComments, trackedChanges: summary.trackedChangesCount };
+}
+
+export interface ListSummariesOptions {
+  /** Skip uncached disk ZIP reads (ideal for multi-workspace Home screen to stay < 60ms). */
+  fastMode?: boolean;
+  /** Time budget in ms for cold-cache ZIP badge inspection within a single workspace. */
+  badgeBudgetMs?: number;
+}
+
+export async function listWorkspaceDocSummaries(
+  root: string,
+  opts?: ListSummariesOptions,
+): Promise<{ documents: DocSummary[]; version: string }> {
+  const fastMode = Boolean(opts?.fastMode);
+  const dedupKey = `${root}|${fastMode ? "fast" : "full"}`;
+  const existing = inFlightListQueries.get(dedupKey);
+  if (existing) return existing;
+
+  const task = (async () => {
+    const scanned = await scanWorkspaceDocs(root);
+    const deadline = Date.now() + (opts?.badgeBudgetMs ?? COLD_LIST_BADGE_BUDGET_MS);
+
+    const documents: DocSummary[] = await mapWithConcurrency(scanned, fastMode ? 8 : 4, async (doc) => {
       const state = await store.readDocState(root, doc.relPath);
       const openAnnotations = state.annotations.filter(isAnnotationOpen).length;
       const pendingUserEdits = state.userEdits.filter((e) => !e.acknowledged).length;
 
-      let nativeComments = 0;
-      let trackedChanges = 0;
-      if (isEditableOoxmlExt(doc.ext) && doc.size <= 32 * 1024 * 1024) {
-        try {
-          const buf = await readFile(doc.absPath);
-          const parsed = await parseOoxmlBuffer(doc.ext, buf);
-          const merged = mergeNativeCommentResolutions(parsed.nativeComments, state.nativeCommentResolutions);
-          // Only @ai-prefixed comments count as pending Agent items in document badges; normal comments are for client review.
-          nativeComments = merged.filter((c) => !c.resolved && isAiNativeComment(c.text)).length;
-          trackedChanges = parsed.trackedChanges.length;
-        } catch {
-          // Ignore malformed docx in listing
-        }
-      }
+      const allowDiskRead = !fastMode && Date.now() < deadline;
+      const badgeSummary = await getCachedOrInspectBadges(
+        doc.absPath,
+        doc.ext,
+        doc.version,
+        doc.size,
+        allowDiskRead,
+      );
+      const { nativeComments, trackedChanges } = countPendingAiBadgeComments(
+        badgeSummary,
+        state.nativeCommentResolutions,
+      );
 
       return {
         relPath: doc.relPath,
@@ -87,13 +191,20 @@ export async function listWorkspaceDocSummaries(root: string): Promise<{ documen
         trackedChanges,
         pendingUserEdits,
       };
-    }),
-  );
+    });
 
-  const version = documents
-    .map((d) => `${d.relPath}:${d.version}:${d.openAnnotations}:${d.pendingUserEdits}:${d.nativeComments}`)
-    .join("|");
-  return { documents, version };
+    const version = documents
+      .map((d) => `${d.relPath}:${d.version}:${d.openAnnotations}:${d.pendingUserEdits}:${d.nativeComments}`)
+      .join("|");
+    return { documents, version };
+  })();
+
+  inFlightListQueries.set(dedupKey, task);
+  try {
+    return await task;
+  } finally {
+    inFlightListQueries.delete(dedupKey);
+  }
 }
 
 export async function loadDocumentDetail(input: {
@@ -120,6 +231,10 @@ export async function loadDocumentDetail(input: {
     const buf = await readFile(absPath);
     const parsed = await parseOoxmlBuffer(ext, buf);
     blocks = parsed.blocks;
+    recordOoxmlBadgeCache(absPath, version, {
+      nativeComments: parsed.nativeComments.map((c) => ({ id: c.id, text: c.text, resolved: c.resolved })),
+      trackedChangesCount: parsed.trackedChanges.length,
+    });
 
     // Record/sync baseline blocks whenever the disk file version changed externally
     // (e.g., Agent Python script, local Word/WPS, or sync), while keeping initialNativeCommentIds sticky.
@@ -205,20 +320,18 @@ export async function getDocumentVersionInfo(
   const { absPath, relPath, ext } = await resolveDocPath(root, relPathInput);
   const st = await stat(absPath);
   const state = await store.readDocState(root, relPath);
+  const fileVer = makeFileVersion(st.size, st.mtimeMs);
   let nativeComments = 0;
   if (isEditableOoxmlExt(ext) && st.size <= 32 * 1024 * 1024) {
-    try {
-      const parsed = await parseOoxmlBuffer(ext, await readFile(absPath));
-      nativeComments = mergeNativeCommentResolutions(parsed.nativeComments, state.nativeCommentResolutions).filter(
-        (c) => !c.resolved,
+    const badgeSummary = await getCachedOrInspectBadges(absPath, ext, fileVer, st.size, true);
+    if (badgeSummary) {
+      nativeComments = badgeSummary.nativeComments.filter(
+        (c) => !(c.resolved || Boolean(state.nativeCommentResolutions[c.id]?.resolved)),
       ).length;
-    } catch {
-      // ignore
     }
   }
   const openAnnotations = state.annotations.filter(isAnnotationOpen).length;
   const pendingUserEdits = state.userEdits.filter((e) => !e.acknowledged).length;
-  const fileVer = makeFileVersion(st.size, st.mtimeMs);
   const conflictStamp = state.lastStaleConflict?.at ?? 0;
   const stateVer = `${state.annotations.length}:${openAnnotations}:${pendingUserEdits}:${nativeComments}:${conflictStamp}`;
   const lastAgentPatch =
@@ -277,6 +390,10 @@ export async function editDocumentBlocks(input: {
   const stAfter = await stat(absPath);
   const nextVersion = makeFileVersion(stAfter.size, stAfter.mtimeMs);
   const parsedAfter = await parseOoxmlBuffer(ext, nextBytes);
+  recordOoxmlBadgeCache(absPath, nextVersion, {
+    nativeComments: parsedAfter.nativeComments.map((c) => ({ id: c.id, text: c.text, resolved: c.resolved })),
+    trackedChangesCount: parsedAfter.trackedChanges.length,
+  });
 
   if (input.source === "canvas") {
     const diffs = computeBlockDiffs(parsedBefore.blocks, parsedAfter.blocks, "canvas", Date.now());

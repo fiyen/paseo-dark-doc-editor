@@ -32,6 +32,17 @@ import {
   hitTestPageBoxes,
 } from "../shared/block-locate";
 import {
+  type DocCategoryFilter,
+  docPendingCount,
+  formatDocTypeBadge,
+  formatFileSize,
+  formatModifiedDateTime,
+  groupDocsByRecency,
+  isTempOrBackupDoc,
+  matchesDocCategory,
+  matchesDocQuery,
+} from "../shared/doc-organize";
+import {
   addAnnotationRpc,
   clearAcknowledgedEditsRpc,
   deleteAnnotationRpc,
@@ -151,6 +162,11 @@ export function NativeDocEditor({
 
   // Modal sheets (0dp chrome when closed)
   const [docPickerOpen, setDocPickerOpen] = useState(false);
+  const [pickerQuery, setPickerQuery] = useState("");
+  const [pickerQueryResetSeq, setPickerQueryResetSeq] = useState(0);
+  const [pickerCategory, setPickerCategory] = useState<DocCategoryFilter>("all");
+  const [pickerHideTemp, setPickerHideTemp] = useState(true);
+  const [refreshingDocs, setRefreshingDocs] = useState(false);
   const [agentPickerOpen, setAgentPickerOpen] = useState(false);
 
   // Selected paragraph action modal & direct lossless edit state (uncontrolled refs for Android CJK IME safety)
@@ -299,6 +315,23 @@ export function NativeDocEditor({
       return [] as AgentOption[];
     }
   }, [paseo, workspaceId, agentId, locale]);
+
+  const refreshDocsOnly = useCallback(async () => {
+    setRefreshingDocs(true);
+    try {
+      const listRes = await callListDocs({ workspaceId });
+      setDocs(listRes.documents);
+    } catch {
+      // Keep existing list on transient refresh failure
+    } finally {
+      setRefreshingDocs(false);
+    }
+  }, [callListDocs, workspaceId]);
+
+  const openDocPickerSheet = useCallback(() => {
+    setDocPickerOpen(true);
+    void refreshDocsOnly();
+  }, [refreshDocsOnly]);
 
   const loadListAndDoc = useCallback(
     async (targetPath: string | null) => {
@@ -1299,7 +1332,7 @@ export function NativeDocEditor({
           <>
             <Pressable
               disabled={!canSwitchDoc}
-              onPress={() => setDocPickerOpen(true)}
+              onPress={openDocPickerSheet}
               style={{
                 flex: 1,
                 flexDirection: "row",
@@ -1310,13 +1343,42 @@ export function NativeDocEditor({
                 borderRadius: 7,
               }}
             >
-              <Icon name="FileText" size={15} color={colors.foregroundMuted} />
+              {(() => {
+                const activeExt =
+                  detail?.ext ?? docs.find((d) => d.relPath === selectedPath)?.ext ?? null;
+                if (!activeExt) {
+                  return <Icon name="FileText" size={15} color={colors.foregroundMuted} />;
+                }
+                const badge = formatDocTypeBadge(activeExt);
+                const badgeColor = badge.isSlide ? (colors.statusWarning ?? colors.accent) : colors.accent;
+                return (
+                  <View
+                    style={{
+                      paddingHorizontal: 4.5,
+                      paddingVertical: 1,
+                      borderRadius: 4,
+                      borderWidth: 1,
+                      borderColor: badgeColor,
+                      backgroundColor: colors.surface2,
+                    }}
+                  >
+                    <Text style={{ color: badgeColor, fontSize: 9.5, fontWeight: "700" }}>
+                      {badge.label}
+                    </Text>
+                  </View>
+                );
+              })()}
               <Text
                 numberOfLines={1}
                 style={{ flex: 1, color: colors.foreground, fontSize: 13.5, fontWeight: "600" }}
               >
                 {docDisplayTitle}
               </Text>
+              {canSwitchDoc && docs.length > 0 ? (
+                <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                  {docs.length}
+                </Text>
+              ) : null}
               {canSwitchDoc ? <Icon name="ChevronDown" size={14} color={colors.foregroundMuted} /> : null}
             </Pressable>
 
@@ -2652,59 +2714,298 @@ export function NativeDocEditor({
 
       {/* Modal 3: Document Switcher Sheet */}
       <Modal title={t("mobile.switchDocTitle")} open={docPickerOpen} onOpenChange={setDocPickerOpen}>
-        <Modal.Content contentContainerStyle={{ padding: 14, gap: 8 }}>
-          {onBack ? (
-            <Pressable
-              onPress={() => {
-                setDocPickerOpen(false);
-                onBack();
-              }}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 8,
-                padding: 11,
-                borderRadius: 8,
-                backgroundColor: colors.surface1,
-                borderWidth: 1,
-                borderColor: colors.border,
-              }}
-            >
-              <Icon name="FolderOpen" size={16} color={colors.accent} />
-              <Text style={{ color: colors.foreground, fontWeight: "600", fontSize: 13.5 }}>
-                {t("mobile.backToAllDocs")}
-              </Text>
-            </Pressable>
-          ) : null}
-          {docs.map((d) => {
-            const active = d.relPath === selectedPath;
+        <Modal.Content contentContainerStyle={{ padding: 14, gap: 10 }}>
+          {(() => {
+            const slideAccent = colors.statusWarning ?? colors.accent;
+            const hasQuery = pickerQuery.trim().length > 0;
+            const tempCount = docs.filter((d) => isTempOrBackupDoc(d)).length;
+            const baseFiltered = docs.filter((d) => {
+              if (!matchesDocQuery(d, pickerQuery)) return false;
+              if (!hasQuery && pickerHideTemp && isTempOrBackupDoc(d) && d.relPath !== selectedPath) {
+                return false;
+              }
+              return true;
+            });
+            const allCount = baseFiltered.length;
+            let wordCount = 0;
+            let pptCount = 0;
+            for (const d of baseFiltered) {
+              if (matchesDocCategory(d, "ppt")) pptCount += 1;
+              else wordCount += 1;
+            }
+            const visibleDocs = baseFiltered.filter((d) => matchesDocCategory(d, pickerCategory));
+            const groups = groupDocsByRecency(visibleDocs, new Set(), undefined, locale);
+            const catChips: Array<{ id: DocCategoryFilter; label: string; isSlide?: boolean }> = [
+              { id: "all", label: t("home.filterAll", { count: allCount }) },
+              { id: "word", label: t("home.filterWord", { count: wordCount }) },
+              { id: "ppt", label: t("home.filterPpt", { count: pptCount }), isSlide: true },
+            ];
+
             return (
-              <Pressable
-                key={d.relPath}
-                onPress={() => {
-                  setDocPickerOpen(false);
-                  if (d.relPath !== selectedPath) void loadListAndDoc(d.relPath);
-                }}
-                style={{
-                  padding: 11,
-                  borderRadius: 8,
-                  backgroundColor: active ? colors.surface2 : colors.surface1,
-                  borderWidth: 1,
-                  borderColor: active ? colors.accent : colors.border,
-                  gap: 2,
-                }}
-              >
-                <Text numberOfLines={1} style={{ color: colors.foreground, fontWeight: active ? "700" : "500", fontSize: 13.5 }}>
-                  {d.name}
-                </Text>
-                {d.folder ? (
-                  <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
-                    {d.folder}/
-                  </Text>
+              <>
+                {onBack ? (
+                  <Pressable
+                    onPress={() => {
+                      setDocPickerOpen(false);
+                      onBack();
+                    }}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 8,
+                      paddingHorizontal: 11,
+                      paddingVertical: 9,
+                      borderRadius: 8,
+                      backgroundColor: colors.surface1,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                    }}
+                  >
+                    <Icon name="FolderOpen" size={15} color={colors.accent} />
+                    <Text style={{ color: colors.foreground, fontWeight: "600", fontSize: 13 }}>
+                      {t("mobile.backToAllDocs")}
+                    </Text>
+                  </Pressable>
                 ) : null}
-              </Pressable>
+
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <View
+                    style={{
+                      flex: 1,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      backgroundColor: colors.surface1,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      borderRadius: 8,
+                      paddingRight: pickerQuery ? 6 : 0,
+                    }}
+                  >
+                    <ImeSafeTextInput
+                      initialValue={pickerQuery}
+                      resetKey={pickerQueryResetSeq}
+                      onValueChange={setPickerQuery}
+                      placeholder={t("mobile.pickerSearchPlaceholder")}
+                      placeholderTextColor={colors.foregroundMuted}
+                      style={{
+                        flex: 1,
+                        color: colors.foreground,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        fontSize: 13,
+                      }}
+                    />
+                    {pickerQuery ? (
+                      <Pressable
+                        onPress={() => {
+                          setPickerQuery("");
+                          setPickerQueryResetSeq((n) => n + 1);
+                        }}
+                        style={{ padding: 4 }}
+                      >
+                        <Icon name="X" size={14} color={colors.foregroundMuted} />
+                      </Pressable>
+                    ) : null}
+                  </View>
+
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={t("home.refreshBtn")}
+                    onPress={() => void refreshDocsOnly()}
+                    style={{
+                      width: 36,
+                      height: 36,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      backgroundColor: colors.surface1,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    {refreshingDocs ? (
+                      <ActivityIndicator size="small" color={colors.accent} />
+                    ) : (
+                      <Icon name="RefreshCw" size={15} color={colors.foreground} />
+                    )}
+                  </Pressable>
+                </View>
+
+                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                  {catChips.map((chip) => {
+                    const active = pickerCategory === chip.id;
+                    const activeColor = chip.isSlide ? slideAccent : colors.accent;
+                    return (
+                      <Pressable
+                        key={chip.id}
+                        onPress={() => setPickerCategory(chip.id)}
+                        style={{
+                          paddingHorizontal: 9,
+                          paddingVertical: 5,
+                          borderRadius: 999,
+                          borderWidth: 1,
+                          borderColor: active ? activeColor : colors.border,
+                          backgroundColor: active ? colors.surface2 : colors.surface1,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            color: active ? activeColor : colors.foreground,
+                            fontSize: 11.5,
+                            fontWeight: active ? "700" : "500",
+                          }}
+                        >
+                          {chip.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+
+                  {tempCount > 0 ? (
+                    <Pressable
+                      onPress={() => setPickerHideTemp((v) => !v)}
+                      style={{
+                        marginLeft: "auto",
+                        paddingHorizontal: 8,
+                        paddingVertical: 5,
+                        borderRadius: 999,
+                        borderWidth: 1,
+                        borderColor: pickerHideTemp && !hasQuery ? colors.accent : colors.border,
+                        backgroundColor: pickerHideTemp && !hasQuery ? colors.surface2 : colors.surface1,
+                      }}
+                    >
+                      <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                        {pickerHideTemp
+                          ? `${t("home.hideTempCompact")} (${tempCount})`
+                          : t("home.showTemp")}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+
+                {groups.length === 0 ? (
+                  <View
+                    style={{
+                      padding: 16,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      backgroundColor: colors.surface1,
+                      gap: 4,
+                    }}
+                  >
+                    <Text style={{ color: colors.foreground, fontWeight: "600", fontSize: 13 }}>
+                      {t("mobile.pickerNoMatch")}
+                    </Text>
+                    <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+                      {t("mobile.pickerShowTempTip")}
+                    </Text>
+                  </View>
+                ) : (
+                  groups.map((grp) => (
+                    <View key={grp.id} style={{ gap: 6 }}>
+                      <Text
+                        style={{
+                          color: colors.foregroundMuted,
+                          fontSize: 11.5,
+                          fontWeight: "600",
+                          paddingHorizontal: 2,
+                          marginTop: 2,
+                        }}
+                      >
+                        {grp.label}
+                      </Text>
+                      {grp.items.map((d) => {
+                        const active = d.relPath === selectedPath;
+                        const badge = formatDocTypeBadge(d.ext);
+                        const badgeColor = badge.isSlide ? slideAccent : colors.accent;
+                        const pending = docPendingCount(d);
+                        const isTemp = isTempOrBackupDoc(d);
+                        return (
+                          <Pressable
+                            key={d.relPath}
+                            onPress={() => {
+                              setDocPickerOpen(false);
+                              if (d.relPath !== selectedPath) void loadListAndDoc(d.relPath);
+                            }}
+                            style={{
+                              paddingHorizontal: 11,
+                              paddingVertical: 10,
+                              borderRadius: 9,
+                              backgroundColor: active ? colors.surface2 : colors.surface1,
+                              borderWidth: 1,
+                              borderColor: active ? colors.accent : colors.border,
+                              gap: 4,
+                            }}
+                          >
+                            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                              <View
+                                style={{
+                                  paddingHorizontal: 5,
+                                  paddingVertical: 1.5,
+                                  borderRadius: 4,
+                                  borderWidth: 1,
+                                  borderColor: badgeColor,
+                                  backgroundColor: colors.surface0,
+                                }}
+                              >
+                                <Text style={{ color: badgeColor, fontSize: 9.5, fontWeight: "700" }}>
+                                  {badge.label}
+                                </Text>
+                              </View>
+                              <Text
+                                numberOfLines={2}
+                                style={{
+                                  flex: 1,
+                                  color: colors.foreground,
+                                  fontWeight: active ? "700" : "600",
+                                  fontSize: 13.5,
+                                }}
+                              >
+                                {d.name}
+                              </Text>
+                              {pending > 0 ? (
+                                <View
+                                  style={{
+                                    paddingHorizontal: 6,
+                                    paddingVertical: 2,
+                                    borderRadius: 999,
+                                    backgroundColor: colors.accent,
+                                  }}
+                                >
+                                  <Text
+                                    style={{
+                                      color: colors.accentForeground,
+                                      fontSize: 10.5,
+                                      fontWeight: "700",
+                                    }}
+                                  >
+                                    {t("home.pendingCount", { count: pending })}
+                                  </Text>
+                                </View>
+                              ) : null}
+                              {active ? <Icon name="Check" size={15} color={colors.accent} /> : null}
+                            </View>
+                            <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
+                              {formatModifiedDateTime(d.mtimeMs, undefined, locale)} · {formatFileSize(d.size)} ·{" "}
+                              {d.folder ? `${d.folder}/` : t("group.rootShort")}
+                              {isTemp ? ` · ${t("web.pickerTempBadge")}` : ""}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  ))
+                )}
+
+                <Text style={{ color: colors.foregroundMuted, fontSize: 11, textAlign: "center", marginTop: 2 }}>
+                  {refreshingDocs
+                    ? t("mobile.pickerRefreshing")
+                    : t("mobile.pickerFooterStats", { shown: visibleDocs.length, total: docs.length })}
+                </Text>
+              </>
             );
-          })}
+          })()}
         </Modal.Content>
       </Modal>
 
