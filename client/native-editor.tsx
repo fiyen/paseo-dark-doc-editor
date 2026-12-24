@@ -688,14 +688,6 @@ export function NativeDocEditor({
   }, [tab]);
 
   useEffect(() => {
-    // Only return to portrait for native RN <Modal> dialogs (which render in an unrotated root window);
-    // in-place side-panel typing (`inlineDocCompose`) stays RIGHT IN LANDSCAPE!
-    if (landscapeMode && (draftPin !== null || inlineEditing || quoteTrimOpen)) {
-      setLandscapeMode(false);
-    }
-  }, [landscapeMode, draftPin, inlineEditing, quoteTrimOpen]);
-
-  useEffect(() => {
     if (!pageSelection) setInlineDocCompose(null);
   }, [pageSelection]);
 
@@ -1326,16 +1318,6 @@ export function NativeDocEditor({
     }
   }, []);
 
-  useEffect(() => {
-    if (!isLiveHtmlActive) return;
-    const t1 = setTimeout(() => postToLiveHtml({ type: "trigger-resize" }), 90);
-    const t2 = setTimeout(() => postToLiveHtml({ type: "trigger-resize" }), 280);
-    return () => {
-      clearTimeout(t1);
-      clearTimeout(t2);
-    };
-  }, [landscapeMode, isLiveHtmlActive, postToLiveHtml]);
-
   const handleLiveHtmlMessage = useCallback(
     (raw: unknown) => {
       if (!raw || typeof raw !== "object") return;
@@ -1945,17 +1927,44 @@ export function NativeDocEditor({
     backgroundColor: accentFill ? colors.accent : active ? colors.surface2 : "transparent",
   });
 
-  // Check physical window orientation (not keyboard-shrunk viewerSize.height) so opening a tall Android keyboard NEVER kicks Landscape back to Portrait!
+  const isTrueLandscape = Boolean(
+    tab === "pages" &&
+      detail &&
+      viewerSize.width > 0 &&
+      viewerSize.height > 0 &&
+      windowDims.width > windowDims.height,
+  );
+  // In Paseo's portrait-locked Activity, Android/iOS system IME stays portrait. Pause software 90° rotation
+  // ONLY while typing/modal-editing so text & keyboard align upright, then auto-resume 90° landscape on send/close!
+  // On true OS landscape (tablets / force-rotate), system IME is also landscape -> keep side-docked composer live!
+  const softwareLandscapePausedForInput = Boolean(
+    landscapeMode &&
+      windowDims.height >= windowDims.width &&
+      (inlineDocCompose !== null || draftPin !== null || inlineEditing || quoteTrimOpen),
+  );
   const isLandscapeRotated = Boolean(
     landscapeMode &&
+      !softwareLandscapePausedForInput &&
       tab === "pages" &&
       detail &&
       viewerSize.width > 0 &&
       viewerSize.height > 0 &&
       windowDims.height >= windowDims.width,
   );
+  const isWideSideLayout = isLandscapeRotated || isTrueLandscape;
+  const isFullscreenChromeHidden = isLandscapeRotated || (landscapeMode && isTrueLandscape);
   const activeViewerWidth = isLandscapeRotated ? viewerSize.height : viewerSize.width;
   const activeViewerHeight = isLandscapeRotated ? viewerSize.width : viewerSize.height;
+
+  useEffect(() => {
+    if (!isLiveHtmlActive) return;
+    const t1 = setTimeout(() => postToLiveHtml({ type: "trigger-resize" }), 90);
+    const t2 = setTimeout(() => postToLiveHtml({ type: "trigger-resize" }), 280);
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
+  }, [isLandscapeRotated, isTrueLandscape, isLiveHtmlActive, postToLiveHtml]);
 
   return (
     <View
@@ -1975,14 +1984,14 @@ export function NativeDocEditor({
       {/* Single ultra-compact 44dp contextual top bar (collapsed via style in landscape so HtmlFrame NEVER unmounts!) */}
       <View
         style={{
-          height: isLandscapeRotated ? 0 : 44,
+          height: isFullscreenChromeHidden ? 0 : 44,
           overflow: "hidden",
           flexDirection: "row",
           alignItems: "center",
           paddingHorizontal: 8,
           gap: 4,
           backgroundColor: colors.surface0,
-          borderBottomWidth: isLandscapeRotated ? 0 : 1,
+          borderBottomWidth: isFullscreenChromeHidden ? 0 : 1,
           borderBottomColor: colors.border,
         }}
       >
@@ -2722,7 +2731,7 @@ export function NativeDocEditor({
                   rect={viewportCropRect}
                   containerWidth={activeViewerWidth}
                   containerHeight={activeViewerHeight}
-                  bottomReservedPx={isLandscapeRotated ? (inlineDocCompose ? 12 : 58) : inlineDocCompose ? 168 : 114}
+                  bottomReservedPx={isWideSideLayout ? (inlineDocCompose ? 12 : 58) : inlineDocCompose ? 168 : 114}
                   rotated90={isLandscapeRotated}
                   accentColor={ASK_BLUE}
                   sizeLabel={
@@ -2812,7 +2821,7 @@ export function NativeDocEditor({
                 - Landscape without open composer: ultra-slim single-row bottom strip (leaves ~88% of slide visible!)
                 - Landscape with open composer: side-docked panel (left or right, 1-tap flippable!) so user types RIGHT IN LANDSCAPE! */}
             {pageSelection ? (
-              isLandscapeRotated && inlineDocCompose ? (
+              isWideSideLayout && inlineDocCompose ? (
                 <View
                   style={{
                     position: "absolute",
@@ -3041,7 +3050,7 @@ export function NativeDocEditor({
                     </Pressable>
                   </View>
                 </View>
-              ) : isLandscapeRotated ? (
+              ) : isWideSideLayout ? (
                 /* Ultra-slim 1-row landscape action bar when selection exists and composer is collapsed */
                 <View
                   style={{
@@ -3690,7 +3699,7 @@ export function NativeDocEditor({
             ) : null}
 
             {/* Floating ultra-compact Landscape mini-toolbar (top-right corner, 98% unobstructed view!) */}
-            {isLandscapeRotated ? (
+            {isFullscreenChromeHidden ? (
               <View
                 style={{
                   position: "absolute",
@@ -4072,7 +4081,7 @@ export function NativeDocEditor({
       </View>
 
       {/* Native Android-style Bottom Navigation Bar (hidden while soft keyboard or full-screen landscape is active) */}
-      {!keyboardVisible && !isLandscapeRotated ? (
+      {!keyboardVisible && !isFullscreenChromeHidden ? (
         <View
           style={{
             flexDirection: "row",
