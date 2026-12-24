@@ -95,6 +95,7 @@ export type MobilePageHostMessage =
   | { type: "set-pin-mode"; pinMode: boolean }
   | { type: "set-box-mode"; boxMode: boolean }
   | { type: "center-crop-box" }
+  | { type: "resolve-viewport-box"; left: number; top: number; width: number; height: number }
   | { type: "set-highlight"; page?: number; blockIds: string[]; boxes?: PageBox[] }
   | { type: "clear-selection" };
 
@@ -140,7 +141,8 @@ export type MobilePageFrameEvent =
   | { type: "pin-tap"; page: number; id: string }
   | { type: "comment-tap"; page: number; id: string }
   | { type: "clear-selection" }
-  | { type: "zoom-change"; zoom: number };
+  | { type: "zoom-change"; zoom: number }
+  | { type: "viewport-changed" };
 
 export type MobileReadHostMessage =
   | {
@@ -205,12 +207,14 @@ export function buildMobilePageFrameHtml(
     background: ${bg};
     color: ${fg};
     overflow: hidden;
+    overscroll-behavior: contain;
     font-family: "Noto Serif CJK SC", "Songti SC", "SimSun", -apple-system, sans-serif;
   }
   #scroller {
     width: 100%;
     height: 100%;
     overflow: auto;
+    overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
     padding: 6px 4px 28px 4px;
   }
@@ -627,7 +631,7 @@ export function buildMobilePageFrameHtml(
 
   function renderPageHighlights(entry) {
     entry.hlEl.innerHTML = "";
-    if (state.boxMode && state.cropBox && state.cropBox.page === entry.page) return;
+    if (state.boxMode) return;
     if (state.highlightPage !== entry.page) return;
     var list = [];
     if (state.highlightBoxes && state.highlightBoxes.length > 0) {
@@ -944,7 +948,10 @@ export function buildMobilePageFrameHtml(
     if (scrollIdleTimer) clearTimeout(scrollIdleTimer);
     scrollIdleTimer = setTimeout(function () {
       syncVisiblePages(false);
-    }, 140);
+      if (state.boxMode) {
+        post({ type: "viewport-changed" });
+      }
+    }, 90);
   }, { passive: true });
 
   // Track native Android/iOS long-press free text selection across hydrated pages
@@ -1196,8 +1203,78 @@ export function buildMobilePageFrameHtml(
     };
   }
 
+  function resolveViewportBox(msg) {
+    if (state.pages.length === 0) return;
+    var sRect = scroller.getBoundingClientRect();
+    if (!(sRect.width > 10) || !(sRect.height > 10)) return;
+    var vl = Math.max(0, Math.min(0.99, Number(msg.left) || 0));
+    var vt = Math.max(0, Math.min(0.99, Number(msg.top) || 0));
+    var vw = Math.max(0.02, Math.min(1 - vl, Number(msg.width) || 0.5));
+    var vh = Math.max(0.02, Math.min(1 - vt, Number(msg.height) || 0.3));
+    var vx1 = sRect.left + vl * sRect.width;
+    var vy1 = sRect.top + vt * sRect.height;
+    var vx2 = vx1 + vw * sRect.width;
+    var vy2 = vy1 + vh * sRect.height;
+
+    var bestEntry = state.pageMap[state.currentPage] || state.pages[0];
+    var bestArea = -1;
+    var bestOverlap = null;
+    for (var i = 0; i < state.pages.length; i++) {
+      var candidate = state.pages[i];
+      var cr = candidate.cardEl.getBoundingClientRect();
+      var ix1 = Math.max(cr.left, vx1);
+      var iy1 = Math.max(cr.top, vy1);
+      var ix2 = Math.min(cr.right, vx2);
+      var iy2 = Math.min(cr.bottom, vy2);
+      if (ix2 > ix1 && iy2 > iy1) {
+        var area = (ix2 - ix1) * (iy2 - iy1);
+        if (area > bestArea) {
+          bestArea = area;
+          bestEntry = candidate;
+          bestOverlap = { cr: cr, ix1: ix1, iy1: iy1, ix2: ix2, iy2: iy2 };
+        }
+      }
+    }
+    if (!bestEntry) return;
+    var rect = bestOverlap ? bestOverlap.cr : bestEntry.cardEl.getBoundingClientRect();
+    if (!(rect.width > 10) || !(rect.height > 10)) return;
+    var bx = bestOverlap ? clamp01((bestOverlap.ix1 - rect.left) / rect.width) : 0.1;
+    var by = bestOverlap ? clamp01((bestOverlap.iy1 - rect.top) / rect.height) : 0.1;
+    var bw = bestOverlap ? Math.max(0.02, clamp01((bestOverlap.ix2 - bestOverlap.ix1) / rect.width)) : 0.8;
+    var bh = bestOverlap ? Math.max(0.02, clamp01((bestOverlap.iy2 - bestOverlap.iy1) / rect.height)) : 0.4;
+
+    var texts = [];
+    var blockIds = [];
+    var seenBid = {};
+    if (Array.isArray(bestEntry.boxes)) {
+      for (var j = 0; j < bestEntry.boxes.length; j++) {
+        var b = bestEntry.boxes[j];
+        var ox = Math.min(b.x + b.w, bx + bw) - Math.max(b.x, bx);
+        var oy = Math.min(b.y + b.h, by + bh) - Math.max(b.y, by);
+        if (ox > 0 && oy > 0) {
+          if (b.text) texts.push(b.text);
+          if (b.blockId && !seenBid[b.blockId]) {
+            seenBid[b.blockId] = true;
+            blockIds.push(b.blockId);
+          }
+        }
+      }
+    }
+    post({
+      type: "box-select",
+      page: bestEntry.page,
+      x: bx,
+      y: by,
+      w: bw,
+      h: bh,
+      selectedText: joinSelectedText(texts.join("\\n")),
+      blockIds: blockIds,
+    });
+  }
+
   scroller.addEventListener("touchstart", function (e) {
     if (e.touches.length === 2) {
+      e.preventDefault();
       cropDrag = null;
       var t0 = e.touches[0];
       var t1 = e.touches[1];
@@ -1223,9 +1300,9 @@ export function buildMobilePageFrameHtml(
       var handleEl = target && target.closest ? target.closest("[data-crop-handle]") : null;
       var moveEl = !handleEl && target && target.closest ? target.closest("[data-crop-role='move']") : null;
       if (!handleEl && !moveEl) {
-        // Touched OUTSIDE the crop box: do nothing so native 1-finger pan/scroll works seamlessly!
         return;
       }
+      e.preventDefault();
       var entry = state.pageMap[state.cropBox.page];
       if (!entry) return;
       var rect = entry.cardEl.getBoundingClientRect();
@@ -1246,7 +1323,7 @@ export function buildMobilePageFrameHtml(
         },
       };
     }
-  }, { passive: true });
+  }, { passive: false });
 
   scroller.addEventListener("touchmove", function (e) {
     if (pinch && e.touches.length === 2) {
@@ -1326,6 +1403,9 @@ export function buildMobilePageFrameHtml(
           }
         }
         post({ type: "zoom-change", zoom: state.zoom });
+        if (state.boxMode) {
+          post({ type: "viewport-changed" });
+        }
       }
       return;
     }
@@ -1390,9 +1470,6 @@ export function buildMobilePageFrameHtml(
     if (!msg || typeof msg !== "object") return;
     if (msg.type === "init-pages") {
       initPages(msg);
-      if (state.boxMode) {
-        requestAnimationFrame(function () { placeCropBoxInViewport(); });
-      }
     } else if (msg.type === "page-content") {
       var entry = state.pageMap[msg.page];
       if (!entry) return;
@@ -1413,13 +1490,8 @@ export function buildMobilePageFrameHtml(
       state.pinMode = Boolean(msg.pinMode);
       if (typeof msg.visualMode === "boolean") state.visualMode = msg.visualMode;
       if (typeof msg.boxMode === "boolean") {
-        var prevBox = state.boxMode;
         state.boxMode = msg.boxMode;
-        if (state.boxMode && !state.cropBox) {
-          placeCropBoxInViewport();
-        } else if (!state.boxMode && prevBox) {
-          clearCropBox();
-        }
+        if (!state.boxMode) clearCropBox();
       }
       syncModeBadges();
       if (Array.isArray(msg.pages)) {
@@ -1444,6 +1516,9 @@ export function buildMobilePageFrameHtml(
       if (typeof msg.zoom === "number" && isFinite(msg.zoom)) {
         state.zoom = msg.zoom;
         applyLayout(Boolean(msg.center), true);
+        if (state.boxMode) {
+          post({ type: "viewport-changed" });
+        }
       }
     } else if (msg.type === "set-pin-mode") {
       state.pinMode = Boolean(msg.pinMode);
@@ -1451,15 +1526,13 @@ export function buildMobilePageFrameHtml(
     } else if (msg.type === "set-box-mode") {
       state.boxMode = Boolean(msg.boxMode);
       syncModeBadges();
-      if (state.boxMode) {
-        if (!state.cropBox) placeCropBoxInViewport();
-      } else {
-        clearCropBox();
-      }
+      clearCropBox();
     } else if (msg.type === "center-crop-box") {
       state.boxMode = true;
       syncModeBadges();
       placeCropBoxInViewport();
+    } else if (msg.type === "resolve-viewport-box") {
+      resolveViewportBox(msg);
     } else if (msg.type === "set-highlight") {
       state.highlightPage = Number(msg.page || state.currentPage);
       state.highlightBlockIds = Array.isArray(msg.blockIds) ? msg.blockIds : [];

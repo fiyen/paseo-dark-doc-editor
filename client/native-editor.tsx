@@ -80,6 +80,11 @@ import { isChineseLocale } from "../shared/i18n";
 import { type AgentOption, listWorkspaceAgents, sendMessageToAgent } from "./agents";
 import { ImeSafeTextInput } from "./ime-safe-input";
 import { usePluginI18n } from "./i18n";
+import {
+  DEFAULT_VIEWPORT_CROP_RECT,
+  NativeCropOverlay,
+  type ViewportCropRect,
+} from "./native-crop-overlay";
 import { useMobileInsets } from "./native-insets";
 import {
   CROP_MARGIN_ZOOM,
@@ -159,6 +164,12 @@ export function NativeDocEditor({
   const [zoom, setZoom] = useState(1);
   const [pinMode, setPinMode] = useState(false);
   const [boxMode, setBoxMode] = useState(false);
+  const boxModeRef = useRef(false);
+  boxModeRef.current = boxMode;
+  const [viewportCropRect, setViewportCropRect] = useState<ViewportCropRect>(DEFAULT_VIEWPORT_CROP_RECT);
+  const viewportCropRectRef = useRef<ViewportCropRect>(DEFAULT_VIEWPORT_CROP_RECT);
+  viewportCropRectRef.current = viewportCropRect;
+  const [viewerSize, setViewerSize] = useState({ width: 0, height: 0 });
   const pageCacheRef = useRef<Map<string, string>>(new Map());
   const inflightPageLoadsRef = useRef<Set<string>>(new Set());
   const initializedDocKeyRef = useRef<string>("");
@@ -901,6 +912,19 @@ export function NativeDocEditor({
         setZoom(ev.zoom);
         return;
       }
+      if (ev.type === "viewport-changed") {
+        if (boxModeRef.current && canUseHtmlFrame && pageFrameReadyRef.current) {
+          const r = viewportCropRectRef.current;
+          postToPageFrame({
+            type: "resolve-viewport-box",
+            left: r.x,
+            top: r.y,
+            width: r.w,
+            height: r.h,
+          });
+        }
+        return;
+      }
       if (ev.type === "pin-tap") {
         setTab("feedback");
         return;
@@ -985,7 +1009,9 @@ export function NativeDocEditor({
           isFree: false,
           isRegion: true,
         });
-        postToPageFrame({ type: "set-highlight", page: targetPage, blockIds: [], boxes: [regionBox] });
+        if (!boxModeRef.current) {
+          postToPageFrame({ type: "set-highlight", page: targetPage, blockIds: [], boxes: [regionBox] });
+        }
         return;
       }
       if (ev.type === "tap-page") {
@@ -1022,7 +1048,7 @@ export function NativeDocEditor({
         postToPageFrame({ type: "set-highlight", page: targetPage, blockIds, boxes: hit.boxes });
       }
     },
-    [detail, currentPageMeta, zoom, notify, postToPageFrame, allCommentsByBlockId],
+    [detail, currentPageMeta, zoom, canUseHtmlFrame, notify, postToPageFrame, allCommentsByBlockId],
   );
 
   // Keep HtmlFrame onMessage 100% referentially stable so toggling boxMode/zoom/selection NEVER reloads WebView
@@ -1032,18 +1058,60 @@ export function NativeDocEditor({
     handlePageFrameMessageRef.current(raw);
   }, []);
 
+  const resolveViewportCropToPage = useCallback(
+    (rect: ViewportCropRect) => {
+      if (canUseHtmlFrame && pageFrameReadyRef.current) {
+        postToPageFrame({
+          type: "resolve-viewport-box",
+          left: rect.x,
+          top: rect.y,
+          width: rect.w,
+          height: rect.h,
+        });
+        return;
+      }
+      const regionBox: PageBox = {
+        x: rect.x,
+        y: rect.y,
+        w: rect.w,
+        h: rect.h,
+        text: "",
+        blockId: null,
+      };
+      setPageSelection({
+        page: currentPageRef.current,
+        x: rect.x,
+        y: rect.y,
+        w: rect.w,
+        h: rect.h,
+        blockIds: [],
+        boxes: [regionBox],
+        quote: "",
+        isFree: false,
+        isRegion: true,
+      });
+    },
+    [canUseHtmlFrame, postToPageFrame],
+  );
+
   const toggleBoxMode = useCallback(() => {
     const next = !boxMode;
     setBoxMode(next);
     if (next) {
       setPinMode(false);
+      setViewportCropRect(DEFAULT_VIEWPORT_CROP_RECT);
+      viewportCropRectRef.current = DEFAULT_VIEWPORT_CROP_RECT;
+      if (canUseHtmlFrame && pageFrameReadyRef.current) {
+        postToPageFrame({ type: "set-box-mode", boxMode: true });
+      }
+      resolveViewportCropToPage(DEFAULT_VIEWPORT_CROP_RECT);
     } else {
       setPageSelection((prev) => (prev?.isRegion ? null : prev));
+      if (canUseHtmlFrame && pageFrameReadyRef.current) {
+        postToPageFrame({ type: "set-box-mode", boxMode: false });
+      }
     }
-    if (canUseHtmlFrame && pageFrameReadyRef.current) {
-      postToPageFrame({ type: "set-box-mode", boxMode: next });
-    }
-  }, [boxMode, canUseHtmlFrame, postToPageFrame]);
+  }, [boxMode, canUseHtmlFrame, postToPageFrame, resolveViewportCropToPage]);
 
   const handleHtmlFrameError = useCallback((ev: HtmlFrameErrorEvent) => {
     if (ev.type === "load" || ev.type === "csp") {
@@ -1972,7 +2040,19 @@ export function NativeDocEditor({
         {/* Keep Document pages view ALWAYS mounted once detail loads (hidden via display:none on Chat/Notes tabs)
             so switching Doc <-> Chat <-> Notes preserves scroll position, zoom, text selection, AND crop box! */}
         {detail ? (
-          <View style={{ flex: 1, position: "relative", display: tab === "pages" ? "flex" : "none" }}>
+          <View
+            onLayout={(e) => {
+              const { width, height } = e.nativeEvent.layout;
+              if (width > 0 && height > 0) {
+                setViewerSize((prev) =>
+                  Math.abs(prev.width - width) < 1 && Math.abs(prev.height - height) < 1
+                    ? prev
+                    : { width, height },
+                );
+              }
+            }}
+            style={{ flex: 1, position: "relative", display: tab === "pages" ? "flex" : "none" }}
+          >
             {canUseHtmlFrame ? (
               <View style={{ flex: 1, minHeight: 0 }}>
                 <HtmlFrame
@@ -2139,6 +2219,32 @@ export function NativeDocEditor({
               </View>
             )}
 
+            {/* Native React Native Crop Window: locks 1-finger drags synchronously via PanResponder so Paseo's
+                host sidebar drawer NEVER pops out when dragging handles left/right, while outside passes straight through! */}
+            {boxMode && isVisualMediaExt(detail.ext) ? (
+              <NativeCropOverlay
+                rect={viewportCropRect}
+                containerWidth={viewerSize.width}
+                containerHeight={viewerSize.height}
+                bottomReservedPx={inlineDocCompose ? 168 : 114}
+                accentColor={ASK_BLUE}
+                sizeLabel={
+                  pageSelection?.isRegion && pageSelection.w && pageSelection.h
+                    ? `${Math.round(pageSelection.w * 100)}% × ${Math.round(pageSelection.h * 100)}%`
+                    : undefined
+                }
+                onChange={(next) => {
+                  viewportCropRectRef.current = next;
+                  setViewportCropRect(next);
+                }}
+                onCommit={(finalRect) => {
+                  viewportCropRectRef.current = finalRect;
+                  setViewportCropRect(finalRect);
+                  resolveViewportCropToPage(finalRect);
+                }}
+              />
+            ) : null}
+
             {/* Floating bottom selection action card (position: absolute -> ZERO WebView height shift or scroll jump!) */}
             {pageSelection ? (
               <View
@@ -2202,11 +2308,15 @@ export function NativeDocEditor({
                       </Text>
                     ) : null}
                   </Pressable>
-                  {pageSelection.isRegion && canUseHtmlFrame ? (
+                  {pageSelection.isRegion ? (
                     <Pressable
                       accessibilityRole="button"
                       accessibilityLabel={t("mobile.centerBoxBtn")}
-                      onPress={() => postToPageFrame({ type: "center-crop-box" })}
+                      onPress={() => {
+                        setViewportCropRect(DEFAULT_VIEWPORT_CROP_RECT);
+                        viewportCropRectRef.current = DEFAULT_VIEWPORT_CROP_RECT;
+                        resolveViewportCropToPage(DEFAULT_VIEWPORT_CROP_RECT);
+                      }}
                       style={{
                         paddingHorizontal: 8,
                         paddingVertical: 4,

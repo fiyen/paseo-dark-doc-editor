@@ -1752,6 +1752,9 @@ describe("Dark Doc Editor core engine", () => {
     expect(mobileHtml).toContain("crop-move-area");
     expect(mobileHtml).toContain("center-crop-box");
     expect(mobileHtml).toContain("placeCropBoxInViewport");
+    expect(mobileHtml).toContain("resolve-viewport-box");
+    expect(mobileHtml).toContain("viewport-changed");
+    expect(mobileHtml).toContain("overscroll-behavior: contain");
     expect(mobileHtml).toContain("findAnchorUnderPoint");
     expect(mobileHtml).toContain("translate3d(");
     expect(mobileHtml).not.toContain("applyLayout(true, true)");
@@ -1761,9 +1764,14 @@ describe("Dark Doc Editor core engine", () => {
     const nativeSrc = await readFile(path.join(process.cwd(), "client/native-editor.tsx"), "utf8");
     expect(nativeSrc).toContain("renderDocSwitcherPill(true)");
     expect(nativeSrc).toContain("stableOnPageFrameMessage");
-    expect(nativeSrc).toContain('type: "center-crop-box"');
+    expect(nativeSrc).toContain("NativeCropOverlay");
     expect(nativeSrc).toContain("handleSendInlineSelection");
     expect(nativeSrc).toContain('display: tab === "pages" ? "flex" : "none"');
+
+    const cropSrc = await readFile(path.join(process.cwd(), "client/native-crop-overlay.tsx"), "utf8");
+    expect(cropSrc).toContain("onPanResponderTerminationRequest: () => false");
+    expect(cropSrc).toContain("onShouldBlockNativeResponder: () => true");
+    expect(cropSrc).toContain('pointerEvents="box-none"');
 
     const webSrc = await readFile(path.join(process.cwd(), "client/web.ts"), "utf8");
     expect(webSrc).toContain("function pruneResolvedVisualMarkers(");
