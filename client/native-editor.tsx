@@ -170,6 +170,7 @@ export function NativeDocEditor({
   const [hasCropBox, setHasCropBox] = useState(false);
   const hasCropBoxRef = useRef(false);
   hasCropBoxRef.current = hasCropBox;
+  const [redrawHintVisible, setRedrawHintVisible] = useState(false);
   const [viewportCropRect, setViewportCropRect] = useState<ViewportCropRect>(DEFAULT_VIEWPORT_CROP_RECT);
   const viewportCropRectRef = useRef<ViewportCropRect>(DEFAULT_VIEWPORT_CROP_RECT);
   viewportCropRectRef.current = viewportCropRect;
@@ -477,9 +478,16 @@ export function NativeDocEditor({
     setRecentSentBanner(null);
     setBoxMode(false);
     setHasCropBox(false);
+    setRedrawHintVisible(false);
     setPinMode(false);
     setZoom(1);
   }, [selectedPath]);
+
+  useEffect(() => {
+    if (!redrawHintVisible) return;
+    const timer = setTimeout(() => setRedrawHintVisible(false), 3500);
+    return () => clearTimeout(timer);
+  }, [redrawHintVisible]);
 
   useEffect(() => {
     if (!pageSelection) setInlineDocCompose(null);
@@ -1643,38 +1651,40 @@ export function NativeDocEditor({
                   </Pressable>
                 ) : null}
 
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={boxMode ? t("mobile.boxModeActiveBtn") : t("mobile.boxModeBtn")}
-                  hitSlop={HIT_SLOP}
-                  onPress={toggleBoxMode}
-                  style={{
-                    height: 32,
-                    paddingHorizontal: 9,
-                    borderRadius: 8,
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 4,
-                    backgroundColor: boxMode ? colors.accent : colors.surface1,
-                    borderWidth: 1,
-                    borderColor: boxMode ? colors.accent : colors.border,
-                  }}
-                >
-                  <Icon
-                    name="Square"
-                    size={12}
-                    color={boxMode ? colors.accentForeground : colors.foreground}
-                  />
-                  <Text
+                {hasCropBox || !canUseHtmlFrame ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={hasCropBox ? t("mobile.boxModeActiveBtn") : t("mobile.boxModeBtn")}
+                    hitSlop={HIT_SLOP}
+                    onPress={toggleBoxMode}
                     style={{
-                      fontSize: 11.5,
-                      fontWeight: "700",
-                      color: boxMode ? colors.accentForeground : colors.foreground,
+                      height: 32,
+                      paddingHorizontal: 9,
+                      borderRadius: 8,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 4,
+                      backgroundColor: hasCropBox ? colors.accent : colors.surface1,
+                      borderWidth: 1,
+                      borderColor: hasCropBox ? colors.accent : colors.border,
                     }}
                   >
-                    {boxMode ? t("mobile.boxModeActiveBtn") : t("mobile.boxModeBtn")}
-                  </Text>
-                </Pressable>
+                    <Icon
+                      name="Square"
+                      size={12}
+                      color={hasCropBox ? colors.accentForeground : colors.foreground}
+                    />
+                    <Text
+                      style={{
+                        fontSize: 11.5,
+                        fontWeight: "700",
+                        color: hasCropBox ? colors.accentForeground : colors.foreground,
+                      }}
+                    >
+                      {hasCropBox ? t("mobile.boxModeActiveBtn") : t("mobile.boxModeBtn")}
+                    </Text>
+                  </Pressable>
+                ) : null}
               </>
             ) : (
               <>
@@ -2237,12 +2247,12 @@ export function NativeDocEditor({
               </View>
             )}
 
-            {/* Native React Native Crop & Long-Press Draw Layers:
-                - Before box exists: NativeDrawOverlay lets user long-press to anchor start point & drag out a box
-                  (with zero sidebar conflict!), while quick 1-finger swipes pan & 2-finger pinches zoom.
-                - After box forms: NativeCropOverlay lets user fine-tune edges/corners/interior with edge-only highlight
-                  while outside passes straight through natively to HtmlFrame! */}
-            {boxMode && isVisualMediaExt(detail.ext) ? (
+            {/* Direct Native React Native Long-Press Draw & Adjustable Crop Layers on Visual Media:
+                - Ready immediately without clicking any "Box Select" mode button first!
+                - Long-press (~220ms) anywhere to anchor start point & drag out a box (zero sidebar conflict),
+                  quick swipe pans smoothly with momentum, 2-finger pinch zooms around focal point.
+                - Release immediately hands off to NativeCropOverlay for edge-only-highlight fine tuning! */}
+            {isVisualMediaExt(detail.ext) ? (
               hasCropBox ? (
                 <NativeCropOverlay
                   rect={viewportCropRect}
@@ -2265,24 +2275,45 @@ export function NativeDocEditor({
                     resolveViewportCropToPage(finalRect);
                   }}
                 />
-              ) : (
+              ) : canUseHtmlFrame ? (
                 <NativeDrawOverlay
                   containerWidth={viewerSize.width}
                   containerHeight={viewerSize.height}
-                  bottomReservedPx={56}
+                  bottomReservedPx={14}
                   anchorReadyLabel={t("mobile.anchorReadyHint")}
                   onDrawComplete={(drawnRect) => {
                     viewportCropRectRef.current = drawnRect;
                     setViewportCropRect(drawnRect);
+                    boxModeRef.current = true;
+                    setBoxMode(true);
                     hasCropBoxRef.current = true;
                     setHasCropBox(true);
+                    setRedrawHintVisible(false);
                     setInlineDocCompose(null);
                     setRecentSentBanner(null);
+                    if (canUseHtmlFrame && pageFrameReadyRef.current) {
+                      postToPageFrame({ type: "set-box-mode", boxMode: true });
+                    }
                     resolveViewportCropToPage(drawnRect);
+                  }}
+                  onPanStart={() => {
+                    if (canUseHtmlFrame && pageFrameReadyRef.current) {
+                      postToPageFrame({ type: "pan-start" });
+                    }
                   }}
                   onPanBy={(dx, dy) => {
                     if (canUseHtmlFrame && pageFrameReadyRef.current) {
                       postToPageFrame({ type: "pan-by", dx, dy });
+                    }
+                  }}
+                  onPanEnd={(vx, vy) => {
+                    if (canUseHtmlFrame && pageFrameReadyRef.current) {
+                      postToPageFrame({ type: "pan-end", vx, vy });
+                    }
+                  }}
+                  onQuickTap={(rx, ry) => {
+                    if (canUseHtmlFrame && pageFrameReadyRef.current) {
+                      postToPageFrame({ type: "tap-at", rx, ry });
                     }
                   }}
                   onPinchStart={(rx, ry) => {
@@ -2301,7 +2332,7 @@ export function NativeDocEditor({
                     }
                   }}
                 />
-              )
+              ) : null
             ) : null}
 
             {/* Floating bottom selection action card (position: absolute -> ZERO WebView height shift or scroll jump!) */}
@@ -2372,10 +2403,16 @@ export function NativeDocEditor({
                       accessibilityRole="button"
                       accessibilityLabel={t("mobile.redrawBoxBtn")}
                       onPress={() => {
+                        boxModeRef.current = false;
+                        setBoxMode(false);
                         hasCropBoxRef.current = false;
                         setHasCropBox(false);
                         setInlineDocCompose(null);
                         setPageSelection(null);
+                        setRedrawHintVisible(true);
+                        if (canUseHtmlFrame && pageFrameReadyRef.current) {
+                          postToPageFrame({ type: "set-box-mode", boxMode: false });
+                        }
                       }}
                       style={{
                         paddingHorizontal: 8,
@@ -2763,7 +2800,7 @@ export function NativeDocEditor({
                   <Icon name="X" size={14} color={colors.foregroundMuted} />
                 </Pressable>
               </View>
-            ) : boxMode && !hasCropBox && isVisualMediaExt(detail.ext) ? (
+            ) : redrawHintVisible && !hasCropBox && isVisualMediaExt(detail.ext) ? (
               <View
                 style={{
                   position: "absolute",
@@ -2787,7 +2824,7 @@ export function NativeDocEditor({
                 <Text numberOfLines={1} style={{ flex: 1, color: colors.foreground, fontSize: 12, fontWeight: "600" }}>
                   {t("mobile.longPressDrawHint")}
                 </Text>
-                <Pressable hitSlop={8} onPress={toggleBoxMode} style={{ padding: 2 }}>
+                <Pressable hitSlop={8} onPress={() => setRedrawHintVisible(false)} style={{ padding: 2 }}>
                   <Icon name="X" size={15} color={colors.foregroundMuted} />
                 </Pressable>
               </View>

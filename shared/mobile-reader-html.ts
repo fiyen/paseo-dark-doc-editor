@@ -96,7 +96,10 @@ export type MobilePageHostMessage =
   | { type: "set-box-mode"; boxMode: boolean }
   | { type: "center-crop-box" }
   | { type: "resolve-viewport-box"; left: number; top: number; width: number; height: number }
+  | { type: "pan-start" }
   | { type: "pan-by"; dx: number; dy: number }
+  | { type: "pan-end"; vx: number; vy: number }
+  | { type: "tap-at"; rx: number; ry: number }
   | { type: "pinch-start"; rx: number; ry: number }
   | { type: "pinch-move"; rx: number; ry: number; ratio: number }
   | { type: "pinch-end" }
@@ -1031,6 +1034,13 @@ export function buildMobilePageFrameHtml(
   // touching outside the crop box ALWAYS scrolls/pans natively without ever trapping the user!)
   var pinch = null;
   var lastPinchEndAt = 0;
+  var panMomentumRaf = 0;
+  function stopPanMomentum() {
+    if (panMomentumRaf) {
+      cancelAnimationFrame(panMomentumRaf);
+      panMomentumRaf = 0;
+    }
+  }
   var cropEl = null;
   var cropSizeEl = null;
   var cropDrag = null;
@@ -1537,7 +1547,10 @@ export function buildMobilePageFrameHtml(
       placeCropBoxInViewport();
     } else if (msg.type === "resolve-viewport-box") {
       resolveViewportBox(msg);
+    } else if (msg.type === "pan-start") {
+      stopPanMomentum();
     } else if (msg.type === "pan-by") {
+      stopPanMomentum();
       var pdx = Number(msg.dx) || 0;
       var pdy = Number(msg.dy) || 0;
       if (pdx !== 0) {
@@ -1548,7 +1561,47 @@ export function buildMobilePageFrameHtml(
         var maxST = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
         scroller.scrollTop = Math.max(0, Math.min(maxST, scroller.scrollTop + pdy));
       }
+    } else if (msg.type === "pan-end") {
+      stopPanMomentum();
+      var mvx = Number(msg.vx) || 0;
+      var mvy = Number(msg.vy) || 0;
+      if (Math.hypot(mvx, mvy) >= 1.2) {
+        (function stepMomentum() {
+          mvx *= 0.92;
+          mvy *= 0.92;
+          if (Math.hypot(mvx, mvy) < 0.45) {
+            panMomentumRaf = 0;
+            return;
+          }
+          var mSL = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
+          var mST = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+          var prevSL = scroller.scrollLeft;
+          var prevST = scroller.scrollTop;
+          if (Math.abs(mvx) >= 0.25) {
+            scroller.scrollLeft = Math.max(0, Math.min(mSL, prevSL + mvx));
+          }
+          if (Math.abs(mvy) >= 0.25) {
+            scroller.scrollTop = Math.max(0, Math.min(mST, prevST + mvy));
+          }
+          if (scroller.scrollLeft === prevSL && scroller.scrollTop === prevST) {
+            panMomentumRaf = 0;
+            return;
+          }
+          panMomentumRaf = requestAnimationFrame(stepMomentum);
+        })();
+      }
+    } else if (msg.type === "tap-at") {
+      stopPanMomentum();
+      var taRect = scroller.getBoundingClientRect();
+      var taX = taRect.left + Math.max(0, Math.min(1, Number(msg.rx) || 0)) * taRect.width;
+      var taY = taRect.top + Math.max(0, Math.min(1, Number(msg.ry) || 0)) * taRect.height;
+      var taEl = document.elementFromPoint(taX, taY);
+      var pinBtn = taEl && taEl.closest ? taEl.closest(".pin-badge") : null;
+      if (pinBtn) {
+        pinBtn.click();
+      }
     } else if (msg.type === "pinch-start") {
+      stopPanMomentum();
       var psRect = scroller.getBoundingClientRect();
       var psRx = Math.max(0.05, Math.min(0.95, Number(msg.rx) || 0.5));
       var psRy = Math.max(0.05, Math.min(0.95, Number(msg.ry) || 0.5));

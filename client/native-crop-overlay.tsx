@@ -540,18 +540,19 @@ export interface NativeDrawOverlayProps {
   bottomReservedPx?: number;
   anchorReadyLabel: string;
   onDrawComplete: (rect: ViewportCropRect) => void;
+  onPanStart?: () => void;
   onPanBy?: (dx: number, dy: number) => void;
+  onPanEnd?: (vx: number, vy: number) => void;
+  onQuickTap?: (rx: number, ry: number) => void;
   onPinchStart?: (rx: number, ry: number) => void;
   onPinchMove?: (rx: number, ry: number, ratio: number) => void;
   onPinchEnd?: () => void;
 }
 
-const LONG_PRESS_MS = 200;
+const LONG_PRESS_MS = 220;
 const MOVE_SLOP_PX = 12;
 const MIN_DRAG_W_PX = 18;
 const MIN_DRAG_H_PX = 14;
-const TAP_BOX_W = 0.46;
-const TAP_BOX_H = 0.24;
 
 type DrawGestureState =
   | {
@@ -578,6 +579,9 @@ type DrawGestureState =
       lastPageY: number;
       pendingDx: number;
       pendingDy: number;
+      velX: number;
+      velY: number;
+      lastMoveAt: number;
       lastFlushAt: number;
     }
   | {
@@ -606,10 +610,13 @@ interface DrawVisualState {
 export function NativeDrawOverlay({
   containerWidth,
   containerHeight,
-  bottomReservedPx = 56,
+  bottomReservedPx = 14,
   anchorReadyLabel,
   onDrawComplete,
+  onPanStart,
   onPanBy,
+  onPanEnd,
+  onQuickTap,
   onPinchStart,
   onPinchMove,
   onPinchEnd,
@@ -621,7 +628,10 @@ export function NativeDrawOverlay({
     containerHeight,
     bottomReservedPx,
     onDrawComplete,
+    onPanStart,
     onPanBy,
+    onPanEnd,
+    onQuickTap,
     onPinchStart,
     onPinchMove,
     onPinchEnd,
@@ -631,7 +641,10 @@ export function NativeDrawOverlay({
     containerHeight,
     bottomReservedPx,
     onDrawComplete,
+    onPanStart,
     onPanBy,
+    onPanEnd,
+    onQuickTap,
     onPinchStart,
     onPinchMove,
     onPinchEnd,
@@ -682,7 +695,7 @@ export function NativeDrawOverlay({
       startFn?.(rx, ry);
     };
 
-    const finishGesture = (commitDraw: boolean, draggedOnly = false) => {
+    const finishGesture = (commitDraw: boolean) => {
       clearTimer();
       const g = gestureRef.current;
       gestureRef.current = null;
@@ -694,11 +707,26 @@ export function NativeDrawOverlay({
         bottomReservedPx: br,
         onDrawComplete: completeFn,
         onPanBy: panFn,
+        onPanEnd: panEndFn,
+        onQuickTap: quickTapFn,
         onPinchEnd: pinchEndFn,
       } = latestRef.current;
+      if (g.kind === "pending") {
+        if (commitDraw && cw > 10 && ch > 10) {
+          quickTapFn?.(safeClamp(g.startLocalX / cw, 0, 1), safeClamp(g.startLocalY / ch, 0, 1));
+        }
+        return;
+      }
       if (g.kind === "panning") {
         if (Math.abs(g.pendingDx) > 0.1 || Math.abs(g.pendingDy) > 0.1) {
           panFn?.(g.pendingDx, g.pendingDy);
+        }
+        if (Date.now() - g.lastMoveAt <= 75) {
+          const frameVx = safeClamp(g.velX * 16, -85, 85);
+          const frameVy = safeClamp(g.velY * 16, -85, 85);
+          if (Math.hypot(frameVx, frameVy) >= 1.5) {
+            panEndFn?.(frameVx, frameVy);
+          }
         }
         return;
       }
@@ -721,14 +749,6 @@ export function NativeDrawOverlay({
           const w = safeClamp(Math.max(rawW / cw, MIN_W), MIN_W, maxRight - x);
           const h = safeClamp(Math.max(rawH / ch, MIN_H), MIN_H, maxBottom - y);
           completeFn({ x, y, w, h });
-        } else if (!draggedOnly) {
-          const cx = g.startLocalX / cw;
-          const cy = g.startLocalY / ch;
-          const w = Math.min(TAP_BOX_W, maxRight - minX);
-          const h = Math.min(TAP_BOX_H, maxBottom - minY);
-          const x = safeClamp(cx - w * 0.5, minX, maxRight - w);
-          const y = safeClamp(cy - h * 0.5, minY, maxBottom - h);
-          completeFn({ x, y, w, h });
         }
       }
     };
@@ -740,6 +760,7 @@ export function NativeDrawOverlay({
       onResponderTerminationRequest: () => false,
       onResponderGrant: (evt: GestureResponderEvent) => {
         clearTimer();
+        latestRef.current.onPanStart?.();
         const touches = evt.nativeEvent.touches ?? [];
         if (touches.length >= 2) {
           beginPinch(touches);
@@ -832,6 +853,7 @@ export function NativeDrawOverlay({
           const moved = Math.hypot(px - g.startPageX, py - g.startPageY);
           if (moved > MOVE_SLOP_PX) {
             clearTimer();
+            const now = Date.now();
             const dx = -(px - g.lastPageX);
             const dy = -(py - g.lastPageY);
             gestureRef.current = {
@@ -840,7 +862,10 @@ export function NativeDrawOverlay({
               lastPageY: py,
               pendingDx: 0,
               pendingDy: 0,
-              lastFlushAt: Date.now(),
+              velX: 0,
+              velY: 0,
+              lastMoveAt: now,
+              lastFlushAt: now,
             };
             panFn?.(dx, dy);
           }
@@ -848,13 +873,17 @@ export function NativeDrawOverlay({
         }
 
         if (g.kind === "panning") {
+          const now = Date.now();
+          const dt = Math.max(1, now - g.lastMoveAt);
           const dx = -(px - g.lastPageX);
           const dy = -(py - g.lastPageY);
           g.lastPageX = px;
           g.lastPageY = py;
+          g.velX = g.velX * 0.45 + (dx / dt) * 0.55;
+          g.velY = g.velY * 0.45 + (dy / dt) * 0.55;
+          g.lastMoveAt = now;
           g.pendingDx += dx;
           g.pendingDy += dy;
-          const now = Date.now();
           if (now - g.lastFlushAt >= 16) {
             const sendDx = g.pendingDx;
             const sendDy = g.pendingDy;
@@ -882,19 +911,19 @@ export function NativeDrawOverlay({
           });
         }
       },
-      onResponderRelease: () => finishGesture(true, false),
-      onResponderTerminate: () => finishGesture(true, true),
+      onResponderRelease: () => finishGesture(true),
+      onResponderTerminate: () => finishGesture(true),
       onResponderEnd: (evt: GestureResponderEvent) => {
         if ((evt.nativeEvent.touches?.length ?? 0) <= 1) {
-          finishGesture(true, false);
+          finishGesture(true);
         }
       },
       onTouchEnd: (evt: GestureResponderEvent) => {
         if ((evt.nativeEvent.touches?.length ?? 0) === 0) {
-          finishGesture(true, false);
+          finishGesture(true);
         }
       },
-      onTouchCancel: () => finishGesture(false, true),
+      onTouchCancel: () => finishGesture(false),
     };
   }, []);
 

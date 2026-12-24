@@ -1754,7 +1754,10 @@ describe("Dark Doc Editor core engine", () => {
     expect(mobileHtml).toContain("placeCropBoxInViewport");
     expect(mobileHtml).toContain("resolve-viewport-box");
     expect(mobileHtml).toContain("viewport-changed");
+    expect(mobileHtml).toContain("pan-start");
     expect(mobileHtml).toContain("pan-by");
+    expect(mobileHtml).toContain("pan-end");
+    expect(mobileHtml).toContain("tap-at");
     expect(mobileHtml).toContain("pinch-start");
     expect(mobileHtml).toContain("pinch-move");
     expect(mobileHtml).toContain("pinch-end");
@@ -1771,6 +1774,8 @@ describe("Dark Doc Editor core engine", () => {
     expect(nativeSrc).toContain("NativeCropOverlay");
     expect(nativeSrc).toContain("NativeDrawOverlay");
     expect(nativeSrc).toContain("hasCropBox");
+    expect(nativeSrc).toContain("onPanEnd");
+    expect(nativeSrc).toContain("onQuickTap");
     expect(nativeSrc).toContain("handleSendInlineSelection");
     expect(nativeSrc).toContain('display: tab === "pages" ? "flex" : "none"');
 
