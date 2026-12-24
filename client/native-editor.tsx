@@ -72,6 +72,7 @@ import {
   isVisualMediaExt,
   matchRegionToNativeElements,
   projectAnnotationOnPage,
+  resolveAnnotationPage,
 } from "../shared/types";
 import {
   buildMobilePageFrameHtml,
@@ -799,20 +800,27 @@ export function NativeDocEditor({
 
   const pinsByPage = useMemo(() => {
     const map = new Map<number, MobilePagePinItem[]>();
-    const boxesByPage = new Map((detail?.pages ?? []).map((p) => [p.page, p.boxes]));
+    const pages = detail?.pages ?? [];
+    const boxesByPage = new Map(pages.map((p) => [p.page, p.boxes]));
     for (const a of detail?.annotations ?? []) {
       if (a.status === "resolved") continue;
-      const proj = projectAnnotationOnPage(a, boxesByPage.get(a.page) ?? []);
-      const list = map.get(a.page) ?? [];
+      const livePage = resolveAnnotationPage(a, pages);
+      if (livePage === null) continue;
+      const proj = projectAnnotationOnPage(a, boxesByPage.get(livePage) ?? []);
+      if (!proj) continue;
+      const list = map.get(livePage) ?? [];
       list.push({ id: a.id, number: a.number, x: proj.x, y: proj.y, w: proj.w, h: proj.h, status: a.status });
-      map.set(a.page, list);
+      map.set(livePage, list);
     }
     return map;
   }, [detail?.annotations, detail?.pages]);
 
   const pageAnns: Annotation[] = useMemo(
-    () => (detail?.annotations ?? []).filter((a) => a.page === currentPage && a.status !== "resolved"),
-    [detail, currentPage],
+    () =>
+      (detail?.annotations ?? []).filter(
+        (a) => a.status !== "resolved" && resolveAnnotationPage(a, detail?.pages ?? []) === currentPage,
+      ),
+    [detail?.annotations, detail?.pages, currentPage],
   );
 
   // Word native remarks anchored to paragraphs across ALL pages (clickable "评" chips on every page!)
@@ -3970,7 +3978,9 @@ export function NativeDocEditor({
                   {t("mobile.pageNotesEmpty")}
                 </Text>
               ) : (
-                detail.annotations.map((ann) => (
+                detail.annotations.map((ann) => {
+                  const livePage = resolveAnnotationPage(ann, detail.pages) ?? ann.page;
+                  return (
                   <View
                     key={ann.id}
                     style={{
@@ -3984,7 +3994,7 @@ export function NativeDocEditor({
                   >
                     <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 6 }}>
                       <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
-                        #{ann.number} · {t("block.pageLabel", { page: ann.page })}
+                        #{ann.number} · {t("block.pageLabel", { page: livePage })}
                         {ann.blockId ? ` · ${ann.blockId}` : ""}
                       </Text>
                       <Text
@@ -4039,13 +4049,13 @@ export function NativeDocEditor({
                               }, 60);
                             }
                           } else {
-                            jumpToPage(ann.page, true);
+                            jumpToPage(livePage, true);
                           }
                         }}
                         style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.surface2 }}
                       >
                         <Text style={{ color: colors.foreground, fontSize: 12 }}>
-                          {t("mobile.viewPageBtn", { page: ann.page })}
+                          {t("mobile.viewPageBtn", { page: livePage })}
                         </Text>
                       </Pressable>
                       {ann.targetAgentId ? (
@@ -4104,7 +4114,8 @@ export function NativeDocEditor({
                       </Pressable>
                     </View>
                   </View>
-                ))
+                  );
+                })
               )}
 
               {detail.nativeComments.length > 0 ? (

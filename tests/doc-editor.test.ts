@@ -2263,9 +2263,9 @@ describe("Dark Doc Editor core engine", () => {
     expect(createdChildren.length).toBeGreaterThanOrEqual(2);
   });
 
-  it("23. PPTX OOXML extractor parses slideId, shape geometry with group transforms, <p:timing> click steps, region matching, dynamic projection, and prompt metadata", async () => {
+  it("23. PPTX OOXML extractor parses slideId, shape geometry with group transforms & layout/master placeholder inheritance, <p:timing> click steps, slide reordering, and prompt metadata", async () => {
     const { extractPptxSlideElements } = await import("../server/pptx");
-    const { matchRegionToNativeElements, projectAnnotationOnPage } = await import("../shared/types");
+    const { matchRegionToNativeElements, projectAnnotationOnPage, resolveAnnotationPage } = await import("../shared/types");
     const { buildTargetedEditPrompt } = await import("../shared/prompts");
 
     const zip = new JSZip();
@@ -2285,14 +2285,57 @@ describe("Dark Doc Editor core engine", () => {
 </Relationships>`,
     );
     zip.file(
+      "ppt/slides/_rels/slide1.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdL1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdM1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "ppt/slideLayouts/slideLayout1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="101" name="Layout Title"/><p:nvPr><p:ph type="ctrTitle"/></p:nvPr></p:nvSpPr>
+      <p:spPr><a:xfrm><a:off x="1000000" y="250000"/><a:ext cx="8000000" cy="750000"/></a:xfrm></p:spPr>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sldLayout>`,
+    );
+    zip.file(
+      "ppt/slideMasters/slideMaster1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="201" name="Master Body"/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+      <p:spPr><a:xfrm><a:off x="1000000" y="1200000"/><a:ext cx="8000000" cy="800000"/></a:xfrm></p:spPr>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sldMaster>`,
+    );
+    zip.file(
       "ppt/slides/slide1.xml",
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
   <p:cSld><p:spTree>
     <p:sp>
       <p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:nvPr><p:ph type="ctrTitle"/></p:nvPr></p:nvSpPr>
-      <p:spPr><a:xfrm><a:off x="1000000" y="250000"/><a:ext cx="8000000" cy="750000"/></a:xfrm></p:spPr>
+      <p:spPr/>
       <p:txBody><a:bodyPr/><a:p><a:r><a:t>核心架构总览</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="9" name="Subtitle 1"/><p:nvPr><p:ph type="subTitle"/></p:nvPr></p:nvSpPr>
+      <p:spPr/>
+      <p:txBody><a:bodyPr/><a:p><a:r><a:t>母版继承副标题</a:t></a:r></a:p></p:txBody>
     </p:sp>
     <p:grpSp>
       <p:grpSpPr><a:xfrm><a:off x="5000000" y="2500000"/><a:ext cx="4000000" cy="1500000"/><a:chOff x="0" y="0"/><a:chExt cx="2000000" cy="1500000"/></a:xfrm></p:grpSpPr>
@@ -2319,16 +2362,27 @@ describe("Dark Doc Editor core engine", () => {
     const pptxBuf = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
     const bySlide = await extractPptxSlideElements(pptxBuf);
     const boxes = bySlide.get(1) ?? [];
-    expect(boxes).toHaveLength(3);
+    expect(boxes).toHaveLength(4);
 
+    // Title inherits <a:xfrm> from slideLayout1.xml
     const titleBox = boxes.find((b) => b.elementId === "sld:256/sp:2");
     expect(titleBox).toMatchObject({ elementName: "Title 1", blockId: "s:1:sh:0:p:0", elementKind: "shape" });
+    expect(titleBox!.x).toBeCloseTo(0.1, 4);
+    expect(titleBox!.y).toBeCloseTo(0.05, 4);
+    expect(titleBox!.w).toBeCloseTo(0.8, 4);
+    expect(titleBox!.h).toBeCloseTo(0.15, 4);
     expect(titleBox?.timingStep).toBeUndefined();
+
+    // Subtitle inherits <a:xfrm> from slideMaster1.xml body placeholder
+    const subBox = boxes.find((b) => b.elementId === "sld:256/sp:9");
+    expect(subBox).toMatchObject({ elementName: "Subtitle 1", blockId: "s:1:sh:1:p:0" });
+    expect(subBox!.y).toBeCloseTo(0.24, 4);
+    expect(subBox!.h).toBeCloseTo(0.16, 4);
 
     const cardBox = boxes.find((b) => b.elementId === "sld:256/sp:4");
     expect(cardBox).toMatchObject({
       elementName: "Bellman Card",
-      blockId: "s:1:sh:1:p:0",
+      blockId: "s:1:sh:2:p:0",
       timingStep: 2,
       timingEffect: "entrance",
     });
@@ -2352,7 +2406,7 @@ describe("Dark Doc Editor core engine", () => {
       coordSpace: "element",
       anchorSelector: "sld:256/sp:4",
       timingStep: 2,
-      blockId: "s:1:sh:1:p:0",
+      blockId: "s:1:sh:2:p:0",
     });
 
     // Sub-region marquee inside non-text picture -> binds as "element_box" with relative coords inside picture
@@ -2371,15 +2425,37 @@ describe("Dark Doc Editor core engine", () => {
       { x: 0, y: 0, w: 1, h: 1, coordSpace: "element", anchorSelector: "sld:256/sp:4" },
       movedBoxes,
     );
-    expect(projected.x).toBeCloseTo(0.12, 4);
-    expect(projected.y).toBeCloseTo(0.22, 4);
-    expect(projected.w).toBeCloseTo(0.4, 4);
-    expect(projected.h).toBeCloseTo(0.3, 4);
+    expect(projected).not.toBeNull();
+    expect(projected!.x).toBeCloseTo(0.12, 4);
+    expect(projected!.y).toBeCloseTo(0.22, 4);
+    expect(projected!.w).toBeCloseTo(0.4, 4);
+    expect(projected!.h).toBeCloseTo(0.3, 4);
+
+    // If the bound shape is deleted from the slide, projection returns null (no full-slide ghost overlay!)
+    const withoutCard = boxes.filter((b) => b.elementId !== "sld:256/sp:4");
+    expect(
+      projectAnnotationOnPage(
+        { x: 0, y: 0, w: 1, h: 1, coordSpace: "element", anchorSelector: "sld:256/sp:4" },
+        withoutCard,
+      ),
+    ).toBeNull();
+
+    // Permanent slideId page tracking: inserting a new cover slide shifts sld:256 from page 1 -> page 2!
+    const reorderedPages = [
+      {
+        page: 1,
+        boxes: [{ x: 0.1, y: 0.1, w: 0.8, h: 0.2, text: "New Cover", blockId: null, elementId: "sld:999/sp:1" }],
+      },
+      { page: 2, boxes },
+    ];
+    expect(resolveAnnotationPage({ page: 1, anchorSelector: "sld:256/sp:4" }, reorderedPages)).toBe(2);
+    // If slide 256 itself is deleted, returns null instead of attaching to page 1
+    expect(resolveAnnotationPage({ page: 1, anchorSelector: "sld:256/sp:4" }, [reorderedPages[0]!])).toBeNull();
 
     // Targeted AI prompt carries unique slide element ID + timing step
     const zhPrompt = buildTargetedEditPrompt({
       relPath: "slides/demo.pptx",
-      blockId: "s:1:sh:1:p:0",
+      blockId: "s:1:sh:2:p:0",
       page: 1,
       x: 0,
       y: 0,

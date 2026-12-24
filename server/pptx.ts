@@ -530,9 +530,23 @@ interface GroupTransform {
   chExtCy: number;
 }
 
-function parseXfrmRect(
-  xml: string,
-): { offX: number; offY: number; extCx: number; extCy: number; chOffX?: number; chOffY?: number; chExtCx?: number; chExtCy?: number } | null {
+interface XfrmRect {
+  offX: number;
+  offY: number;
+  extCx: number;
+  extCy: number;
+  chOffX?: number;
+  chOffY?: number;
+  chExtCx?: number;
+  chExtCy?: number;
+}
+
+interface PlaceholderMap {
+  byIdx: Map<string, XfrmRect>;
+  byType: Map<string, XfrmRect>;
+}
+
+function parseXfrmRect(xml: string): XfrmRect | null {
   const xfrmMatch = /<(?:a|p):xfrm\b[^>]*>([\s\S]*?)<\/(?:a|p):xfrm>/.exec(xml);
   if (!xfrmMatch) return null;
   const body = xfrmMatch[1] ?? "";
@@ -558,6 +572,57 @@ function parseXfrmRect(
     }
   }
   return { offX, offY, extCx, extCy };
+}
+
+function parsePlaceholderXfrms(xml: string | null): PlaceholderMap {
+  const byIdx = new Map<string, XfrmRect>();
+  const byType = new Map<string, XfrmRect>();
+  if (!xml) return { byIdx, byType };
+  const spTreeMatch = /<p:spTree\b[^>]*>/.exec(xml);
+  const spTreeClose = xml.lastIndexOf("</p:spTree>");
+  if (!spTreeMatch || spTreeClose < 0) return { byIdx, byType };
+
+  const shapes = findTopLevelElements(xml, spTreeMatch.index + spTreeMatch[0].length, spTreeClose, ["p:sp"]);
+  for (const sp of shapes) {
+    const spXml = xml.slice(sp.start, sp.end);
+    const phMatch = /<p:ph\b[^>]*\/?>/.exec(spXml);
+    if (!phMatch) continue;
+    const [spInStart, spInEnd] = innerBounds(xml, sp.start, sp.end);
+    const spPrs = findTopLevelElements(xml, spInStart, spInEnd, ["p:spPr"]);
+    const xf = spPrs.length > 0 ? parseXfrmRect(xml.slice(spPrs[0]!.start, spPrs[0]!.end)) : null;
+    if (!xf) continue;
+    const phType = getAttr(phMatch[0], "type").toLowerCase();
+    const phIdx = getAttr(phMatch[0], "idx").trim();
+    if (phIdx && !byIdx.has(phIdx)) byIdx.set(phIdx, xf);
+    const normType = phType || "body";
+    if (!byType.has(normType)) byType.set(normType, xf);
+  }
+  return { byIdx, byType };
+}
+
+function resolveInheritedPlaceholderXfrm(
+  spXml: string,
+  layoutPh: PlaceholderMap | null,
+  masterPh: PlaceholderMap | null,
+): XfrmRect | null {
+  const phMatch = /<p:ph\b[^>]*\/?>/.exec(spXml);
+  if (!phMatch) return null;
+  const phType = getAttr(phMatch[0], "type").toLowerCase();
+  const phIdx = getAttr(phMatch[0], "idx").trim();
+  const lookup = (map: PlaceholderMap | null, mapToMaster: boolean): XfrmRect | null => {
+    if (!map) return null;
+    if (phIdx && map.byIdx.has(phIdx)) return map.byIdx.get(phIdx)!;
+    if (phType && map.byType.has(phType)) return map.byType.get(phType)!;
+    if (mapToMaster) {
+      const mType =
+        phType === "ctrtitle" ? "title" : phType === "subtitle" || !phType ? "body" : phType;
+      if (map.byType.has(mType)) return map.byType.get(mType)!;
+    } else if (!phType && map.byType.has("body")) {
+      return map.byType.get("body")!;
+    }
+    return null;
+  };
+  return lookup(layoutPh, false) ?? lookup(masterPh, true);
 }
 
 function mapEmuRectToSlide(
@@ -689,6 +754,55 @@ export async function extractPptxSlideElements(buffer: Buffer): Promise<Map<numb
   }
 
   const result = new Map<number, PageBox[]>();
+  const layoutPhCache = new Map<string, PlaceholderMap>();
+  const layoutMasterPathCache = new Map<string, string | null>();
+  const masterPhCache = new Map<string, PlaceholderMap>();
+
+  const loadLayoutAndMasterPlaceholders = async (
+    slidePath: string,
+  ): Promise<{ layoutPh: PlaceholderMap | null; masterPh: PlaceholderMap | null }> => {
+    const sDir = path.posix.dirname(slidePath);
+    const sBase = path.posix.basename(slidePath);
+    const sRelsXml = (await zip.file(path.posix.join(sDir, "_rels", `${sBase}.rels`))?.async("string")) ?? null;
+    const sRels = parseRelsXml(sRelsXml, sDir);
+    const layoutRel = sRels.find(
+      (r) => r.type.endsWith("/slideLayout") || /slideLayouts\/slideLayout\d+\.xml$/i.test(r.target),
+    );
+    if (!layoutRel) return { layoutPh: null, masterPh: null };
+
+    const layoutPath = layoutRel.target;
+    let layoutPh = layoutPhCache.get(layoutPath) ?? null;
+    if (!layoutPh) {
+      const lXml = (await zip.file(layoutPath)?.async("string")) ?? null;
+      layoutPh = parsePlaceholderXfrms(lXml);
+      layoutPhCache.set(layoutPath, layoutPh);
+    }
+
+    let masterPath = layoutMasterPathCache.get(layoutPath);
+    if (masterPath === undefined) {
+      const lDir = path.posix.dirname(layoutPath);
+      const lBase = path.posix.basename(layoutPath);
+      const lRelsXml = (await zip.file(path.posix.join(lDir, "_rels", `${lBase}.rels`))?.async("string")) ?? null;
+      const lRels = parseRelsXml(lRelsXml, lDir);
+      const mRel = lRels.find(
+        (r) => r.type.endsWith("/slideMaster") || /slideMasters\/slideMaster\d+\.xml$/i.test(r.target),
+      );
+      masterPath = mRel?.target ?? null;
+      layoutMasterPathCache.set(layoutPath, masterPath);
+    }
+
+    let masterPh: PlaceholderMap | null = null;
+    if (masterPath) {
+      masterPh = masterPhCache.get(masterPath) ?? null;
+      if (!masterPh) {
+        const mXml = (await zip.file(masterPath)?.async("string")) ?? null;
+        masterPh = parsePlaceholderXfrms(mXml);
+        masterPhCache.set(masterPath, masterPh);
+      }
+    }
+
+    return { layoutPh, masterPh };
+  };
 
   for (let idx = 0; idx < orderedSlides.length; idx++) {
     const slideNumber = idx + 1;
@@ -700,6 +814,7 @@ export async function extractPptxSlideElements(buffer: Buffer): Promise<Map<numb
     const spTreeClose = slideXml.lastIndexOf("</p:spTree>");
     if (!spTreeMatch || spTreeClose < 0) continue;
 
+    const { layoutPh, masterPh } = await loadLayoutAndMasterPlaceholders(slidePath);
     const timingMap = parseSlideTimingMap(slideXml);
     const boxes: PageBox[] = [];
     let shapeIdx = 0;
@@ -759,7 +874,8 @@ export async function extractPptxSlideElements(buffer: Buffer): Promise<Map<numb
             });
           }
           const spPrs = findTopLevelElements(slideXml, spInnerStart, spInnerEnd, ["p:spPr"]);
-          const xf = spPrs.length > 0 ? parseXfrmRect(slideXml.slice(spPrs[0]!.start, spPrs[0]!.end)) : null;
+          const localXf = spPrs.length > 0 ? parseXfrmRect(slideXml.slice(spPrs[0]!.start, spPrs[0]!.end)) : null;
+          const xf = localXf ?? resolveInheritedPlaceholderXfrm(nodeXml, layoutPh, masterPh);
           if (!xf || !spid) continue;
           const norm = mapEmuRectToSlide(xf.offX, xf.offY, xf.extCx, xf.extCy, groupStack, slideCx, slideCy);
           if (!norm) continue;

@@ -466,13 +466,43 @@ export function matchRegionToNativeElements(
 }
 
 /**
+ * Extract the permanent PPTX slideId from a native slide element anchor (`sld:<slideId>/sp:<shapeId>`).
+ */
+export function extractSlideIdFromAnchor(anchorSelector: string | null | undefined): string | null {
+  const m = /^sld:([^/\s]+)/.exec(String(anchorSelector ?? "").trim());
+  return m?.[1] ?? null;
+}
+
+/**
+ * Resolve which live 1-based page an annotation belongs to.
+ * For PPTX annotations anchored with permanent `sld:<slideId>/...`, tracks the slide across
+ * insertions, deletions, and reordering; returns `null` if the bound slide was deleted.
+ */
+export function resolveAnnotationPage(
+  ann: Pick<Annotation, "page" | "anchorSelector">,
+  pages: readonly Pick<RenderedPage, "page" | "boxes">[],
+): number | null {
+  const sldId = extractSlideIdFromAnchor(ann.anchorSelector);
+  if (sldId && pages.length > 0) {
+    const prefix = `sld:${sldId}/`;
+    const exact = pages.find((p) => p.boxes.some((b) => b.elementId?.startsWith(prefix)));
+    if (exact) return exact.page;
+    const hasNativeSlides = pages.some((p) => p.boxes.some((b) => b.elementId?.startsWith("sld:")));
+    if (hasNativeSlides) return null;
+  }
+  return ann.page;
+}
+
+/**
  * Project a saved annotation onto live page coordinates, dynamically following its bound native element
  * (e.g. PPTX shape) when `coordSpace` is `"element"` or `"element_box"`.
+ * Returns `null` if the annotation is bound to a native `sld:...` shape on a page with native boxes
+ * and that shape has been deleted (preventing full-slide `(0,0,1,1)` ghost overlays).
  */
 export function projectAnnotationOnPage(
   ann: Pick<Annotation, "x" | "y" | "w" | "h" | "coordSpace" | "anchorSelector">,
   boxes: readonly PageBox[],
-): { x: number; y: number; w?: number; h?: number } {
+): { x: number; y: number; w?: number; h?: number } | null {
   if ((ann.coordSpace === "element" || ann.coordSpace === "element_box") && ann.anchorSelector) {
     const matched = boxes.find((b) => b.elementId === ann.anchorSelector);
     if (matched && matched.w > 0.005 && matched.h > 0.005) {
@@ -489,6 +519,9 @@ export function projectAnnotationOnPage(
         w: mw > 0.005 ? mw * matched.w : matched.w,
         h: mh > 0.005 ? mh * matched.h : matched.h,
       };
+    }
+    if (ann.anchorSelector.startsWith("sld:") && boxes.some((b) => b.elementId?.startsWith("sld:"))) {
+      return null;
     }
   }
   return { x: ann.x, y: ann.y, w: ann.w, h: ann.h };

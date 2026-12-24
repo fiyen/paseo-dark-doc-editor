@@ -55,6 +55,7 @@ import {
   isVisualMediaExt,
   matchRegionToNativeElements,
   projectAnnotationOnPage,
+  resolveAnnotationPage,
   stripAiCommentPrefix,
 } from "../shared/types";
 import { extractOriginHost, normalizeOrigin, probeFastestBridgeOrigin } from "../shared/bridge-probe";
@@ -3835,14 +3836,16 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       entry.pinLayer.appendChild(pendingPin);
     }
 
+    const allPages = detail?.pages ?? [];
     const pageAnns = (detail?.annotations ?? []).filter(
       (a) =>
-        a.page === pageNum &&
+        resolveAnnotationPage(a, allPages) === pageNum &&
         (a.status !== "resolved" || showResolvedPins || a.id === highlightedAnnId),
     );
-    const pageMetaBoxes = detail?.pages.find((p) => p.page === pageNum)?.boxes ?? [];
+    const pageMetaBoxes = allPages.find((p) => p.page === pageNum)?.boxes ?? [];
     for (const ann of pageAnns) {
       const proj = projectAnnotationOnPage(ann, pageMetaBoxes);
+      if (!proj) continue;
       if (proj.w && proj.h) {
         const boxEl = el(
           "div",
@@ -6166,13 +6169,14 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
 
     const visibleAnns = showResolvedCards ? [...openAnns, ...resolvedAnns] : openAnns;
     for (const ann of visibleAnns) {
+      const livePage = detail ? resolveAnnotationPage(ann, detail.pages) ?? ann.page : ann.page;
       const card = el("div", `dde-card${ann.status === "resolved" ? " resolved" : ""}`);
       const head = el("div", "dde-card-head");
       head.appendChild(
         el(
           "span",
           undefined,
-          `#${ann.number} · ${t("block.pageLabel", { page: ann.page })}${ann.blockId ? ` · ${ann.blockId}` : ""}`,
+          `#${ann.number} · ${t("block.pageLabel", { page: livePage })}${ann.blockId ? ` · ${ann.blockId}` : ""}`,
         ),
       );
       const pillLabel =
@@ -6229,7 +6233,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         }
         locateBlock(ann.blockId, {
           fallbackQuote: ann.quote,
-          fallbackPage: ann.page,
+          fallbackPage: livePage,
           switchCanvasIfNeeded: true,
         });
       });
