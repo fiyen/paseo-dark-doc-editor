@@ -5,6 +5,7 @@ import type {
   ChatImageAttachment,
   ChatMediaPayload,
   ChatUploadedFileAttachment,
+  Delivery,
   DocBlock,
   DocSummary,
   DocumentDetail,
@@ -46,6 +47,7 @@ import {
   type UiLocale,
 } from "../shared/i18n";
 import {
+  noteDelivery,
   isAiNativeComment,
   isAnnotationOpen,
   isHtmlExt,
@@ -71,6 +73,7 @@ import type { AgentOption } from "./agents";
 
 // Minimal DOM declarations so this plugin typechecks cleanly without adding "DOM" to tsconfig lib.
 interface MinimalCSSStyle {
+  position?: string;
   display: string;
   width: string;
   height: string;
@@ -111,13 +114,16 @@ interface MinimalFileLike {
 }
 interface MinimalEvent {
   type: string;
+  source?: unknown;
   target: unknown;
   currentTarget: unknown;
   clientX: number;
   clientY: number;
   deltaY?: number;
   button?: number;
+  buttons?: number;
   key: string;
+  isComposing?: boolean;
   ctrlKey: boolean;
   metaKey: boolean;
   shiftKey: boolean;
@@ -135,6 +141,11 @@ interface MinimalEvent {
 }
 interface MinimalElement {
   tagName: string;
+  isContentEditable?: boolean;
+  contains(node: unknown): boolean;
+  closest(selector: string): MinimalElement | null;
+  tabIndex: number;
+  blur(): void;
   className: string;
   id: string;
   textContent: string | null;
@@ -364,6 +375,7 @@ export interface DocEditorApi {
       htmlPageSig?: string;
       coordSpace?: "viewport" | "stage" | "element" | "element_box";
       anchorSelector?: string;
+      regions?: import("../shared/types").Region[];
       anchorTargets?: string[];
       anchorText?: string;
       timingStep?: number;
@@ -386,6 +398,9 @@ export interface DocEditorApi {
     expectedVersion?: string,
   ): Promise<{ version: string; edit: UserEditRecord | null }>;
   convertToDocx(relPath: string): Promise<{ newRelPath: string }>;
+  captureReview?(relPath: string, expectedVersion: string): Promise<{ snapshotId: string | null }>;
+  restoreReview?(relPath: string, expectedVersion: string, snapshotId: string): Promise<void>;
+  confirmDelivery(relPath: string, delivery: Delivery): Promise<void>;
   prepareFeedback(
     relPath: string,
     opts: {
@@ -396,10 +411,11 @@ export interface DocEditorApi {
       includeTrackedChanges?: boolean;
       includeUserEdits?: boolean;
       extraInstruction?: string;
-      markSent?: boolean;
+
     },
   ): Promise<{
     prompt: string;
+    delivery: Delivery;
     counts: { annotations: number; nativeComments: number; trackedChanges: number; userEdits: number };
   }>;
   dispatchBlockEdit?(
@@ -415,6 +431,7 @@ export interface DocEditorApi {
       htmlPageSig?: string;
       coordSpace?: "viewport" | "stage" | "element" | "element_box";
       anchorSelector?: string;
+      regions?: import("../shared/types").Region[];
       anchorTargets?: string[];
       anchorText?: string;
       timingStep?: number;
@@ -1835,6 +1852,88 @@ const EDITOR_CSS = `
   background: var(--dde-surface);
   border-top: 1px solid var(--dde-border);
 }
+
+.dde-compare {width:min(950px,100%);max-height:96%;overflow:auto}
+.dde-compare .dde-modal-actions {flex-wrap:wrap;position:sticky;bottom:0;padding:8px 0;background:var(--dde-surface)}
+.dde-compare .dde-btn {white-space:normal;height:auto;min-height:30px}
+.dde-pair {display:grid;grid-template-columns:1fr 1fr;gap:12px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}
+.dde-before,.dde-after {padding:9px;min-width:0;border-radius:6px;background:color-mix(in srgb,var(--dde-danger) 8%,var(--dde-surface))}
+.dde-after{background:color-mix(in srgb,var(--dde-success) 10%,var(--dde-surface))}
+.dde-preview,.dde-wipe {position:relative;overflow:hidden;margin-top:8px}
+.dde-preview img,.dde-wipe img{display:block;width:100%;max-width:none}
+.dde-wipe {flex-shrink:0}
+.dde-wipe img:last-child{position:absolute;inset:0;height:100%;object-fit:contain}
+.dde-note-guide {margin:auto 0;padding:14px 12px;display:grid;gap:6px;color:var(--dde-muted);font-size:12px;line-height:1.6}
+.dde-note-guide strong {display:flex;align-items:center;gap:7px;color:var(--dde-fg);font-size:14px}
+.dde-keyline {border-top:1px solid var(--dde-border);padding-top:9px;margin-top:5px;font-size:11px}
+.dde-choices .dde-btn.active {color:var(--dde-fg);font-weight:500}
+.dde-choices .dde-btn.active:first-child {background:var(--dde-accent);color:var(--dde-accent-fg)}
+.dde-choices .dde-popover-tip{font-size:11.5px;padding:5px 2px}
+.dde-root {container-type:inline-size}
+.dde-toolbar {flex-wrap:nowrap;overflow-x:auto;flex-shrink:0;scrollbar-width:thin}
+.dde-toolbar > * {flex-shrink:0}
+.dde-toolbar .dde-btn {padding-inline:7px;justify-content:center}
+.dde-toolbar .dde-picker-trigger,.dde-toolbar > .dde-picker-trigger-name {flex:1 1 285px;min-width:95px;max-width:320px}
+.dde-toolbar .dde-picker-trigger-kbd {margin-left:auto;display:flex;align-items:center;padding:2px}
+.dde-toolbar .dde-group {gap:0}
+.dde-tools {display:grid;position:absolute;top:44px;right:8px;z-index:49;width:min(290px,95%);max-height:75%;overflow:auto;gap:5px;padding:8px;background:var(--dde-surface);border:1px solid var(--dde-border);border-radius:10px;box-shadow:0 14px 40px #0002}
+.dde-tools .dde-popover-tip{padding:5px 9px;line-height:1.5}
+.dde-tools .dde-small-zoom{display:none}
+.dde-side-footer {gap:6px;max-height:78%;overflow:auto;flex-shrink:0}
+.dde-side-footer > * {flex-shrink:0}
+.dde-target-box {padding:5px 8px}
+.dde-target-head {font-size:12px;min-height:22px}
+.dde-target-head > span {display:flex;align-items:center;gap:6px;overflow:hidden;white-space:nowrap}
+.dde-target-quote {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.6}
+.dde-target-close {min-height:22px;display:inline-flex;align-items:center}
+.dde-agent-select {flex:1;max-width:100%;min-width:0}
+.dde-btn svg,.dde-target-head svg{flex-shrink:0}
+.dde-tab{font-size:12px;overflow:hidden;text-overflow:ellipsis}
+.dde-footer-actions .dde-btn{min-width:0;min-height:30px;overflow:hidden}
+.dde-footer-actions .dde-label {overflow:hidden;text-overflow:ellipsis}
+.dde-footer-send{flex-direction:row-reverse}
+.dde-side{max-width:min(680px,max(300px,55cqw))}
+.dde-statusbar > span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dde-statusbar{gap:14px}
+.dde-stage {align-items:safe center}
+.dde-root button:focus-visible,.dde-root [tabindex]:focus-visible{outline:2px solid var(--dde-accent);outline-offset:-2px}
+.dde-root.reading .dde-toolbar{position:absolute;top:10px;right:12px;background:var(--dde-surface);border:1px solid var(--dde-border);border-radius:8px;opacity:.65}
+.dde-root.reading .dde-toolbar:hover{opacity:1}
+.dde-root.reading .dde-statusbar{display:none}
+.dde-root.reading .dde-side:not(.collapsed){position:absolute;inset:0 0 0 auto;z-index:18}
+.dde-root.reading:has(.dde-side:not(.collapsed)) .dde-toolbar{left:10px;right:auto}
+.dde-root .dde-active-sel-rect.region,.dde-root .dde-drag-rect,.dde-root .dde-box-drag,.dde-root .dde-pending-rect,.dde-root .dde-ann-rect {background:transparent;box-shadow:0 0 0 1px #fff9}
+.dde-root .dde-active-sel-rect.region{border:2px solid #2381ff}
+.dde-root .dde-active-sel-rect.adjustable {pointer-events:auto;cursor:move}
+.dde-handle {position:absolute;width:15px;height:15px;display:grid;place-items:center;transform:translate(-50%,-50%);pointer-events:auto}
+.dde-handle:after {content:"";width:7px;height:7px;border-radius:2px;border:1px solid #1672ec;background:white;box-shadow:0 1px 3px #0002}
+.dde-handle:hover:after,.dde-handle.active:after{background:#2585ff;border-color:white}
+.dde-choices {display:flex;flex-wrap:wrap;max-height:147px;overflow:auto;gap:4px}
+.dde-choices .dde-btn{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+@container (max-width:1000px) {
+ .dde-side:not(.resized){width:clamp(304px,36cqw,380px)!important}
+ .dde-toolbar{gap:4px}
+ .dde-toolbar .dde-btn{padding-inline:6px}
+ .dde-tab{padding:7px 2px}
+}
+@container (max-width:760px) {
+ .dde-toolbar .dde-label,.dde-statusbar span+span{display:none}
+ .dde-toolbar .dde-btn{padding-inline:5px}
+}
+@container (max-width:620px) {
+ .dde-side:not(.collapsed){position:absolute;bottom:0;right:0;width:100%!important;max-width:100%;min-width:0;height:58%;z-index:15;box-shadow:0 -1px 12px #0002}
+ .dde-side-resizer{display:none}
+ .dde-stage:has(+.dde-side:not(.collapsed)){padding-bottom:60cqh}
+ .dde-side-footer{max-height:82%}
+ .dde-side-body.chat-slot{min-height:0}
+ .dde-toolbar{padding:5px;gap:2px}
+ .dde-toolbar .dde-picker-trigger {min-width:74px}
+ .dde-toolbar .dde-btn{padding-inline:4px}
+ .dde-toolbar .dde-group{padding:1px}
+ .dde-toolbar .dde-zoom{display:none}
+ .dde-tools .dde-small-zoom{display:flex}
+ .dde-toolbar .dde-btn svg{width:14px}
+}
 `;
 
 function ensureStylesInjected(): void {
@@ -1849,10 +1948,64 @@ function ensureStylesInjected(): void {
   document.head.appendChild(style);
 }
 
+/* Lucide icons — ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+*/
+const glyphs = {
+  "PanelRight": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"></rect><path d=\"M15 3v18\"></path></svg>",
+  "Presentation": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M2 3h20\"></path><path d=\"M21 3v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V3\"></path><path d=\"m7 21 5-5 5 5\"></path></svg>",
+  "Scan": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 7V5a2 2 0 0 1 2-2h2\"></path><path d=\"M17 3h2a2 2 0 0 1 2 2v2\"></path><path d=\"M21 17v2a2 2 0 0 1-2 2h-2\"></path><path d=\"M7 21H5a2 2 0 0 1-2-2v-2\"></path></svg>",
+  "Paperclip": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M13.234 20.252 21 12.3\"></path><path d=\"m16 6-8.414 8.586a2 2 0 0 0 0 2.828 2 2 0 0 0 2.828 0l8.414-8.586a4 4 0 0 0 0-5.656 4 4 0 0 0-5.656 0l-8.415 8.585a6 6 0 1 0 8.486 8.486\"></path></svg>",
+  "Pencil": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z\"></path><path d=\"m15 5 4 4\"></path></svg>",
+  "ChevronDown": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m6 9 6 6 6-6\"></path></svg>",
+  "Pin": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 17v5\"></path><path d=\"M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z\"></path></svg>",
+  "Ellipsis": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"1\"></circle><circle cx=\"19\" cy=\"12\" r=\"1\"></circle><circle cx=\"5\" cy=\"12\" r=\"1\"></circle></svg>",
+  "FileText": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z\"></path><path d=\"M14 2v4a2 2 0 0 0 2 2h4\"></path><path d=\"M10 9H8\"></path><path d=\"M16 13H8\"></path><path d=\"M16 17H8\"></path></svg>",
+  "ArrowUpRight": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M7 7h10v10\"></path><path d=\"M7 17 17 7\"></path></svg>",
+  "ArrowUp": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m5 12 7-7 7 7\"></path><path d=\"M12 19V5\"></path></svg>",
+  "X": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M18 6 6 18\"></path><path d=\"m6 6 12 12\"></path></svg>",
+  "RefreshCw": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8\"></path><path d=\"M21 3v5h-5\"></path><path d=\"M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16\"></path><path d=\"M8 16H3v5\"></path></svg>",
+  "Plus": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M5 12h14\"></path><path d=\"M12 5v14\"></path></svg>",
+  "Minus": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M5 12h14\"></path></svg>",
+  "Image": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\" ry=\"2\"></rect><circle cx=\"9\" cy=\"9\" r=\"2\"></circle><path d=\"m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21\"></path></svg>",
+  "Images": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M18 22H4a2 2 0 0 1-2-2V6\"></path><path d=\"m22 13-1.296-1.296a2.41 2.41 0 0 0-3.408 0L11 18\"></path><circle cx=\"12\" cy=\"8\" r=\"2\"></circle><rect width=\"16\" height=\"16\" x=\"6\" y=\"2\" rx=\"2\"></rect></svg>",
+  "Focus": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"3\"></circle><path d=\"M3 7V5a2 2 0 0 1 2-2h2\"></path><path d=\"M17 3h2a2 2 0 0 1 2 2v2\"></path><path d=\"M21 17v2a2 2 0 0 1-2 2h-2\"></path><path d=\"M7 21H5a2 2 0 0 1-2-2v-2\"></path></svg>",
+  "Expand": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m21 21-6-6m6 6v-4.8m0 4.8h-4.8\"></path><path d=\"M3 16.2V21m0 0h4.8M3 21l6-6\"></path><path d=\"M21 7.8V3m0 0h-4.8M21 3l-6 6\"></path><path d=\"M3 7.8V3m0 0h4.8M3 3l6 6\"></path></svg>",
+  "MessageSquare": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z\"></path></svg>",
+  "Check": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M20 6 9 17l-5-5\"></path></svg>",
+  "ChevronsUpDown": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m7 15 5 5 5-5\"></path><path d=\"m7 9 5-5 5 5\"></path></svg>",
+  "Shrink": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m15 15 6 6m-6-6v4.8m0-4.8h4.8\"></path><path d=\"M9 19.8V15m0 0H4.2M9 15l-6 6\"></path><path d=\"M15 4.2V9m0 0h4.8M15 9l6-6\"></path><path d=\"M9 4.2V9m0 0H4.2M9 9 3 3\"></path></svg>",
+  "ChevronUp": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m18 15-6-6-6 6\"></path></svg>",
+  "Columns2": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"></rect><path d=\"M12 3v18\"></path></svg>",
+  "RotateCcw": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8\"></path><path d=\"M3 3v5h5\"></path></svg>"
+} as const;
+
 function el(tag: string, className?: string, text?: string): MinimalElement {
   const node = document.createElement(tag);
   if (className) node.className = className;
   if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+// SVG markup here is exclusively from the static Lucide set above.
+function icon(node: MinimalElement, name: keyof typeof glyphs, title: string, label = "") {
+  node.innerHTML = glyphs[name];
+  node.title = title;
+  node.setAttribute("aria-label", title);
+  if (label) node.appendChild(el("span", "dde-label", label));
   return node;
 }
 
@@ -1876,6 +2029,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
 
   const root = el("div", "dde-root");
   host.appendChild(root);
+  root.tabIndex = -1;
 
   let engine: EngineStatus | null = null;
   let fontStatus: FontSyncStatus | null = null;
@@ -1895,7 +2049,20 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   let sideTab: SideTab = "chat";
   let composerMode: ComposerMode = "edit";
   let sideOpen = true;
+  let reading = false;
+  let priorSide = true;
+  let toolsMenu: MinimalElement | null = null;
+  function toggleReading() {
+    if (!reading) priorSide = sideOpen;
+    reading = !reading;
+    sideOpen = reading ? false : priorSide;
+    root.className = reading ? "dde-root reading" : "dde-root";
+    renderSide();
+    renderToolbar();
+    if (mode === "canvas" && !slideshowMode) syncZoomAndPaper();
+  }
   let sideWidth = 380;
+  let manualWidth = false;
   let zoom = 1;
   let darkPaper = options.initialDarkPaper ?? false;
   let agentStatus: string | null = null;
@@ -1905,7 +2072,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   let highlightedAnnId: string | null = null;
   const popoverDraftCache = new Map<string, string>();
   let showResolvedPins = false;
-  let showResolvedCards = true;
+  let showResolvedCards = false;
   let nativeSectionExpanded = false;
   let trackedSectionExpanded = false;
   let showIgnoredNative = false;
@@ -1916,7 +2083,78 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   const seenAiNativeKeys = new Set<string>();
   let nativeSelectionInitializedFor: string | null = null;
   let loading = false;
+  let loadEpoch = 0;
+  type Selection = NonNullable<typeof selectedTarget>;
+  const drafts = new Map<string, { text: string; media: PendingWebAttachment[]; target: Selection | null; version: string; intent: ComposerMode }>();
+  function rememberDraft() {
+    if (!detail || detail.relPath !== selectedRelPath) return;
+    if (extraInstruction || pendingAttachments.length) {
+      drafts.set(detail.relPath, { text: extraInstruction, media: pendingAttachments, target: selectedTarget, version: detail.version, intent: composerMode });
+    } else drafts.delete(detail.relPath);
+  }
+  function restoreDraft(doc: DocumentDetail) {
+    const draft = drafts.get(doc.relPath);
+    unconfirmed = false;
+    choiceOpen = false;
+    extraInstruction = draft?.text ?? "";
+    pendingAttachments = draft?.media ?? [];
+    composerMode = draft?.intent ?? "edit";
+    selectedTarget = draft?.version === doc.version ? draft.target : null;
+    footerTextarea.value = extraInstruction;
+    renderAttachmentStrip();
+    if (draft && !selectedTarget) sideTab = "notes";
+  }
+  function readyToSend() {
+    return !destroyed && !loading && !!detail && selectedRelPath === detail.relPath;
+  }
+  function activeRecipient() {
+    return agents.find(a => a.id === selectedAgentId && a.isCurrentWorkspace)?.id;
+  }
+  async function acknowledge(path: string, delivery: Delivery) {
+    if (!delivery.notes.length && !delivery.edits.length && !delivery.comments.length) return;
+    try {
+      await options.api.confirmDelivery(path, delivery);
+    } catch {
+      // Never turn an acknowledgement failure into another send.
+      window.setTimeout(() => showToast(t("review.receipt"), 7000), 300);
+    }
+  }
   let sending = false;
+  let unconfirmed = false;
+  function dispatchProblem(err: unknown) {
+    unconfirmed = true;
+    showToast(t("web.sendFailToast", {error: err instanceof Error ? err.message : String(err)}), 4800);
+  }
+  type Draft = { text: string; media: PendingWebAttachment[]; target: Selection | null; version: string; intent: ComposerMode };
+  const parked = new Map<string,Draft>();
+  function parkSelection() {
+    if (sending || !detail || !selectedTarget || (!extraInstruction.trim() && !pendingAttachments.length)) return;
+    const path = detail.relPath, version = detail.version;
+    const draft = {text:extraInstruction, media:pendingAttachments, target:selectedTarget, version, intent:composerMode};
+    parked.set(path,draft);
+    extraInstruction = "";
+    pendingAttachments = [];
+    footerTextarea.value = "";
+    renderAttachmentStrip();
+    unconfirmed = false;
+    showToast(t("review.keep"), 5500, {label:t("review.recover"), onClick:() => recoverDraft(path)});
+  }
+  function recoverDraft(path:string) {
+    const draft = parked.get(path);
+    if (!draft || !detail || detail.relPath !== path || sending) return;
+    if (extraInstruction.trim() || pendingAttachments.length) {
+      parked.set(path,{text:extraInstruction,media:pendingAttachments,target:selectedTarget,version:detail.version,intent:composerMode});
+    } else parked.delete(path);
+    selectedTarget = draft.version === detail.version ? draft.target : null;
+    choiceOpen = false;
+    sideOpen = true;
+    composerMode = draft.intent;
+    extraInstruction = draft.text;
+    pendingAttachments = draft.media;
+    renderAttachmentStrip();
+    refreshAnnotationUi();
+    footerTextarea.focus();
+  }
   let toastText: string | null = null;
   let toastTimer: number | null = null;
   let lastKnownVersion: string | null = null;
@@ -1998,6 +2236,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     htmlPageSig?: string;
     coordSpace?: "viewport" | "stage" | "element" | "element_box";
     anchorSelector?: string;
+    regions?: import("../shared/types").Region[];
     anchorTargets?: string[];
     anchorText?: string;
     timingStep?: number;
@@ -2045,6 +2284,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     const savedWidth = Number(localStorage?.getItem(SIDE_WIDTH_KEY));
     if (Number.isFinite(savedWidth) && savedWidth >= 300 && savedWidth <= 680) {
       sideWidth = Math.round(savedWidth);
+      manualWidth = sideWidth !== 380;
     }
     const savedPosRaw = localStorage?.getItem(READ_POS_STORAGE_KEY);
     if (savedPosRaw) {
@@ -2226,6 +2466,22 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     }
   }
   const pageDataUriCache = new Map<string, string>();
+  function keepPageImage(key: string, uri: string) {
+    pageDataUriCache.set(key,uri);
+    while (pageDataUriCache.size > 32) {
+      const oldest = pageDataUriCache.keys().next().value;
+      if (!oldest) break;
+      pageDataUriCache.delete(oldest);
+    }
+  }
+  type Observer = { observe(n: MinimalElement):void; unobserve(n: MinimalElement):void; disconnect():void };
+  type Intersection = {target:MinimalElement; isIntersecting:boolean};
+  const Watch = (window as unknown as { IntersectionObserver?: new (
+    cb:(entries:Intersection[],watcher:Observer)=>void,
+    options: {root:MinimalElement;rootMargin:string}
+  )=>Observer }).IntersectionObserver;
+  let pageWatcher: Observer | null = null;
+  const pendingPages = new WeakMap<MinimalElement,()=>void>();
   const pageNodes = new Map<
     number,
     {
@@ -2257,7 +2513,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   if (options.api.openAgent) {
     chatPopoutAgentBtn = el("button", "dde-btn subtle", "↗");
     chatPopoutAgentBtn.addEventListener("click", () => {
-      const targetId = selectedAgentId ?? agents[0]?.id;
+      const targetId = activeRecipient();
       if (targetId) options.api.openAgent?.(targetId);
     });
     chatTopAgentRow.appendChild(chatPopoutAgentBtn);
@@ -2291,7 +2547,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   if (options.api.openAgent) {
     footerPopoutAgentBtn = el("button", "dde-btn subtle", "↗");
     footerPopoutAgentBtn.addEventListener("click", () => {
-      const targetId = selectedAgentId ?? agents[0]?.id;
+      const targetId = activeRecipient();
       if (targetId) options.api.openAgent?.(targetId);
     });
     footerAgentRow.appendChild(footerPopoutAgentBtn);
@@ -2317,7 +2573,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   const footerTextarea = el("textarea", "dde-textarea");
   footerTextarea.style.minHeight = "56px";
   const footerActionRow = el("div", "dde-footer-actions");
-  const footerAttachBtn = el("button", "dde-btn subtle", "📎");
+  const footerAttachBtn = el("button", "dde-btn subtle");
   const footerQueueBtn = el("button", "dde-btn dde-footer-queue", t("web.queueBtn"));
   footerQueueBtn.style.display = "none";
   const footerSendBtn = el("button", "dde-btn primary dde-footer-send");
@@ -2327,15 +2583,17 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     chatAgentSelect.title = t("web.selectAgentTitle");
     chatRefreshAgentsBtn.title = t("web.refreshAgentsTitle");
     if (chatPopoutAgentBtn) chatPopoutAgentBtn.title = t("web.popoutAgentTitle");
-    footerModeEditBtn.textContent = t("web.intentEdit");
+    footerModeEditBtn.textContent = t("review.change");
     footerModeEditBtn.title = t("web.intentEditTitle");
-    footerModeAskBtn.textContent = t("web.intentAsk");
+    footerModeAskBtn.textContent = t("review.ask");
     footerModeAskBtn.title = t("web.intentAskTitle");
     footerAgentSelect.title = t("web.selectAgentTitle");
     footerRefreshAgentsBtn.title = t("web.refreshAgentsTitle");
     if (footerPopoutAgentBtn) footerPopoutAgentBtn.title = t("web.popoutAgentTitle");
-    footerAttachBtn.title = t("web.attachTitle");
-    footerQueueBtn.textContent = t("web.queueBtn");
+    icon(footerAttachBtn, "Paperclip", t("web.attachTitle"));
+    icon(footerQueueBtn, "Pin", t("web.queueBtnTitle"), t("web.queueBtn"));
+    for (const btn of [chatRefreshAgentsBtn, footerRefreshAgentsBtn]) icon(btn, "RefreshCw", btn.title);
+    for (const btn of [chatPopoutAgentBtn, footerPopoutAgentBtn]) if (btn) icon(btn, "ArrowUpRight", btn.title);
     footerQueueBtn.title = t("web.queueBtnTitle");
   }
   applyStaticLocaleLabels();
@@ -2390,9 +2648,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       return;
     }
     const activeAgentId = selectedAgentId ?? agents[0]?.id ?? null;
-    const hasOverlay = Boolean(modalEl || popoverEl || pickerEl);
+    const hasOverlay = Boolean(modalEl || popoverEl || pickerEl || toolsMenu);
     const shouldShow = sideOpen && sideTab === "chat" && !hasOverlay && Boolean(activeAgentId);
-    const hideComposer = Boolean(selectedTarget);
+    const hideComposer = Boolean(selectedTarget || extraInstruction || pendingAttachments.length || unconfirmed);
     const hostRect = host.getBoundingClientRect();
     const slotRect = sideBodyEl.getBoundingClientRect();
     const left = Math.round(slotRect.left - hostRect.left);
@@ -2420,15 +2678,21 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
 
   let chatResizeObserver: MinimalResizeObserver | null = null;
   if (typeof ResizeObserver === "function") {
+    let lastStageWidth = -1;
     chatResizeObserver = new ResizeObserver(() => {
+      if (!destroyed && lastStageWidth !== stage.clientWidth && stage.clientWidth > 0) {
+        lastStageWidth = stage.clientWidth;
+        if (mode === "canvas" && !slideshowMode) syncZoomAndPaper();
+      }
       syncChatViewport();
     });
     chatResizeObserver.observe(host);
+    chatResizeObserver.observe(stage);
     chatResizeObserver.observe(sideBodyEl);
   }
   const onWindowResize = () => {
     syncChatViewport();
-    if (mode === "canvas") scheduleCanvasTextLayout();
+    if (mode === "canvas" && !slideshowMode) syncZoomAndPaper();
   };
   window.addEventListener("resize", onWindowResize);
 
@@ -2823,6 +3087,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     const maxW = Math.max(360, Math.min(680, Math.round(hostW * 0.56)));
     const nextW = Math.max(300, Math.min(maxW, Math.round(resizeStartWidth + delta)));
     if (nextW !== sideWidth) {
+      manualWidth = true;
+      side.classList?.add("resized");
       sideWidth = nextW;
       side.style.width = `${sideWidth}px`;
       syncChatViewport();
@@ -2846,6 +3112,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     if (ooIframe) ooIframe.style.pointerEvents = "none";
   });
   sideResizerEl.addEventListener("dblclick", () => {
+    manualWidth = false;
+    side.classList?.remove("resized");
     sideWidth = 380;
     side.style.width = `${sideWidth}px`;
     saveSideWidth();
@@ -2909,7 +3177,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         img.src = att.previewUrl;
         chip.appendChild(img);
       } else {
-        chip.appendChild(el("span", undefined, "📄"));
+        chip.appendChild(icon(el("span"), "FileText", att.fileName));
       }
       const sizeKb = att.size < 1024 ? `${att.size}B` : att.size < 1024 * 1024 ? `${(att.size / 1024).toFixed(0)}KB` : `${(att.size / (1024 * 1024)).toFixed(1)}MB`;
       const label = el("span", "dde-attach-name", `${att.fileName} (${sizeKb})`);
@@ -2929,6 +3197,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   }
 
   async function ingestWebFiles(files: ArrayLike<MinimalFileLike> | null | undefined): Promise<void> {
+    if (!readyToSend() || sending) return;
+    const epoch = loadEpoch;
     if (!files || files.length === 0) return;
     const maxBytes = 25 * 1024 * 1024;
     let added = 0;
@@ -2941,6 +3211,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       }
       try {
         const ab = await f.arrayBuffer();
+        if (epoch !== loadEpoch || sending || destroyed) return;
         const base64 = arrayBufferToBase64(ab);
         const rawName = f.name?.trim() || `clipboard_${Date.now()}_${i}.png`;
         const mimeType = guessMimeType(rawName, f.type);
@@ -3073,7 +3344,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   footerTextarea.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
       e.preventDefault();
-      void sendFromFooter();
+      if (e.isComposing) return;
+      if (e.shiftKey && selectedTarget && composerMode === "edit") void queueSelectedTargetAsAnnotation();
+      else void sendFromFooter();
     }
   });
   footerQueueBtn.addEventListener("click", () => void queueSelectedTargetAsAnnotation());
@@ -3142,6 +3415,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   }
 
   function clearSelectedTarget(opts?: { clearLocated?: boolean }): void {
+    parkSelection();
+    choiceOpen = false;
     const hadAny = Boolean(selectedTarget || (opts?.clearLocated && locatedBlockId));
     selectedTarget = null;
     if (opts?.clearLocated) locatedBlockId = null;
@@ -3150,6 +3425,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       iframeBoxRectEl.remove();
       iframeBoxRectEl = null;
     }
+    if (reading && hadAny) { sideOpen = false; renderSide(); }
     if (hadAny && mode === "canvas") {
       for (const pageNum of pageNodes.keys()) renderPinsForPage(pageNum);
     }
@@ -3475,7 +3751,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   }
 
   function syncZoomAndPaper(): void {
-    const avail = Math.max(460, (stage.clientWidth || 920) - 56);
+    const avail = Math.max(100, (stage.clientWidth || 920) - 56);
     const applyDark = shouldUseDarkPaper();
     for (const entry of pageNodes.values()) {
       const isLandscape = entry.page.width > entry.page.height;
@@ -3623,6 +3899,137 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     }, 30);
   }
 
+  type Review = {
+    path: string; version: string; snapshotId: string | null; page: number;
+    image?: string; blocks: DocBlock[]; target: Selection | null; afterVersion?: string;
+  };
+  let review: Review | null = null;
+  async function prepareReview(page?: number): Promise<Review | null> {
+    const doc = detail;
+    if (!doc || !readyToSend()) return null;
+    const pg = page ?? doc.annotations.find(a => a.status === "open")?.page ?? readPosMap.get(doc.relPath)?.page ?? 1;
+    const capture = await options.api.captureReview?.(doc.relPath, doc.version);
+    if (capture && !capture.snapshotId) window.setTimeout(() => showToast(t("review.limitSnapshot"), 4500), 900);
+    if (!readyToSend() || doc.relPath !== selectedRelPath || doc.version !== detail?.version) throw new Error(t("web.noOpenDocError"));
+    const current = pageNodes.get(pg)?.img.src;
+    return {path:doc.relPath, version:doc.version, snapshotId:capture?.snapshotId ?? null,
+      blocks:doc.blocks, page:pg, target:selectedTarget,
+      image:current?.startsWith("data:image/") ? current : pageDataUriCache.get(doc.relPath+"|"+doc.version+"|"+pg)};
+  }
+  function rememberComparison(next: DocumentDetail) {
+    if (!review || review.path !== next.relPath || review.version === next.version || review.afterVersion) return;
+    review.afterVersion = next.version;
+    const current = review;
+    window.setTimeout(() => {
+      if (destroyed || review !== current || detail?.relPath !== current.path) return;
+      showToast(t("review.changed"), 8500, {label:t("review.compare"), onClick:openComparison});
+    },350);
+  }
+  function openComparison() {
+    if (!review || !detail || detail.relPath !== review.path || !review.afterVersion) return;
+    const prior = review, doc = detail;
+    closeModal();
+    const bg = el("div","dde-modal-backdrop");
+    const pane = el("div","dde-modal dde-compare");
+    pane.setAttribute("role","dialog");
+    pane.appendChild(el("h3",undefined,t("review.compare")+" · "+doc.name));
+    const pair = el("div","dde-pair");
+    const before = el("div","dde-before");
+    const after = el("div","dde-after");
+    before.appendChild(el("b",undefined,t("review.before")));
+    after.appendChild(el("b",undefined,t("review.after")));
+    pair.appendChild(before); pair.appendChild(after);
+    const page = prior.page;
+    const a = prior.image;
+    const b = pageDataUriCache.get(doc.relPath+"|"+doc.version+"|"+page) ?? pageNodes.get(page)?.img.src;
+    const visuals = !!a && !!b && doc.pages.some(p => p.page === page);
+    if (a && b && visuals) {
+      if (isImageExt(doc.ext)) {
+        const scene = el("div","dde-wipe");
+        const left = el("img"), right = el("img");
+        left.src = a; right.src = b;
+        scene.appendChild(right); scene.appendChild(left);
+        const slider = el("input"); slider.type = "range"; slider.value = "50";
+        slider.setAttribute("aria-label",t("review.compare"));
+        const draw = () => left.style.setProperty?.("clip-path","inset(0 "+(100-Number(slider.value))+"% 0 0)");
+        slider.addEventListener("input",draw); draw();
+        pane.appendChild(scene); pane.appendChild(slider);
+      } else {
+        const bounds = prior.target?.rects?.filter(r => r.page === page);
+        for (const [column, src] of [[before,a],[after,b]] as const) {
+          const frame = el("div","dde-preview");
+          const image = el("img"); image.src = src;
+          if (bounds?.length && isSlideExt(doc.ext)) {
+            const x = Math.max(0,Math.min(...bounds.map(r=>r.x))-.035);
+            const y = Math.max(0,Math.min(...bounds.map(r=>r.y))-.035);
+            const w = Math.min(1,Math.max(...bounds.map(r=>r.x+r.w))+.035)-x;
+            const h = Math.min(1,Math.max(...bounds.map(r=>r.y+r.h))+.035)-y;
+            const meta = doc.pages.find(p=>p.page===page)!;
+            frame.style.aspectRatio = (w*meta.width)+"/"+(h*meta.height);
+            image.style.position = "absolute";
+            image.style.width = (100/w)+"%";
+            image.style.left = (-100*x/w)+"%";
+            image.style.top = (-100*y/h)+"%";
+          }
+          frame.appendChild(image); column.appendChild(frame);
+        }
+      }
+    }
+    const oldBlocks = new Map(prior.blocks.map(b => [b.id,b.text]));
+    const newBlocks = new Map(doc.blocks.map(b => [b.id,b.text]));
+    const changed = [...new Set([...oldBlocks.keys(),...newBlocks.keys()])].filter(k => oldBlocks.get(k)!==newBlocks.get(k));
+    pane.appendChild(pair);
+    if (!visuals && !changed.length) pane.appendChild(el("div","dde-modal-hint",t("review.noDiff")));
+    for (const key of changed) {
+      const row = el("div","dde-pair");
+      row.appendChild(el("div","dde-before",oldBlocks.get(key) || "—"));
+      row.appendChild(el("div","dde-after",newBlocks.get(key) || "—"));
+      pane.appendChild(row);
+    }
+    const actions = el("div","dde-modal-actions");
+    const close = el("button","dde-btn",t("review.closed"));
+    close.addEventListener("click", closeModal);
+    actions.appendChild(close);
+    if (prior.snapshotId && options.api.restoreReview && doc.version === prior.afterVersion) {
+      let confirm = false;
+      const restore = el("button","dde-btn subtle",t("review.restore"));
+      restore.disabled = ooDirty || ooPendingDiskFlush || sending;
+      restore.addEventListener("click", async () => {
+        if (!confirm) { confirm = true; restore.textContent = t("review.confirm"); return; }
+        if (restore.disabled || sending || loading || ooDirty || ooPendingDiskFlush ||
+            detail?.version !== doc.version || selectedRelPath !== prior.path || review !== prior) return;
+        restore.disabled = true;
+        try {
+          await options.api.restoreReview!(prior.path,doc.version,prior.snapshotId!);
+          if (selectedRelPath !== prior.path) return;
+          review = null;
+          closeModal();
+          await loadDoc(prior.path);
+          showToast(t("review.saved"));
+        } catch (err) { closeModal(); showToast(String(err),5000); }
+      });
+      actions.appendChild(restore);
+    }
+    if (prior.target) {
+      const again = el("button","dde-btn primary",t("review.again"));
+      again.addEventListener("click", () => {
+        if (!prior.target || detail?.relPath !== prior.path) return;
+        closeModal();
+        sideOpen = true;
+        renderSide();
+        if (mode === "canvas" && prior.target.rects?.some(r => r.kind === "region")) selectRegions(prior.target.rects,true);
+        else {
+          const block = doc.blocks.find(b => b.id === prior.target?.blockId);
+          if (block) selectTargetForComposer({block,focusInput:true});
+          else selectTargetForComposer({...prior.target,focusInput:true});
+        }
+      });
+      actions.appendChild(again);
+    }
+    pane.appendChild(actions); bg.appendChild(pane); root.appendChild(bg);
+    modalEl = bg; scheduleChatViewportSync(); close.focus();
+  }
+
   async function executeTargetedDispatch(input: {
     blockId: string | null;
     page?: number;
@@ -3634,6 +4041,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     htmlPageSig?: string;
     coordSpace?: "viewport" | "stage" | "element" | "element_box";
     anchorSelector?: string;
+    regions?: import("../shared/types").Region[];
     anchorTargets?: string[];
     anchorText?: string;
     timingStep?: number;
@@ -3650,7 +4058,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     openAfterSend?: boolean;
     media?: ChatMediaPayload;
   }): Promise<void> {
-    if (!selectedRelPath || !detail) throw new Error(t("web.noOpenDocError"));
+    if (!selectedRelPath || !detail || !readyToSend()) throw new Error(t("web.noOpenDocError"));
     const intent: ComposerMode = input.intent ?? "edit";
     const isAsk = intent === "ask";
     const targetAgent = agents.find((a) => a.id === input.targetAgentId) ?? null;
@@ -3668,8 +4076,10 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         ooAutoFlushTimer = null;
       }
       showToast(t("web.syncingOoDisk"));
-      await options.api.forceSaveOnlyoffice(selectedRelPath, detail.onlyofficeSessionKey);
+      const saved = await options.api.forceSaveOnlyoffice(selectedRelPath, detail.onlyofficeSessionKey);
+      if (!saved.ok) throw new Error(saved.message);
       await new Promise<void>((r) => window.setTimeout(() => r(), 1000));
+      await refreshSideData(selectedRelPath);
       ooDirty = false;
       ooPendingDiskFlush = false;
       options.onDirtyChange?.(false);
@@ -3686,6 +4096,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     let createdAnn: Annotation | null = null;
     let resolvedBlockId = input.blockId;
 
+    const baseline = isAsk ? null : await prepareReview(page);
     if (options.api.dispatchBlockEdit) {
       const res = await options.api.dispatchBlockEdit(selectedRelPath, {
         blockId: input.blockId,
@@ -3698,6 +4109,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         ...(input.htmlPageSig ? { htmlPageSig: input.htmlPageSig } : {}),
         ...(input.coordSpace ? { coordSpace: input.coordSpace } : {}),
         ...(input.anchorSelector ? { anchorSelector: input.anchorSelector } : {}),
+        regions: input.regions,
         ...(input.anchorTargets && input.anchorTargets.length > 0 ? { anchorTargets: input.anchorTargets } : {}),
         ...(input.anchorText ? { anchorText: input.anchorText } : {}),
         ...(typeof input.timingStep === "number" ? { timingStep: input.timingStep } : {}),
@@ -3753,6 +4165,11 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     }
 
     await options.api.sendToAgent(promptToSend, input.targetAgentId, input.media);
+    if (baseline) review = baseline;
+    if (createdAnn) {
+      await acknowledge(selectedRelPath, noteDelivery(createdAnn));
+      createdAnn = { ...createdAnn, status: "sent", sentAt: Date.now() };
+    }
 
     selectedAgentId = input.targetAgentId;
     if (resolvedBlockId) {
@@ -3771,16 +4188,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
 
     fastPollUntil = Date.now() + 45_000;
     if (createdAnn && detail) {
-      detail.annotations = [...detail.annotations, createdAnn];
+      detail.annotations = [...detail.annotations.filter(a => a.id !== createdAnn!.id), createdAnn];
       highlightedAnnId = createdAnn.id;
-    }
-    if (selectedRelPath) {
-      void options.api
-        .getDocumentVersion(selectedRelPath)
-        .then((v) => {
-          lastKnownVersion = v.version;
-        })
-        .catch(() => {});
     }
     refreshAnnotationUi();
 
@@ -3821,6 +4230,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     saveH?: number;
     coordSpace?: "viewport" | "stage" | "element" | "element_box";
     anchorSelector?: string;
+    regions?: import("../shared/types").Region[];
     anchorTargets?: string[];
     anchorText?: string;
     timingStep?: number;
@@ -3836,10 +4246,11 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     prefillInstruction?: string;
     focusInput?: boolean;
   }): void {
-    if (!detail || !selectedRelPath) return;
+    if (!detail || !selectedRelPath || sending || loading) return;
+    if (input.focusInput && !input.rects?.some(r => r.kind === "region")) parkSelection();
 
     let block = input.block ?? (input.blockId ? detail.blocks.find((b) => b.id === input.blockId) ?? null : null);
-    if (!block && (input.paragraphText || input.selectedText)) {
+    if (!block && !input.rects?.some(r => r.kind === "region") && (input.paragraphText || input.selectedText)) {
       const matched = matchTextToBlock(detail.blocks, {
         selectedText: input.selectedText,
         paragraphText: input.paragraphText,
@@ -3899,6 +4310,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       saveH: input.saveH,
       coordSpace: input.coordSpace,
       anchorSelector: input.anchorSelector,
+      regions: input.regions,
       anchorTargets: input.anchorTargets,
       anchorText: input.anchorText,
       timingStep: input.timingStep,
@@ -3940,6 +4352,204 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     }
   }
 
+  type Region = import("../shared/types").Region;
+  let choiceOpen = false;
+  let activeRect = 0;
+  function placeRegion(node: MinimalElement, r: Region) {
+    node.style.left = r.x * 100 + "%";
+    node.style.top = r.y * 100 + "%";
+    node.style.width = r.w * 100 + "%";
+    node.style.height = r.h * 100 + "%";
+  }
+  function regionBoxes(rect: Region) {
+    return detail?.pages.find(p => p.page === rect.page)?.boxes ?? [];
+  }
+  function matchesRegion(r: Region, b: PageBox) {
+    const ix = Math.min(b.x + b.w, r.x + r.w) - Math.max(b.x, r.x);
+    const iy = Math.min(b.y + b.h, r.y + r.h) - Math.max(b.y, r.y);
+    return ix > 0 && iy > 0 && ix * iy >= 0.32 * Math.min(b.w * b.h, r.w * r.h);
+  }
+  function uniqueRegionText(boxes: PageBox[]) {
+    const seen = new Set<string>();
+    const lines: string[] = [];
+    // The PDF layer can repeat an entire row already present as individual OOXML objects.
+    const native = boxes.filter(b => b.elementId && b.text.trim() && b.elementName === b.text);
+    for (const b of (native.length ? native : boxes).slice().sort((a,b) => a.y - b.y || a.x - b.x)) {
+      const key = b.text.replace(/\s+/g, "");
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      lines.push(b.text.trim());
+    }
+    return lines.join(" · ");
+  }
+  function selectedRegions(): Region[] {
+    if (mode !== "canvas") return [];
+    return (selectedTarget?.rects ?? []).filter(r => r.kind === "region");
+  }
+  function selectRegions(source: Region[], focusInput: boolean, exact = false) {
+    if (!detail || !source.length || sending || loading || source.some(r => !(r.w > 0 && r.h > 0))) return;
+    const regions = source.map(r => {
+      const match = matchRegionToNativeElements(regionBoxes(r), r);
+      const ids = exact && r.ids ? r.ids : match.anchorTargets ?? (match.anchorSelector ? [match.anchorSelector] : []);
+      return { page: r.page, x:r.x, y:r.y, w:r.w, h:r.h, ids };
+    });
+    const first = regions[0]!;
+    const boxes = regionBoxes(first);
+    const match = matchRegionToNativeElements(boxes, first);
+    const ids = [...new Set(regions.flatMap(r => r.ids))].slice(0, 8);
+    const multiple = regions.length > 1;
+    const title = multiple ? t("review.regions", {count: regions.length}) : match.anchorText;
+    const quotes = regions.map((r) => {
+      const inside = regionBoxes(r).filter(b => matchesRegion(r,b) && (!exact || !r.ids.length || r.ids.includes(b.elementId ?? "")));
+      const quote = uniqueRegionText(inside);
+      const pictures = new Set(inside.filter(b => b.elementKind === "picture").map(b => b.elementId)).size;
+      return [pictures ? t("review.pics", { count: pictures }) : "", quote].filter(Boolean).join(" · ") ||
+        t("web.boxRegionLabel", {x:Math.round(r.x*100), y:Math.round(r.y*100), w:Math.round(r.w*100), h:Math.round(r.h*100)});
+    });
+    const justPictures = regions.every(r => r.ids.length === 1 && regionBoxes(r).some(b => b.elementId === r.ids[0] && b.elementKind === "picture"));
+    const quote = justPictures ? t("review.pics",{count:regions.length}) : quotes.join(" / ").slice(0, 3900);
+    const primary = multiple ? null : match.primary;
+    const norm = primary ? match.normRect : null;
+    const block = primary?.blockId ?? (!multiple && !ids.length ? boxes.find(b => b.blockId && matchesRegion(first, b))?.blockId : null);
+    activeRect = Math.min(activeRect, regions.length - 1);
+    selectTargetForComposer({
+      blockId: block ?? null, page: first.page, x:first.x, y:first.y, w:first.w, h:first.h,
+      saveX:norm?.x, saveY:norm?.y, saveW:norm?.w, saveH:norm?.h,
+      coordSpace: primary ? match.coordSpace : "viewport",
+      anchorSelector: primary?.elementId, anchorTargets: ids.length ? ids : undefined,
+      anchorText: title, timingStep: primary?.timingStep,
+      selectorHint: primary ? match.selectorHint : title,
+      rects: regions.map(r => ({ ...r, kind: "region" })), regions: multiple ? regions : undefined,
+      selectedText:quote, paragraphText:quote, focusInput,
+    });
+  }
+  function addRegion(r: Region, append: boolean) {
+    if (!append) parkSelection();
+    const prev = append ? selectedRegions() : [];
+    if (prev.length >= 24) { showToast(t("review.limit")); return; }
+    choiceOpen = false;
+    activeRect = prev.length;
+    selectRegions([...prev, r], true);
+  }
+  function regionChoices(container: MinimalElement, rects: Region[]) {
+    const boxes: Array<{box: PageBox; page:number}> = [];
+    for (const r of rects) {
+      for (const b of regionBoxes(r)) {
+        if (!b.elementId || !matchesRegion(r,b) || b.w * b.h > 0.85 || b.w * b.h < 0.0003) continue;
+        if (!b.text && !b.elementName && b.elementKind === "shape") continue;
+        const prev = boxes.find(v => v.box.elementId === b.elementId);
+        if (!prev) boxes.push({ box:b, page:r.page });
+        else if (b.elementName === b.text || (!prev.box.elementName && b.w*b.h > prev.box.w*prev.box.h)) prev.box = b;
+      }
+    }
+    const picked = new Set(rects.flatMap(r => {
+      const match = matchRegionToNativeElements(regionBoxes(r),r);
+      return match.anchorTargets ?? [match.anchorSelector];
+    }));
+    boxes.sort((a,b) => a.page-b.page || Number(b.box.elementKind === "picture")-Number(a.box.elementKind === "picture") || a.box.y-b.box.y || a.box.x-b.box.x);
+    const pics = boxes.filter(v => v.box.elementKind === "picture");
+    const choices = el("div", "dde-choices");
+    const use = (items: typeof boxes) => {
+      if (!items.length || items.length > 24) { showToast(t("review.limit")); return; }
+      const next = items.map(({box:b,page}) => ({page,x:b.x,y:b.y,w:b.w,h:b.h,ids:[b.elementId!]}));
+      choiceOpen = false;
+      selectRegions(next, true, true);
+    };
+    if (pics.length) {
+      const picsBtn = icon(el("button","dde-btn active"),"Images",t("review.onlyPics"),t("review.onlyPics")+" ("+pics.length+")");
+      picsBtn.addEventListener("click", () => use(pics));
+      choices.appendChild(picsBtn);
+    }
+    if (rects.length > 1) rects.forEach((r,idx) => {
+      const btn = icon(el("button","dde-btn"), "X", t("review.cancel"), "#"+(idx+1)+" · "+t("block.pageLabel",{page:r.page}));
+      btn.addEventListener("click", () => selectRegions(rects.filter((_,i) => i !== idx),true));
+      choices.appendChild(btn);
+    });
+    boxes.forEach((v,idx) => {
+      const b = v.box, id = b.elementId!;
+      const label = b.elementKind === "picture" ? t("review.pic",{n:pics.indexOf(v)+1}) :
+        !b.text && b.elementKind === "shape" ? t("review.bg") : (b.text || b.elementName || b.elementKind || t("review.area")).slice(0,26);
+      const btn = el("button","dde-btn"+(picked.has(id)?" active":""),label);
+      btn.title = id;
+      btn.setAttribute("aria-pressed",String(picked.has(id)));
+      btn.addEventListener("click", () => {
+        if (picked.has(id)) picked.delete(id); else picked.add(id);
+        const remaining = boxes.filter(v => picked.has(v.box.elementId));
+        if (remaining.length) use(remaining);
+        else { clearSelectedTarget({clearLocated:true}); refreshAnnotationUi(); }
+      });
+      choices.appendChild(btn);
+    });
+    const info = el("div","dde-popover-tip", [selectedTarget?.blockId, selectedTarget?.anchorSelector, selectedTarget?.selectedText].filter(Boolean).join(" · "));
+    info.style.whiteSpace = "pre-wrap";
+    choices.appendChild(info);
+    container.appendChild(choices);
+  }
+  function forwardMouse(overlay: MinimalElement, e: MinimalEvent) {
+    const native = overlay as unknown as { dispatchEvent(event:unknown):void };
+    const Mouse = (window as unknown as { MouseEvent:new (name:string,opts:unknown)=>unknown }).MouseEvent;
+    native.dispatchEvent(new Mouse("mousedown",{button:e.button,buttons:e.buttons,clientX:e.clientX,clientY:e.clientY,altKey:e.altKey,shiftKey:e.shiftKey,ctrlKey:e.ctrlKey,metaKey:e.metaKey,bubbles:true}));
+  }
+  function adjustRegion(node: MinimalElement, rect: HighlightRect) {
+    const rects = selectedRegions();
+    const index = rects.indexOf(rect);
+    if (index < 0 || slideshowRotated) return;
+    node.classList?.add("adjustable");
+    node.tabIndex = 0;
+    node.setAttribute("aria-label", t("review.area")+" "+(index+1));
+    const update = (next: Region) => {
+      activeRect = index;
+      selectRegions(rects.map((r,i) => i === index ? next : r), false);
+      root.focus();
+    };
+    const start = (edge: string, e: MinimalEvent) => {
+      if (e.button !== 0 || sending) return;
+      e.stopPropagation(); e.preventDefault();
+      const bounds = node.parentElement!.getBoundingClientRect();
+      activeMarqueeCleanup?.();
+      let next = rect;
+      const move = (m: MinimalEvent) => {
+        const dx = (m.clientX-e.clientX)/bounds.width, dy = (m.clientY-e.clientY)/bounds.height;
+        const clamp = (v:number,hi:number,lo=0) => Math.min(hi,Math.max(lo,v));
+        const x2=rect.x+rect.w, y2=rect.y+rect.h;
+        const x = edge === "move" ? clamp(rect.x+dx,1-rect.w) : edge.includes("w") ? clamp(rect.x+dx,x2-0.01) : rect.x;
+        const y = edge === "move" ? clamp(rect.y+dy,1-rect.h) : edge.includes("n") ? clamp(rect.y+dy,y2-0.01) : rect.y;
+        const w = edge === "move" ? rect.w : (edge.includes("e") ? clamp(x2+dx,1,x+0.01) : x2)-x;
+        const h = edge === "move" ? rect.h : (edge.includes("s") ? clamp(y2+dy,1,y+0.01) : y2)-y;
+        next = { ...rect,x,y,w,h };
+        placeRegion(node,next);
+      };
+      const cancel = () => {
+        window.removeEventListener("mousemove",move);
+        window.removeEventListener("mouseup",done);
+        activeMarqueeCleanup = null;
+        placeRegion(node,rect);
+      };
+      const done = () => { cancel(); activeRect = index; if (next !== rect) update(next); else node.focus(); };
+      window.addEventListener("mousemove",move);
+      window.addEventListener("mouseup",done);
+      activeMarqueeCleanup = cancel;
+    };
+    node.addEventListener("mousedown", e => {
+      if (e.button === 2 || e.ctrlKey || e.metaKey || e.altKey) {
+        const overlay = pageNodes.get(rect.page)?.overlay;
+        if (overlay) forwardMouse(overlay,e);
+        return;
+      }
+      start("move",e);
+    });
+    node.addEventListener("contextmenu", e => { if (!e.shiftKey && activeMarqueeCleanup) e.preventDefault(); });
+    node.addEventListener("focus", () => {activeRect = index;});
+    for (const edge of ["nw","n","ne","e","se","s","sw","w"]) {
+      const h = el("div","dde-handle");
+      h.style.cursor = edge + "-resize";
+      h.style.left = edge.includes("w") ? "0%" : edge.includes("e") ? "100%" : "50%";
+      h.style.top = edge.includes("n") ? "0%" : edge.includes("s") ? "100%" : "50%";
+      h.addEventListener("mousedown", e => start(edge,e));
+      node.appendChild(h);
+    }
+  }
+
   function renderPinsForPage(pageNum: number): void {
     const entry = pageNodes.get(pageNum);
     if (!entry) return;
@@ -3958,6 +4568,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       selEl.style.width = `${(r.w * 100).toFixed(3)}%`;
       selEl.style.height = `${(r.h * 100).toFixed(3)}%`;
       entry.pinLayer.appendChild(selEl);
+      if (r.kind === "region") adjustRegion(selEl,r);
     }
 
     // 2. Highlight currently located paragraph across its bounding rect (when not already shown by selRects/pending)
@@ -4004,6 +4615,22 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     }
 
     const allPages = detail?.pages ?? [];
+    for (const a of detail?.annotations ?? []) {
+      if (a.status === "resolved" && !showResolvedPins) continue;
+      for (const r of a.regions?.slice(1) ?? []) {
+        if (r.page !== pageNum) continue;
+        const marker = el("div", "dde-ann-rect " + a.status);
+        placeRegion(marker, r);
+        marker.title = "#" + a.number + " · " + a.body;
+        marker.addEventListener("click", () => {
+          highlightedAnnId = a.id;
+          sideTab = "notes";
+          sideOpen = true;
+          refreshAnnotationUi();
+        });
+        entry.pinLayer.appendChild(marker);
+      }
+    }
     const pageAnns = (detail?.annotations ?? []).filter(
       (a) =>
         resolveAnnotationPage(a, allPages) === pageNum &&
@@ -4023,8 +4650,13 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         boxEl.style.width = `${proj.w * 100}%`;
         boxEl.style.height = `${proj.h * 100}%`;
         boxEl.title = `#${ann.number}: ${ann.body}`;
+        boxEl.addEventListener("mousedown", e => {
+          if (e.button === 2 || e.ctrlKey || e.metaKey || e.altKey) forwardMouse(entry.overlay,e);
+        });
+        boxEl.addEventListener("contextmenu", e => { if (!e.shiftKey && activeMarqueeCleanup) e.preventDefault(); });
         boxEl.addEventListener("click", (e) => {
           e.stopPropagation();
+          if (Date.now() - lastBoxDragAt < 250) return;
           openAnnotationPopover({
             page: ann.page,
             x: proj.x,
@@ -4102,7 +4734,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         const selMatchesResolved = newlyResolved.some(
           (a) =>
             (a.blockId && a.blockId === selectedTarget!.blockId) ||
-            (Boolean(a.w && a.h) && Boolean(selectedTarget!.w && selectedTarget!.h)),
+            (a.page === selectedTarget!.page && !!a.w && !!a.h &&
+              (a.anchorSelector ? a.anchorSelector === selectedTarget!.anchorSelector :
+                a.x === selectedTarget!.x && a.y === selectedTarget!.y)),
         );
         if (selMatchesResolved) {
           clearSelectedTarget({ clearLocated: true });
@@ -4169,7 +4803,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       // Normal Word comments are for client/human review and NEVER auto-enter the Agent queue.
       // Only comments explicitly starting with @ai auto-select for Agent.
       for (const c of nextDetail.nativeComments) {
-        if (!c.resolved && isAiNativeComment(c.text)) {
+        if (!c.resolved && !c.sentToAgent && isAiNativeComment(c.text)) {
           selectedNativeIds.add(c.id);
           seenAiNativeKeys.add(c.id);
           seenAiNativeKeys.add(aiKey(c));
@@ -4191,7 +4825,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     }
     let addedNewAi = false;
     for (const c of nextDetail.nativeComments) {
-      if (!c.resolved && isAiNativeComment(c.text) && !seenAiNativeKeys.has(c.id) && !seenAiNativeKeys.has(aiKey(c))) {
+      if (!c.resolved && !c.sentToAgent && isAiNativeComment(c.text) && !seenAiNativeKeys.has(c.id) && !seenAiNativeKeys.has(aiKey(c))) {
         selectedNativeIds.add(c.id);
         seenAiNativeKeys.add(c.id);
         seenAiNativeKeys.add(aiKey(c));
@@ -4213,15 +4847,28 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
 
   function pendingFeedbackCount(): number {
     if (!detail) return 0;
-    const openAnn = detail.annotations.filter(isAnnotationOpen).length;
+    const openAnn = detail.annotations.filter(a => a.status === "open").length;
     const chosenNative = selectedNativeCount();
     const chosenTracked = includeTrackedChanges ? detail.trackedChanges.length : 0;
     const chosenEdits = selectedEditCount();
     return openAnn + chosenNative + chosenTracked + chosenEdits;
   }
 
+  function closeTools() { if (!toolsMenu) return; toolsMenu.remove(); toolsMenu = null; scheduleChatViewportSync(); }
+  const dismissTools = (e: MinimalEvent) => {
+    if (!toolsMenu?.contains(e.target) && !toolbar.contains(e.target)) closeTools();
+  };
+  window.addEventListener("mousedown", dismissTools);
   function renderToolbar(): void {
+    closeTools();
     toolbar.innerHTML = "";
+    const menu = el("div", "dde-tools");
+    if (reading) {
+      const exit = icon(el("button", "dde-btn"), "Shrink", t("review.exit"), t("review.exit"));
+      exit.addEventListener("click", toggleReading);
+      toolbar.appendChild(exit);
+      return;
+    }
 
     // Document picker trigger button (unless locked by FilePanel)
     if (!options.lockedRelPath) {
@@ -4239,14 +4886,14 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
             : t("web.chooseDoc");
       trigger.appendChild(el("span", "dde-picker-trigger-name", displayLabel));
       if (documents.length > 0) {
-        trigger.appendChild(el("span", "dde-picker-trigger-kbd", `${documents.length} ▾`));
+        trigger.appendChild(icon(el("span", "dde-picker-trigger-kbd"), "ChevronDown", t("web.chooseDoc")));
       }
       trigger.addEventListener("click", () => {
         openDocumentPicker();
       });
       toolbar.appendChild(trigger);
     } else {
-      const titleTag = el("span", "dde-btn subtle", detail?.name ?? selectedRelPath ?? "");
+      const titleTag = el("span", "dde-picker-trigger-name", detail?.name ?? selectedRelPath ?? "");
       toolbar.appendChild(titleTag);
     }
 
@@ -4284,7 +4931,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       } else {
         const ooDot = el("span", `dde-dot ${engine?.onlyofficeAvailable ? "online" : "offline"}`);
         primaryBtn.appendChild(ooDot);
-        primaryBtn.appendChild(el("span", undefined, t("web.ooBtn")));
+        primaryBtn.appendChild(el("span", undefined, t("review.edit")));
         primaryBtn.title = engine?.onlyofficeAvailable
           ? t("web.ooBtnOnlineTitle")
           : t("web.ooBtnOfflineTitle", { message: engine?.onlyofficeMessage ?? "" });
@@ -4302,7 +4949,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         });
       }
 
-      const canvasBtn = el("button", `dde-btn${!slideshowMode && mode === "canvas" ? " active" : ""}`, t("web.canvasBtn"));
+      const canvasBtn = el("button", `dde-btn${!slideshowMode && mode === "canvas" ? " active" : ""}`, t("review.read"));
       canvasBtn.title = t("web.canvasBtnTitle");
       canvasBtn.addEventListener("click", () => {
         slideshowMode = false;
@@ -4348,6 +4995,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
             renderAll();
           }
         });
+        icon(playBtn, "Presentation", playBtn.title, slideshowMode ? t("slide.exitBtn") : t("slide.playBtn"));
         modeGroup.appendChild(playBtn);
       }
 
@@ -4373,12 +5021,13 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         }
         renderToolbar();
       });
+      icon(boxBtn, "Scan", boxBtn.title, t(boxSelectMode ? "review.cancel" : "review.box"));
       toolbar.appendChild(boxBtn);
     }
 
     // Canvas mode controls
     if (mode === "canvas") {
-      const zoomGroup = el("div", "dde-group");
+      const zoomGroup = el("div", "dde-group dde-zoom");
       const zOut = el("button", "dde-btn", "−");
       zOut.addEventListener("click", () => {
         zoom = Math.max(0.5, Math.round((zoom - 0.15) * 100) / 100);
@@ -4397,10 +5046,21 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         syncZoomAndPaper();
         renderToolbar();
       });
+      icon(zOut, "Minus", "−");
+      icon(zIn, "Plus", "+");
       zoomGroup.appendChild(zOut);
       zoomGroup.appendChild(zLbl);
       zoomGroup.appendChild(zIn);
       toolbar.appendChild(zoomGroup);
+      const compactZoom = el("div","dde-group dde-small-zoom");
+      for (const btn of [zOut,zLbl,zIn]) {
+        const copy = el("button","dde-btn");
+        copy.innerHTML = btn.innerHTML;
+        copy.title = btn.title;
+        copy.addEventListener("click", () => btn.click?.());
+        compactZoom.appendChild(copy);
+      }
+      menu.appendChild(compactZoom);
 
       if (!activeIsVisual) {
         const pinModeBtn = el(
@@ -4429,7 +5089,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         helpBtn.addEventListener("click", () => {
           showToast(t("web.helpToast"), 5000);
         });
-        toolbar.appendChild(helpBtn);
+        menu.appendChild(helpBtn);
       }
     } else if (activeIsOffice && detail?.onlyofficeSessionKey && engine?.onlyofficeAvailable) {
       const syncBtn = el("button", "dde-btn subtle", ooDirty ? t("web.syncSaveDirty") : t("web.syncSave"));
@@ -4466,7 +5126,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           renderToolbar();
         }
       });
-      toolbar.appendChild(paperBtn);
+      menu.appendChild(paperBtn);
     }
 
     // Refresh current document only (never re-fetches global agent sessions)
@@ -4475,6 +5135,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     refreshBtn.addEventListener("click", () => {
       void reloadAll(true, { refreshAgentsToo: false });
     });
+    icon(refreshBtn, "RefreshCw", refreshBtn.textContent ?? "");
     toolbar.appendChild(refreshBtn);
 
     // Font sync button (Office docs only)
@@ -4495,7 +5156,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       fontBtn.addEventListener("click", () => {
         void openFontSyncModal();
       });
-      toolbar.appendChild(fontBtn);
+      menu.appendChild(fontBtn);
     }
 
     // Convert legacy .doc/.wps -> .docx or .ppt/.dps/.odp -> .pptx if applicable
@@ -4520,31 +5181,20 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
 
     toolbar.appendChild(el("div", "dde-spacer"));
 
-    // Send to Agent button
-    const isAskMode = composerMode === "ask";
-    const count = isAskMode ? 0 : selectedTarget ? 1 : pendingFeedbackCount();
-    const chosenAgent = agents.find((a) => a.id === selectedAgentId) ?? agents[0] ?? null;
-    const sendBtn = el("button", `dde-btn ${isAskMode ? "ask-primary" : "primary"}`);
-    sendBtn.disabled = (!isAskMode && !detail) || sending;
-    sendBtn.title = isAskMode
-      ? selectedTarget
-        ? t("web.sendAskSelectedTitle", { agent: chosenAgent?.title ?? "Agent" })
-        : t("web.sendAskGeneralTitle", { agent: chosenAgent?.title ?? "Agent" })
-      : selectedTarget
-        ? t("web.sendEditSelectedTitle", { agent: chosenAgent?.title ?? "Agent" })
-        : chosenAgent
-          ? t("web.sendToAgentNamedTitle", { agent: chosenAgent.title })
-          : t("web.sendToAgentTitle");
-    sendBtn.appendChild(
-      el("span", undefined, sending ? t("web.sending") : isAskMode ? t("web.sendAskShort") : t("web.sendAgentShort")),
-    );
-    if (count > 0) {
-      sendBtn.appendChild(el("span", "dde-badge", String(count)));
+    if (selectedRelPath && parked.has(selectedRelPath)) {
+      const recover = icon(el("button","dde-btn"), "RotateCcw",t("review.recover"),t("review.recover"));
+      recover.addEventListener("click", () => { if (selectedRelPath) recoverDraft(selectedRelPath); });
+      menu.appendChild(recover);
     }
-    sendBtn.addEventListener("click", () => {
-      void sendFromFooter();
-    });
-    toolbar.appendChild(sendBtn);
+    const focusBtn = icon(el("button", "dde-btn subtle"), "Expand", t("review.focus") + " (F8)");
+    focusBtn.addEventListener("click", toggleReading);
+    toolbar.appendChild(focusBtn);
+    if (pendingFeedbackCount() > 0) {
+      const count = String(pendingFeedbackCount());
+      const notes = icon(el("button", "dde-btn"), "Pin", t("web.tabNotes", { count }), count);
+      notes.addEventListener("click", () => { sideOpen = true; sideTab = "notes"; renderSide(); renderToolbar(); });
+      toolbar.appendChild(notes);
+    }
 
     // Side panel toggle
     const sideBtn = el("button", `dde-btn subtle${sideOpen ? " active" : ""}`, sideOpen ? t("web.hideSide") : t("web.showSide"));
@@ -4554,7 +5204,28 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       renderToolbar();
       if (slideshowMode) renderStage();
     });
+    icon(sideBtn, "PanelRight", sideBtn.textContent ?? "");
     toolbar.appendChild(sideBtn);
+    const more = icon(el("button", "dde-btn"), "Ellipsis", t("review.more"));
+    more.setAttribute("aria-haspopup", "true");
+    more.addEventListener("click", () => {
+      if (toolsMenu) { closeTools(); return; }
+      toolsMenu = menu;
+      scheduleChatViewportSync();
+      menu.addEventListener("click", closeTools);
+      root.appendChild(menu);
+      if (stage.clientWidth && root.getBoundingClientRect().width > 620) { menu.querySelector(":scope > button")?.focus(); }
+    });
+    if (review?.afterVersion && review.path === selectedRelPath) {
+      const compare = icon(el("button","dde-btn"),"Columns2",t("review.compare"),t("review.compare"));
+      compare.addEventListener("click", openComparison);
+      menu.appendChild(compare);
+    }
+    const help = el("div", "dde-popover-tip", t("review.shortcut"));
+    menu.appendChild(help);
+    if (activeIsVisual) { menu.appendChild(el("div", "dde-popover-tip", t("review.hint"))); menu.appendChild(el("div","dde-popover-tip",t("review.ctx"))); }
+    menu.appendChild(el("div", "dde-popover-tip", "Alt + ↑ ↓ · " + t("review.nav")));
+    toolbar.appendChild(more);
   }
 
   function openAnnotationPopover(input: {
@@ -4568,6 +5239,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     quote: string;
     coordSpace?: "viewport" | "stage" | "element" | "element_box";
     anchorSelector?: string;
+    regions?: import("../shared/types").Region[];
     anchorTargets?: string[];
     anchorText?: string;
     timingStep?: number;
@@ -4753,6 +5425,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
             h: input.h,
             ...(input.coordSpace ? { coordSpace: input.coordSpace } : {}),
             ...(input.anchorSelector ? { anchorSelector: input.anchorSelector } : {}),
+            regions: input.regions,
             ...(input.anchorTargets && input.anchorTargets.length > 0 ? { anchorTargets: input.anchorTargets } : {}),
             ...(input.anchorText ? { anchorText: input.anchorText } : {}),
             ...(typeof input.timingStep === "number" ? { timingStep: input.timingStep } : {}),
@@ -4771,7 +5444,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           void options.api
             .getDocumentVersion(selectedRelPath)
             .then((v) => {
-              lastKnownVersion = v.version;
+              if (detail?.version === v.version.split("|")[0]) lastKnownVersion = v.version;
             })
             .catch(() => {});
         }
@@ -5175,7 +5848,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     const card = el("div", "dde-page-card");
     card.dataset.page = String(page.page);
     const isLandscape = page.width > page.height;
-    const avail = Math.max(460, (stage.clientWidth || 920) - 56);
+    const avail = Math.max(100, (stage.clientWidth || 920) - 56);
     const fitWidth = Math.min(avail, isLandscape ? 980 : 780);
     const baseWidth = Math.round(fitWidth * zoom);
     card.style.width = `${baseWidth}px`;
@@ -5190,20 +5863,32 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     if (cachedUri) {
       img.src = cachedUri;
     } else if (options.api.getPageImage && selectedRelPath) {
-      // Load over Paseo RPC (never breaks across reload, remote host, or Electron CSP) and cache in memory
-      const rel = selectedRelPath;
-      void options.api
-        .getPageImage(rel, page.page)
-        .then((res) => {
-          const uri = `data:${res.mimeType};base64,${res.base64}`;
-          pageDataUriCache.set(cacheKey, uri);
-          if (!destroyed && selectedRelPath === rel) {
-            img.src = uri;
+      const path = selectedRelPath;
+      const version = detail?.version;
+      const loadPage = async () => {
+        if (destroyed || selectedRelPath !== path || detail?.version !== version) return;
+        try {
+          const res = await options.api.getPageImage!(path, page.page);
+          if (destroyed || selectedRelPath !== path || detail?.version !== version) return;
+          const uri = "data:" + res.mimeType + ";base64," + res.base64;
+          keepPageImage(cacheKey, uri);
+          img.src = uri;
+        } catch {
+          if (!destroyed && selectedRelPath === path && detail?.version === version) img.src = page.imageUrl;
+        }
+      };
+      if (Watch && (detail?.pages.length ?? 0) > 4) {
+        if (!pageWatcher) pageWatcher = new Watch((entries, watcher) => {
+          for (const row of entries) {
+            if (!row.isIntersecting) continue;
+            watcher.unobserve(row.target);
+            pendingPages.get(row.target)?.();
+            pendingPages.delete(row.target);
           }
-        })
-        .catch(() => {
-          img.src = page.imageUrl;
-        });
+        }, {root:stage,rootMargin:"500px 0px"});
+        pendingPages.set(card,loadPage);
+        pageWatcher.observe(card);
+      } else void loadPage();
     } else {
       img.src = page.imageUrl;
     }
@@ -5368,7 +6053,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       });
     } else {
       overlay.addEventListener("contextmenu", (e) => {
-        if (Date.now() < suppressVisualCtxUntil) {
+        if (!e.shiftKey && (Date.now() < suppressVisualCtxUntil || (e.buttons === 2 && !!activeMarqueeCleanup))) {
           e.preventDefault();
           e.stopPropagation();
         }
@@ -5412,8 +6097,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           clearVisualHover();
           return;
         }
-        if (!visualHoverEl) {
-          visualHoverEl = el("div", "dde-drag-rect");
+        if (!visualHoverEl?.parentElement) {
+          visualHoverEl = el("div", "dde-drag-rect dde-hover");
           visualHoverEl.style.pointerEvents = "none";
           overlay.appendChild(visualHoverEl);
         }
@@ -5434,69 +6119,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       return ix >= minW && iy >= minH;
     };
 
-    const commitVisualRegionSelection = (left: number, top: number, boxW: number, boxH: number) => {
-      const overlapped = sortedBoxes.filter((b) => marqueeHitsBox(b, left, top, boxW, boxH));
-      const matchedBlockIds: string[] = [];
-      const seenBlockIds = new Set<string>();
-      for (const b of overlapped) {
-        if (b.blockId && !seenBlockIds.has(b.blockId)) {
-          seenBlockIds.add(b.blockId);
-          matchedBlockIds.push(b.blockId);
-        }
-      }
-      const firstBlockId = matchedBlockIds[0] ?? null;
-      const firstBlock = firstBlockId ? blocksById.get(firstBlockId) ?? null : null;
-      const quote = joinCanvasSelectedText(overlapped.map((b) => b.text).join("\n"));
-      const paraParts = matchedBlockIds
-        .map((id) => blocksById.get(id)?.text.trim())
-        .filter((txt): txt is string => Boolean(txt));
-      const regionLabel = t("web.boxRegionLabel", {
-        x: Math.round(left * 100),
-        y: Math.round(top * 100),
-        w: Math.round(boxW * 100),
-        h: Math.round(boxH * 100),
-      });
-      const nativeMatch = matchRegionToNativeElements(page.boxes, {
-        x: left,
-        y: top,
-        w: boxW,
-        h: boxH,
-      });
-      const resolvedBlockId = firstBlockId ?? nativeMatch.blockId;
-      const resolvedBlock = resolvedBlockId ? blocksById.get(resolvedBlockId) ?? null : firstBlock;
-      const resolvedSelText = quote || nativeMatch.anchorText || nativeMatch.selectorHint || regionLabel;
-      const resolvedParaText =
-        paraParts.length > 0 ? paraParts.join("\n") : resolvedBlock?.text || resolvedSelText;
-      const regionRect: HighlightRect[] = [
-        { page: page.page, x: left, y: top, w: boxW, h: boxH, kind: "region" },
-      ];
-      selectTargetForComposer({
-        block: resolvedBlock,
-        blockId: resolvedBlockId,
-        page: page.page,
-        x: left,
-        y: top,
-        w: boxW,
-        h: boxH,
-        saveX: nativeMatch.normRect?.x,
-        saveY: nativeMatch.normRect?.y,
-        saveW: nativeMatch.normRect?.w,
-        saveH: nativeMatch.normRect?.h,
-        coordSpace: nativeMatch.primary ? nativeMatch.coordSpace : undefined,
-        anchorSelector: nativeMatch.anchorSelector,
-        anchorTargets: nativeMatch.anchorTargets,
-        anchorText: nativeMatch.anchorText,
-        timingStep: nativeMatch.timingStep,
-        selectorHint: nativeMatch.selectorHint,
-        rects: regionRect,
-        selectedText: resolvedSelText,
-        paragraphText: resolvedParaText,
-        focusInput: true,
-      });
-      if (!sideOpen) {
-        sideOpen = true;
-        renderSide();
-      }
+    const commitVisualRegionSelection = (x: number, y: number, w: number, h: number, append: boolean) => {
+      addRegion({page:page.page, x, y, w:Math.min(w,1-x), h:Math.min(h,1-y)},append);
       // One-shot toolbar button auto-exits after completing a box
       if (boxSelectMode) {
         boxSelectMode = false;
@@ -5514,11 +6138,11 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     // - On Word: Shift + drag or drag from blank margin.
     overlay.addEventListener("mousedown", (e) => {
       const btn = e.button ?? 0;
-      const isRightDrag = isVisual && btn === 2;
+      const isRightDrag = isVisual && btn === 2 && !e.shiftKey;
       const isLeftBtn = btn === 0;
       if (!isLeftBtn && !isRightDrag) return;
       const onBlank = e.target === overlay;
-      if (!isVisual && !onBlank && !e.shiftKey) {
+      if (!isVisual && !onBlank && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
         closeSelPill();
         return;
       }
@@ -5547,6 +6171,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         clientX: e.clientX,
         clientY: e.clientY,
         wasBlank: onBlank,
+        append: Boolean(e.ctrlKey || e.metaKey),
         hadSelectedTarget,
         isRightDrag,
         isAltVisual,
@@ -5617,7 +6242,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           const hit = findVisualBoxAt(start.x, start.y);
           if (hit) {
             lastBoxDragAt = Date.now();
-            commitVisualRegionSelection(hit.x, hit.y, Math.max(0.015, hit.w), Math.max(0.012, hit.h));
+            commitVisualRegionSelection(hit.x, hit.y, Math.max(0.015, hit.w), Math.max(0.012, hit.h), start.append);
           }
           return;
         }
@@ -5633,8 +6258,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           }
           const boxW = Math.max(0.015, width);
           const boxH = Math.max(0.012, height);
-          if (isVisual) {
-            commitVisualRegionSelection(left, top, boxW, boxH);
+          if (isVisual || start.append) {
+            commitVisualRegionSelection(left, top, boxW, boxH, start.append);
             return;
           }
 
@@ -5752,7 +6377,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         }
 
         // Simple click when a selection was active -> dismiss highlight cleanly (no popup!)
-        if ((isVisual || (start.wasBlank && !ue.shiftKey)) && start.hadSelectedTarget) {
+        if (!start.isRightDrag && (isVisual || (start.wasBlank && !ue.shiftKey)) && start.hadSelectedTarget) {
           clearSelectedTarget({ clearLocated: true });
           renderSideFooter();
           renderToolbar();
@@ -6064,7 +6689,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           .getPageImage(rel, pg)
           .then((res) => {
             const uri = `data:${res.mimeType};base64,${res.base64}`;
-            pageDataUriCache.set(ck, uri);
+            keepPageImage(ck,uri);
             if (targetImg && !destroyed && selectedRelPath === rel && slideshowPage === pg) {
               targetImg.src = uri;
             }
@@ -6104,7 +6729,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     // - Plain left-click (< 8px) turns slides cleanly; plain right-click (< 8px) keeps normal menu!
     let suppressSlideCtxUntil = 0;
     overlay.addEventListener("contextmenu", (e) => {
-      if (Date.now() < suppressSlideCtxUntil) {
+      if (!e.shiftKey && (Date.now() < suppressSlideCtxUntil || (e.buttons === 2 && !!activeMarqueeCleanup))) {
         e.preventDefault();
         e.stopPropagation();
       }
@@ -6143,7 +6768,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         slideHoverEl = null;
       }
     };
-    const dispatchSlideSelection = (nx: number, ny: number, nw: number, nh: number, clientX: number, clientY: number) => {
+    const dispatchSlideSelection = (nx: number, ny: number, nw: number, nh: number, clientX: number, clientY: number, append=false) => {
       const matched = matchRegionToNativeElements(page.boxes, { x: nx, y: ny, w: nw, h: nh });
       const quote =
         matched?.anchorText ||
@@ -6179,30 +6804,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           clientY,
         });
       } else {
-        const resolvedBlock = matched?.blockId ? detail?.blocks.find((b) => b.id === matched.blockId) ?? null : null;
-        selectTargetForComposer({
-          block: resolvedBlock,
-          blockId: matched?.blockId ?? null,
-          page: page.page,
-          x: nx,
-          y: ny,
-          w: nw,
-          h: nh,
-          saveX: matched?.normRect?.x,
-          saveY: matched?.normRect?.y,
-          saveW: matched?.normRect?.w,
-          saveH: matched?.normRect?.h,
-          coordSpace: matched?.primary ? matched.coordSpace : undefined,
-          anchorSelector: matched?.anchorSelector,
-          anchorTargets: matched?.anchorTargets,
-          anchorText: matched?.anchorText,
-          timingStep: matched?.timingStep,
-          selectorHint: matched?.selectorHint,
-          rects: [{ page: page.page, x: nx, y: ny, w: nw, h: nh, kind: "region" }],
-          selectedText: quote,
-          paragraphText: resolvedBlock?.text || quote,
-          focusInput: true,
-        });
+        addRegion({page: page.page, x:nx,y:ny,w:Math.min(1-nx,nw),h:Math.min(1-ny,nh)},append);
         if (!sideOpen) {
           sideOpen = true;
           renderSide();
@@ -6216,7 +6818,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     let boxRectEl: MinimalElement | null = null;
     overlay.addEventListener("mousedown", (e) => {
       const btn = e.button ?? 0;
-      if (btn !== 0 && btn !== 2) return;
+      if ((btn !== 0 && btn !== 2) || (btn === 2 && e.shiftKey)) return;
       const isRight = btn === 2;
       const isAlt = btn === 0 && Boolean(e.altKey);
       if (!isRight) e.preventDefault();
@@ -6227,6 +6829,14 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       const rect = overlay.getBoundingClientRect();
       if (!(rect.width > 10) || !(rect.height > 10)) return;
       const pt = toLocalOverlayPt(e, rect);
+      activeMarqueeCleanup?.();
+      activeMarqueeCleanup = () => {
+        boxDragStart = null;
+        boxRectEl?.remove();
+        boxRectEl = null;
+        lastBoxDragAt = Date.now();
+        activeMarqueeCleanup = null;
+      };
       boxDragStart = { x: pt.x, y: pt.y, clientX: e.clientX, clientY: e.clientY, isRight, isAlt };
     });
     overlay.addEventListener("mousemove", (e) => {
@@ -6253,8 +6863,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           clearSlideHover();
           return;
         }
-        if (!slideHoverEl) {
-          slideHoverEl = el("div", "dde-drag-rect");
+        if (!slideHoverEl?.parentElement) {
+          slideHoverEl = el("div", "dde-drag-rect dde-hover");
           slideHoverEl.style.pointerEvents = "none";
           overlay.appendChild(slideHoverEl);
         }
@@ -6270,6 +6880,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     overlay.addEventListener("mouseup", (e) => {
       if (!boxDragStart) return;
       const start = boxDragStart;
+      activeMarqueeCleanup = null;
       boxDragStart = null;
       const hadBoxEl = Boolean(boxRectEl);
       if (boxRectEl) {
@@ -6285,7 +6896,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         const hit = findSlideBoxAt(pt.x / Math.max(1, pt.w), pt.y / Math.max(1, pt.h));
         if (hit) {
           lastBoxDragAt = Date.now();
-          dispatchSlideSelection(hit.x, hit.y, Math.max(0.015, hit.w), Math.max(0.012, hit.h), e.clientX, e.clientY);
+          dispatchSlideSelection(hit.x, hit.y, Math.max(0.015, hit.w), Math.max(0.012, hit.h), e.clientX, e.clientY, e.ctrlKey || e.metaKey);
         }
         return;
       }
@@ -6304,7 +6915,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       const ny = topPx / Math.max(1, pt.h);
       const nw = Math.max(0.015, wPx / Math.max(1, pt.w));
       const nh = Math.max(0.012, hPx / Math.max(1, pt.h));
-      dispatchSlideSelection(nx, ny, nw, nh, e.clientX, e.clientY);
+      dispatchSlideSelection(nx, ny, nw, nh, e.clientX, e.clientY, e.ctrlKey || e.metaKey);
     });
 
     wrap.addEventListener("click", (e) => {
@@ -6455,8 +7066,11 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   }
 
   function renderStage(): void {
+    activeMarqueeCleanup?.();
     closePopover();
     clearStagingIframe();
+    pageWatcher?.disconnect();
+    pageWatcher = null;
     pageNodes.clear();
     iframeBoxOverlayEl = null;
     iframeBoxRectEl = null;
@@ -6617,9 +7231,10 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     scheduleCanvasTextLayout();
 
     const savedPos = readPosMap.get(detail.relPath);
+    const painted = detail;
     if (savedPos) {
       const applyCanvasRestore = () => {
-        if (destroyed || mode !== "canvas" || detail?.relPath !== selectedRelPath) return;
+        if (destroyed || mode !== "canvas" || detail !== painted) return;
         if (typeof savedPos.scrollTop === "number" && savedPos.scrollTop > 10) {
           stage.scrollTop = savedPos.scrollTop;
         } else if (savedPos.blockId && blockPageMap.has(savedPos.blockId)) {
@@ -6644,7 +7259,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     const isAsk = composerMode === "ask";
     footerModeEditBtn.className = `dde-intent-btn${isAsk ? "" : " active-edit"}`;
     footerModeAskBtn.className = `dde-intent-btn${isAsk ? " active-ask" : ""}`;
-    footerIntentHint.textContent = isAsk ? t("web.intentHintAsk") : t("web.intentHintEdit");
+    footerIntentHint.textContent = isAsk ? t("web.intentHintAsk") : selectedTarget ? t("review.only") : t("web.intentHintEdit");
     footerSendBtn.className = `dde-btn dde-footer-send ${isAsk ? "ask-primary" : "primary"}`;
     if (footerPopoutAgentBtn) {
       footerPopoutAgentBtn.disabled = !chosen;
@@ -6653,6 +7268,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       chatPopoutAgentBtn.disabled = !chosen;
     }
     const hasMedia = pendingAttachments.length > 0;
+    if (unconfirmed && !sending) footerIntentHint.textContent = t("review.failure");
+    const blocked = sending || !readyToSend() || !activeRecipient();
     const attachBadge = hasMedia ? t("web.attachBadge", { count: pendingAttachments.length }) : "";
 
     if (isAsk) {
@@ -6668,25 +7285,27 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           : t("web.sendAskBtn", { agent: shortName, attach: attachBadge });
         footerTextarea.placeholder = t("web.askGeneralPlaceholder");
       }
-      footerSendBtn.disabled = sending || agents.length === 0 || (!extraInstruction.trim() && !hasMedia);
+      footerSendBtn.disabled = blocked || (!extraInstruction.trim() && !hasMedia);
       return;
     }
 
     if (selectedTarget) {
       footerQueueBtn.style.display = detail ? "inline-flex" : "none";
-      footerQueueBtn.disabled = !detail || sending || !extraInstruction.trim();
+      footerQueueBtn.disabled = !readyToSend() || sending || !extraInstruction.trim() || hasMedia;
+      footerQueueBtn.title = t(hasMedia ? "review.attachment" : "web.queueBtnTitle");
       footerSendBtn.textContent = sending
         ? t("web.sending")
         : t("web.sendEditSelectedBtn", { attach: attachBadge });
-      footerSendBtn.disabled = !detail || sending || agents.length === 0 || (!extraInstruction.trim() && !hasMedia);
-      footerTextarea.placeholder = t("web.editSelectedPlaceholder");
+      footerSendBtn.disabled = !detail || blocked || (!extraInstruction.trim() && !hasMedia);
+      footerTextarea.placeholder = t("review.placeholder");
+      if (!sending) icon(footerSendBtn, "ArrowUp", t("review.shortcut"), t(unconfirmed ? "review.retrySend" : "review.send") + attachBadge);
     } else {
       footerQueueBtn.style.display = "none";
       const total = pendingFeedbackCount();
       footerSendBtn.textContent = sending
         ? t("web.sending")
         : t("web.sendBatchFullBtn", { count: total, attach: attachBadge });
-      footerSendBtn.disabled = !detail || sending || agents.length === 0 || (total === 0 && !extraInstruction.trim() && !hasMedia);
+      footerSendBtn.disabled = !detail || blocked || (total === 0 && !extraInstruction.trim() && !hasMedia);
       footerTextarea.placeholder = t("web.batchExtraPlaceholder");
     }
   }
@@ -6700,6 +7319,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       footerTargetHost.style.display = "block";
       const box = el("div", `dde-target-box${isAsk ? " ask-mode" : ""}`);
       const head = el("div", "dde-target-head");
+      const rects = selectedRegions();
+      const visual = isVisualMediaExt(detail.ext) || rects.length > 0;
       const isSnippet =
         Boolean(selectedTarget.selectedText) && selectedTarget.selectedText !== selectedTarget.paragraphText;
       const metaParts = [
@@ -6710,13 +7331,23 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           : isSnippet
             ? t("web.targetEditSnippet")
             : t("web.targetEditBlock"),
-        selectedTarget.blockId ? selectedTarget.blockId : null,
+
         selectedTarget.page ? t("block.pageLabel", { page: selectedTarget.page }) : null,
       ].filter(Boolean);
-      head.appendChild(el("span", undefined, metaParts.join(" · ")));
+      const distinctPages = [...new Set(rects.map(r => r.page))];
+      const label = visual ? [
+        distinctPages.length > 1 ? t("block.pageLabel",{page:distinctPages.join(", ")}) :
+        selectedTarget.page ? t("block.pageLabel",{page:selectedTarget.page}) : "",
+        (selectedTarget.anchorText || t("review.area")).slice(0,25)
+      ].filter(Boolean).join(" · ") : metaParts.join(" · ");
+      head.appendChild(icon(el("span"),visual ? "Images" : "FileText",label,label));
 
       const acts = el("div", "dde-target-actions");
-      if (options.onInsertToNativeComposer && sideTab === "chat") {
+      const toggle = el("button","dde-target-close",t("review.detail"));
+      toggle.setAttribute("aria-expanded",String(choiceOpen));
+      toggle.addEventListener("click", () => { choiceOpen = !choiceOpen; renderSideFooter(); });
+      acts.appendChild(toggle);
+      if (options.onInsertToNativeComposer && sideTab === "chat" && !visual) {
         const toNativeBtn = el("button", "dde-target-close", t("web.toNativeComposerBtn"));
         toNativeBtn.title = t("web.toNativeComposerTitle");
         toNativeBtn.addEventListener("click", () => {
@@ -6737,7 +7368,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
             showToast(t("web.nativeComposerUnavailableToast"), 2800);
           }
         });
-        acts.appendChild(toNativeBtn);
+        acts.appendChild(icon(toNativeBtn,"ArrowUpRight",t("review.ref")));
       }
       if (selectedTarget.blockId) {
         const jumpBtn = el("button", "dde-target-close", t("common.locate"));
@@ -6750,22 +7381,25 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
             switchCanvasIfNeeded: false,
           });
         });
-        acts.appendChild(jumpBtn);
+        acts.appendChild(icon(jumpBtn,"Focus",t("common.locate")));
       }
-      const clearBtn = el("button", "dde-target-close", "✕");
+      const clearBtn = el("button", "dde-target-close");
       clearBtn.title = isAsk ? t("web.clearTargetAskTitle") : t("web.clearTargetEditTitle");
       clearBtn.addEventListener("click", () => {
         clearSelectedTarget({ clearLocated: true });
         renderSideFooter();
         renderToolbar();
       });
-      acts.appendChild(clearBtn);
+      acts.appendChild(icon(clearBtn,"X",clearBtn.title));
       head.appendChild(acts);
       box.appendChild(head);
 
       const previewText = selectedTarget.selectedText || selectedTarget.paragraphText;
-      const quoteEl = el("div", "dde-target-quote", `“${previewText.slice(0, 160)}”`);
-      quoteEl.title = t("web.quoteLocateTitle");
+      const compactQuote = visual && selectedTarget.anchorText
+        ? previewText.split(" · ").filter(v => v !== selectedTarget?.anchorText).join(" · ") || previewText
+        : previewText;
+      const quoteEl = el("div", "dde-target-quote", compactQuote.slice(0,160));
+      quoteEl.title = previewText.slice(0,500);
       quoteEl.addEventListener("click", () => {
         if (!selectedTarget) return;
         locateBlock(selectedTarget.blockId, {
@@ -6775,6 +7409,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         });
       });
       box.appendChild(quoteEl);
+      if (choiceOpen) regionChoices(box,rects);
       footerTargetHost.appendChild(box);
 
       const pendingTotal = pendingFeedbackCount();
@@ -6790,7 +7425,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       footerTargetHost.style.display = "none";
       if (!isAsk && detail) {
         footerScopeHost.style.display = "block";
-        const openPinN = detail.annotations.filter(isAnnotationOpen).length;
+        const openPinN = detail.annotations.filter(a => a.status === "open").length;
         const selNativeN = selectedNativeCount();
         const editN = selectedEditCount();
         const trackedN = detail.trackedChanges.length;
@@ -6838,8 +7473,11 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       populateAgentSelect(chatAgentSelect);
     }
 
-    const useNativeChatOnly = sideTab === "chat" && !selectedTarget;
+    const useNativeChatOnly = sideTab === "chat" && !selectedTarget && !extraInstruction && !pendingAttachments.length && !unconfirmed;
+    footerTextarea.disabled = sending || loading;
+    footerAgentSelect.disabled = chatAgentSelect.disabled = sending || loading;
     chatTopBarEl.style.display = sideTab === "chat" ? "flex" : "none";
+    footerAgentRow.style.display = sideTab === "chat" ? "none" : "flex";
     sideFooterEl.style.display = useNativeChatOnly ? "none" : "flex";
 
     chatPendingHost.innerHTML = "";
@@ -6850,7 +7488,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         const bar = el("div", "dde-chat-pending-bar");
         bar.appendChild(el("span", undefined, t("web.pendingBarText", { count: pendingTotal })));
         const sendBatchBtn = el("button", "dde-btn primary", sending ? t("web.sending") : t("web.sendBatchBtn"));
-        sendBatchBtn.disabled = sending || agents.length === 0;
+        sendBatchBtn.disabled = sending || !readyToSend() || !activeRecipient();
         sendBatchBtn.addEventListener("click", () => void sendFeedbackToAgent());
         bar.appendChild(sendBatchBtn);
         chatPendingHost.appendChild(bar);
@@ -6869,7 +7507,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   }
 
   function renderSide(): void {
-    side.className = `dde-side${sideOpen ? "" : " collapsed"}`;
+    side.className = `dde-side${manualWidth ? " resized" : ""}${sideOpen ? "" : " collapsed"}`;
     if (!sideOpen) {
       scheduleChatViewportSync();
       return;
@@ -6978,7 +7616,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           void options.api
             .getDocumentVersion(selectedRelPath)
             .then((v) => {
-              lastKnownVersion = v.version;
+              if (detail?.version === v.version.split("|")[0]) lastKnownVersion = v.version;
             })
             .catch(() => {});
         }
@@ -6992,9 +7630,15 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     }
 
     if (annotations.length === 0 && nativeComments.length === 0 && trackedChanges.length === 0) {
-      container.appendChild(
-        el("div", "dde-modal-hint", mode === "onlyoffice" ? t("web.emptyNotesOo") : t("web.emptyNotesCanvas")),
-      );
+      const empty = el("div","dde-note-guide");
+      empty.appendChild(icon(el("strong"),"Pin",t("review.noNotes"),t("review.noNotes")));
+      empty.appendChild(el("div",undefined,mode === "onlyoffice" && !isHtmlExt(detail.ext) ? t("web.emptyNotesOo") : t("review.steps")));
+      if (isVisualMediaExt(detail.ext) && (mode === "canvas" || isHtmlExt(detail.ext))) {
+        empty.appendChild(el("div",undefined,t("review.hint")));
+        empty.appendChild(el("div",undefined,t("review.helpAdjust")));
+      }
+      empty.appendChild(el("div","dde-keyline",t("review.shortcut")));
+      container.appendChild(empty);
       return;
     }
 
@@ -7007,7 +7651,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         el(
           "span",
           undefined,
-          `#${ann.number} · ${t("block.pageLabel", { page: livePage })}${ann.blockId ? ` · ${ann.blockId}` : ""}`,
+          `#${ann.number} · ${t("block.pageLabel", { page: livePage })}${ann.anchorText ? ` · ${ann.anchorText.slice(0,18)}` : ""}`,
         ),
       );
       const pillLabel =
@@ -7069,7 +7713,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         });
       });
 
-      if (ann.targetAgentId) {
+      if (ann.targetAgentId && agents.some(a => a.id === ann.targetAgentId)) {
         const openAgBtn = el("button", "dde-btn subtle", t("common.viewSession"));
         openAgBtn.title = t("web.viewSessionTitle", { title: ann.targetAgentTitle ?? ann.targetAgentId });
         openAgBtn.addEventListener("click", () => {
@@ -7109,7 +7753,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           void options.api
             .getDocumentVersion(selectedRelPath)
             .then((v) => {
-              lastKnownVersion = v.version;
+              if (detail?.version === v.version.split("|")[0]) lastKnownVersion = v.version;
             })
             .catch(() => {});
         }
@@ -7125,7 +7769,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           void options.api
             .getDocumentVersion(selectedRelPath)
             .then((v) => {
-              lastKnownVersion = v.version;
+              if (detail?.version === v.version.split("|")[0]) lastKnownVersion = v.version;
             })
             .catch(() => {});
         }
@@ -7686,7 +8330,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   }
 
   async function queueSelectedTargetAsAnnotation(): Promise<void> {
-    if (sending || !selectedRelPath || !detail || !selectedTarget) return;
+    if (sending || !readyToSend() || !selectedRelPath || !detail || !selectedTarget) return;
+    if (pendingAttachments.length) { showToast(t("review.attachment")); return; }
     const body = extraInstruction.trim();
     if (!body) {
       footerTextarea.focus();
@@ -7694,6 +8339,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       return;
     }
     const target = selectedTarget;
+    unconfirmed = false;
     sending = true;
     renderToolbar();
     renderSideFooter();
@@ -7711,12 +8357,13 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         ...(target.htmlPageSig ? { htmlPageSig: target.htmlPageSig } : {}),
         ...(target.coordSpace ? { coordSpace: target.coordSpace } : {}),
         ...(target.anchorSelector ? { anchorSelector: target.anchorSelector } : {}),
+        regions: target.regions,
         ...(target.anchorTargets && target.anchorTargets.length > 0 ? { anchorTargets: target.anchorTargets } : {}),
         ...(target.anchorText ? { anchorText: target.anchorText } : {}),
         ...(typeof target.timingStep === "number" ? { timingStep: target.timingStep } : {}),
         ...(effectiveSr !== undefined ? { scrollRatio: effectiveSr } : {}),
         blockId: target.blockId,
-        quote: target.selectedText || target.paragraphText,
+        quote: (target.selectedText || target.paragraphText).slice(0, 1000),
         body,
       });
       if (detail) {
@@ -7730,7 +8377,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         void options.api
           .getDocumentVersion(selectedRelPath)
           .then((v) => {
-            lastKnownVersion = v.version;
+            if (detail?.version === v.version.split("|")[0]) lastKnownVersion = v.version;
           })
           .catch(() => {});
       }
@@ -7743,7 +8390,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   }
 
   async function sendFromFooter(): Promise<void> {
-    if (sending) return;
+    if (sending || !readyToSend()) return;
     const isAsk = composerMode === "ask";
     const hasMedia = pendingAttachments.length > 0;
 
@@ -7759,13 +8406,14 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         showToast(t("web.needAskInputToast"), 2400);
         return;
       }
-      const targetId = selectedAgentId ?? agents[0]?.id;
+      const targetId = activeRecipient();
       if (!targetId) {
         showToast(t("web.needAgentToast"), 2800);
         return;
       }
       const targetAgent = agents.find((a) => a.id === targetId);
       const targetTitle = targetAgent?.title ?? targetId.slice(0, 8);
+      unconfirmed = false;
       sending = true;
       renderToolbar();
       renderSideFooter();
@@ -7787,6 +8435,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
             htmlPageSig: selectedTarget.htmlPageSig,
             coordSpace: selectedTarget.coordSpace,
             anchorSelector: selectedTarget.anchorSelector,
+            regions: selectedTarget.regions,
             anchorTargets: selectedTarget.anchorTargets,
             anchorText: selectedTarget.anchorText,
             timingStep: selectedTarget.timingStep,
@@ -7823,7 +8472,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         pendingAttachments = [];
         renderAttachmentStrip();
       } catch (err) {
-        showToast(t("web.sendFailToast", { error: err instanceof Error ? err.message : String(err) }), 4000);
+        dispatchProblem(err);
       } finally {
         sending = false;
         renderSide();
@@ -7845,11 +8494,12 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         showToast(t("web.needEditInputToast"), 2400);
         return;
       }
-      const targetId = selectedAgentId ?? agents[0]?.id;
+      const targetId = activeRecipient();
       if (!targetId) {
         showToast(t("web.needAgentToast"), 2800);
         return;
       }
+      unconfirmed = false;
       sending = true;
       renderToolbar();
       renderSideFooter();
@@ -7870,6 +8520,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           htmlPageSig: selectedTarget.htmlPageSig,
           coordSpace: selectedTarget.coordSpace,
           anchorSelector: selectedTarget.anchorSelector,
+          regions: selectedTarget.regions,
           anchorTargets: selectedTarget.anchorTargets,
           anchorText: selectedTarget.anchorText,
           timingStep: selectedTarget.timingStep,
@@ -7891,7 +8542,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         pendingAttachments = [];
         renderAttachmentStrip();
       } catch (err) {
-        showToast(t("web.sendFailToast", { error: err instanceof Error ? err.message : String(err) }), 4000);
+        dispatchProblem(err);
       } finally {
         sending = false;
         refreshAnnotationUi();
@@ -7902,7 +8553,11 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   }
 
   async function sendFeedbackToAgent(): Promise<void> {
-    if (!selectedRelPath || !detail || sending) return;
+    if (!selectedRelPath || !detail || sending || !readyToSend()) return;
+    const targetId = activeRecipient();
+    if (!targetId) { showToast(t("web.needAgentToast")); return; }
+    if (pendingFeedbackCount() === 0 && !extraInstruction.trim() && !pendingAttachments.length) return;
+    unconfirmed = false;
     sending = true;
     renderToolbar();
     renderSideFooter();
@@ -7918,8 +8573,10 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           ooAutoFlushTimer = null;
         }
         showToast(t("web.syncingOoLatest"));
-        await options.api.forceSaveOnlyoffice(selectedRelPath, detail.onlyofficeSessionKey);
+        const saved = await options.api.forceSaveOnlyoffice(selectedRelPath, detail.onlyofficeSessionKey);
+        if (!saved.ok) throw new Error(saved.message);
         await new Promise<void>((r) => window.setTimeout(() => r(), 1100));
+        await refreshSideData(selectedRelPath);
         ooDirty = false;
         ooPendingDiskFlush = false;
         options.onDirtyChange?.(false);
@@ -7933,6 +8590,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         .filter((e) => !e.acknowledged && selectedEditIds.has(e.id))
         .map((e) => e.id);
 
+      const baseline = await prepareReview();
       const prepared = await options.api.prepareFeedback(selectedRelPath, {
         nativeCommentIds: chosenNativeIds,
         userEditIds: chosenEditIds,
@@ -7940,11 +8598,19 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         includeTrackedChanges,
         includeUserEdits: chosenEditIds.length > 0,
         extraInstruction: extraInstruction.trim() || undefined,
-        markSent: true,
+        annotationIds: detail.annotations.filter(a => a.status === "open").map(a => a.id),
       });
-      const targetId = selectedAgentId ?? agents[0]?.id;
       const targetAgent = agents.find((a) => a.id === targetId);
+      if (!extraInstruction.trim() && !media && !Object.values(prepared.counts).some(Boolean)) return;
       await options.api.sendToAgent(prepared.prompt, targetId, media);
+      review = baseline;
+      await acknowledge(selectedRelPath, prepared.delivery);
+      selectedNativeIds.clear();
+      selectedEditIds.clear();
+      includeTrackedChanges = false;
+      for (const a of detail.annotations) {
+        if (a.status === "open" && prepared.delivery.notes.some(n => n.id === a.id)) a.status = "sent";
+      }
       clearSelectedTarget({ clearLocated: false });
       fastPollUntil = Date.now() + 45_000;
       extraInstruction = "";
@@ -7955,9 +8621,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           ? t("web.batchSentNamed", { title: targetAgent.title })
           : t("web.batchSentDefault"),
       );
-      await refreshSideData(selectedRelPath);
+      await refreshSideData(selectedRelPath).catch(() => {});
     } catch (err) {
-      showToast(t("web.sendFailToast", { error: err instanceof Error ? err.message : String(err) }), 4000);
+      dispatchProblem(err);
     } finally {
       sending = false;
       refreshAnnotationUi();
@@ -7967,7 +8633,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   async function refreshAgents(): Promise<void> {
     try {
       const list = await options.api.listAgents();
-      agents = list;
+      agents = list.filter(a => a.isCurrentWorkspace);
       if (!selectedAgentId || !agents.some((a) => a.id === selectedAgentId)) {
         selectedAgentId = agents[0]?.id ?? null;
       }
@@ -8016,6 +8682,11 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       darkPaper,
     });
     if (destroyed || selectedRelPath !== relPath) return;
+    if (detail && detail.version !== next.version && mode === "canvas") {
+      await incrementalRefreshCanvas(relPath);
+      return;
+    }
+    rememberComparison(next);
     if (detail) {
       detail = {
         ...next,
@@ -8033,7 +8704,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     syncNativeSelection(detail, false);
     pruneResolvedVisualMarkers(prevAnns, false);
     const verInfo = await options.api.getDocumentVersion(relPath).catch(() => null);
-    if (verInfo) lastKnownVersion = verInfo.version;
+    if (destroyed || selectedRelPath !== relPath) return;
+    if (verInfo && verInfo.version.split("|")[0] === next.version) lastKnownVersion = verInfo.version;
     refreshAnnotationUi();
   }
 
@@ -8063,6 +8735,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         darkPaper,
       });
       if (destroyed || selectedRelPath !== relPath || mode !== "onlyoffice") return;
+      rememberComparison(next);
       detail = {
         ...next,
         pages: detail?.pages ?? next.pages,
@@ -8071,6 +8744,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       syncNativeSelection(detail, false);
       pruneResolvedVisualMarkers(prevAnns, true);
       const verInfo = await options.api.getDocumentVersion(relPath).catch(() => null);
+      if (destroyed || selectedRelPath !== relPath) return;
       lastKnownVersion = verInfo?.version ?? next.version;
       if (ooAutoFlushTimer !== null) {
         window.clearTimeout(ooAutoFlushTimer);
@@ -8115,15 +8789,14 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       stage.appendChild(staging);
       showToast(t("web.docUpdatedRefreshing"), 2000);
     } catch {
-      await loadDoc(relPath);
+      if (!destroyed && selectedRelPath === relPath && !loading) await loadDoc(relPath);
     }
   }
 
   async function incrementalRefreshCanvas(relPath: string): Promise<void> {
     if (destroyed || selectedRelPath !== relPath || mode !== "canvas") return;
     const prevScrollTop = stage.scrollTop;
-    const prevBlocks = new Map((detail?.blocks ?? []).map((b) => [b.id, b.text]));
-    const prevPageCount = detail?.pages.length ?? 0;
+
     const prevAnns = detail?.annotations;
     try {
       const next = await options.api.getDocument(relPath, {
@@ -8133,6 +8806,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         darkPaper,
       });
       if (destroyed || selectedRelPath !== relPath || mode !== "canvas") return;
+      rememberComparison(next);
       detail = {
         ...next,
         onlyofficeEditorUrl: detail?.onlyofficeEditorUrl ?? next.onlyofficeEditorUrl,
@@ -8145,106 +8819,74 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       syncNativeSelection(detail, false);
       pruneResolvedVisualMarkers(prevAnns, true);
       const verInfo = await options.api.getDocumentVersion(relPath).catch(() => null);
+      if (destroyed || selectedRelPath !== relPath) return;
       lastKnownVersion = verInfo?.version ?? next.version;
 
-      const changedBlocks = new Set<string>();
-      for (const b of next.blocks) {
-        if (prevBlocks.get(b.id) !== b.text) changedBlocks.add(b.id);
-      }
-
-      if (prevPageCount > 0 && prevPageCount === next.pages.length && pageNodes.size === next.pages.length) {
-        for (const page of next.pages) {
-          const entry = pageNodes.get(page.page);
-          if (!entry) continue;
-          const pageAffected =
-            changedBlocks.size === 0 || page.boxes.some((bx) => bx.blockId && changedBlocks.has(bx.blockId));
-          if (!pageAffected) continue;
-          const cacheKey = `${relPath}|${next.version}|${page.page}`;
-          if (options.api.getPageImage) {
-            void options.api
-              .getPageImage(relPath, page.page)
-              .then((res) => {
-                const uri = `data:${res.mimeType};base64,${res.base64}`;
-                pageDataUriCache.set(cacheKey, uri);
-                if (!destroyed && selectedRelPath === relPath) {
-                  entry.img.src = uri;
-                }
-              })
-              .catch(() => {
-                entry.img.src = page.imageUrl;
-              });
-          } else {
-            entry.img.src = page.imageUrl;
-          }
-          entry.page = page;
-          renderPinsForPage(page.page);
-        }
-        stage.scrollTop = prevScrollTop;
-        refreshAnnotationUi();
-        showToast(t("web.partialPagesUpdated"), 2400);
-        return;
-      }
-
+      if (destroyed || selectedRelPath !== relPath || mode !== "canvas") return;
+      // Rebind hit targets as well as bitmaps: slides can move without a text change.
+      // Reuse unchanged version cache entries when available.
       renderAll();
       stage.scrollTop = prevScrollTop;
     } catch {
-      await loadDoc(relPath);
+      if (!destroyed && selectedRelPath === relPath && !loading) await loadDoc(relPath);
     }
   }
 
   async function loadDoc(relPath: string): Promise<void> {
-    selectedRelPath = relPath;
-    options.onRelPathChange?.(relPath);
-    if (options.api.saveWorkspaceSession && !options.lockedRelPath) {
-      void options.api.saveWorkspaceSession({ lastRelPath: relPath }).catch(() => {});
-    }
+    if (sending) return;
+    const epoch = ++loadEpoch;
+    const priorMode = mode;
+    const priorScroll = stage.scrollTop;
+    activeMarqueeCleanup?.();
+    closePopover();
+    closeModal();
+    closeSelPill();
     const dotIdx = relPath.lastIndexOf(".");
     const fileExt = dotIdx >= 0 ? relPath.slice(dotIdx + 1).toLowerCase() : "";
     const fileIsImage = isImageExt(fileExt);
     const fileIsHtml = isHtmlExt(fileExt);
     const fileIsOffice = isOfficeExt(fileExt);
 
-    // Choose the ideal mode for each file family automatically:
-    // - Images: Canvas + Box Select ON by default (no interactive widgets to interfere with)
-    // - HTML / PPT: Normal interactive mode by default (boxSelectMode OFF so clicks/buttons/slides are 100% untouched!)
-    if (!isSlideExt(fileExt)) {
-      slideshowMode = false;
-      slideshowNotesOpen = false;
-      slideshowRotated = false;
-    }
-    if (fileIsImage) {
-      mode = "canvas";
-      boxSelectMode = false;
-    } else if (fileIsHtml) {
-      if (!modeUserPicked) mode = "onlyoffice";
-      boxSelectMode = false;
-    } else if (isSlideExt(fileExt)) {
-      if (slideshowMode) mode = "canvas";
-      else if (!modeUserPicked && engine) mode = engine.recommendedMode;
-      boxSelectMode = false;
-    } else if (fileIsOffice && !modeUserPicked && engine) {
-      mode = engine.recommendedMode;
-      boxSelectMode = false;
-    }
-
+    // Keep the existing stage and its document identity together until all reads succeed.
+    const nextSlides = isSlideExt(fileExt) && slideshowMode;
+    const nextMode: EditorMode = fileIsImage || nextSlides ? "canvas"
+      : modeUserPicked ? mode
+      : fileIsHtml ? "onlyoffice"
+      : fileIsOffice && engine ? engine.recommendedMode : mode;
     loading = true;
     renderToolbar();
-    renderStage();
+    if (!detail) renderStage();
+    renderSideFooter();
     try {
       const next = await options.api.getDocument(relPath, {
-        renderPages: mode === "canvas" || slideshowMode || fileIsImage,
+        renderPages: nextMode === "canvas" || nextSlides || fileIsImage,
         includeOnlyoffice: fileIsOffice && (engine?.onlyofficeAvailable ?? true),
         darkTheme: isDarkUi,
         darkPaper,
       });
-      if (destroyed || selectedRelPath !== relPath) return;
+      if (destroyed || epoch !== loadEpoch) return;
+      if (next.relPath !== relPath) throw new Error(t("web.noOpenDocError"));
+      const verInfo = await options.api.getDocumentVersion(relPath).catch(() => null);
+      if (destroyed || epoch !== loadEpoch) return;
+      mode = nextMode;
+      slideshowMode = nextSlides;
+      if (!nextSlides) { slideshowNotesOpen = false; slideshowRotated = false; }
+      boxSelectMode = false;
+      pendingHtmlRegionReq = null;
       const isNewDoc = detail?.relPath !== next.relPath;
+      if (isNewDoc) rememberDraft();
+      selectedRelPath = relPath;
+      options.onRelPathChange?.(relPath);
+      if (options.api.saveWorkspaceSession && !options.lockedRelPath) {
+        void options.api.saveWorkspaceSession({ lastRelPath: relPath }).catch(() => {});
+      }
       const prevAnns = isNewDoc ? null : detail?.annotations;
       const fileVersionChanged = !isNewDoc && detail?.version !== next.version;
+      rememberComparison(next);
       detail = next;
       if (isNewDoc) {
         locatedBlockId = null;
-        selectedTarget = null;
+        restoreDraft(next);
         highlightedAnnId = null;
         pendingDraftHighlight = null;
         lastDispatchedBlockId = null;
@@ -8255,8 +8897,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       if (!isNewDoc) {
         pruneResolvedVisualMarkers(prevAnns, fileVersionChanged);
       }
-      const verInfo = await options.api.getDocumentVersion(relPath).catch(() => null);
-      lastKnownVersion = verInfo?.version ?? next.version;
+      lastKnownVersion = verInfo?.version.split("|")[0] === next.version ? verInfo.version : next.version;
       lastSeenConflictAt = Math.max(lastSeenConflictAt, verInfo?.lastStaleConflict?.at ?? 0);
       if (ooAutoFlushTimer !== null) {
         window.clearTimeout(ooAutoFlushTimer);
@@ -8271,10 +8912,19 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         fontStatus = null;
       }
     } catch (err) {
+      if (destroyed || epoch !== loadEpoch) return;
+      mode = priorMode;
+      if (!detail) selectedRelPath = null;
       showToast(t("web.loadFailToast", { error: err instanceof Error ? err.message : String(err) }), 4000);
     } finally {
-      loading = false;
-      renderAll();
+      if (!destroyed && epoch === loadEpoch) {
+        loading = false;
+        if (detail && detail.relPath !== relPath) {
+          renderToolbar();
+          renderSide();
+          stage.scrollTop = priorScroll;
+        } else renderAll();
+      }
     }
   }
 
@@ -8326,6 +8976,26 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
 
   const onKeyDown = (e: MinimalEvent) => {
     const k = e.key.toLowerCase();
+    const target = e.target as MinimalElement | null;
+    const typing = target?.isContentEditable || target?.closest?.("input,textarea,select,[role=textbox]");
+    if (e.isComposing || (typing && k !== "escape" && k !== "f8" && !(e.altKey && (k === "arrowup" || k === "arrowdown")))) return;
+    if (!root.contains(target) && !activeMarqueeCleanup &&
+        !(root.getBoundingClientRect().width && root.querySelector(":hover") && target?.tagName === "BODY")) return;
+    if (k === "escape" && activeMarqueeCleanup) { activeMarqueeCleanup(); return; }
+    if (k === "escape" && toolsMenu) { closeTools(); return; }
+    if (k === "f8" && !slideshowMode) { e.preventDefault(); toggleReading(); return; }
+    if (k === "escape" && reading && !selectedTarget && !modalEl && !popoverEl && !activeMarqueeCleanup) { toggleReading(); return; }
+    if (e.altKey && (k === "arrowup" || k === "arrowdown") && !slideshowMode && detail && !modalEl) {
+      const notes = detail.annotations.filter(isAnnotationOpen).sort((a,b) => a.page - b.page || a.number - b.number);
+      if (!notes.length) return;
+      e.preventDefault();
+      const idx = notes.findIndex(a => a.id === highlightedAnnId);
+      const item = notes[((idx === -1 && k === "arrowup" ? 0 : idx) + (k === "arrowup" ? -1 : 1) + notes.length) % notes.length]!;
+      highlightedAnnId = item.id;
+      locateBlock(item.blockId, { fallbackQuote: item.quote, fallbackPage: resolveAnnotationPage(item, detail.pages) ?? item.page, switchCanvasIfNeeded: true });
+      refreshAnnotationUi();
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && k === "k" && !options.lockedRelPath) {
       e.preventDefault();
       openDocumentPicker();
@@ -8337,6 +9007,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       return;
     }
     if (k === "escape") {
+      if (sending) return;
       const hadPopup = Boolean(pickerEl || popoverEl || modalEl || selPillEl);
       closePicker();
       closePopover();
@@ -8373,6 +9044,20 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       return;
     }
 
+    if (!e.altKey && !e.ctrlKey && !e.metaKey && !typing && !slideshowRotated && k.startsWith("arrow") && selectedRegions().length) {
+      const rects = selectedRegions();
+      const r = rects[activeRect] ?? rects[0]!;
+      const card = pageNodes.get(r.page)?.card;
+      if (card) {
+        e.preventDefault();
+        const d = e.shiftKey ? 10 : 1;
+        const x = Math.max(0, Math.min(1-r.w, r.x + (k === "arrowleft" ? -d : k === "arrowright" ? d : 0)/Math.max(1,card.clientWidth)));
+        const y = Math.max(0, Math.min(1-r.h, r.y + (k === "arrowup" ? -d : k === "arrowdown" ? d : 0)/Math.max(1,card.clientHeight)));
+        selectRegions(rects.map(a => a === r ? {...a,x,y} : a),false);
+        root.focus();
+        return;
+      }
+    }
     // Keyboard slide controls during PPT Slideshow Mode (skip when typing in any input/textarea)
     if (slideshowMode && detail && isSlideExt(detail.ext) && detail.pages.length > 0 && !popoverEl && !modalEl && !pickerEl) {
       const activeTag = document.activeElement?.tagName?.toUpperCase() ?? "";
@@ -8449,6 +9134,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     const data = e.data as {
       source?: string;
       sessionToken?: string;
+      adjusting?: boolean;
+      append?: boolean;
       type?: string;
       dirty?: boolean;
       message?: string;
@@ -8471,6 +9158,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       htmlPageSig?: string;
       coordSpace?: "viewport" | "stage" | "element" | "element_box";
       anchorSelector?: string;
+      regions?: import("../shared/types").Region[];
       anchorTargets?: string[];
       anchorText?: string;
       scrollRatio?: number;
@@ -8484,6 +9172,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
 
     // Modeless direct right-drag or Alt+click/drag selection from inside Live HTML iframe
     if (data.type === "quick-region-selected" && detail && isHtmlExt(detail.ext)) {
+      if (!ooIframe || e.source !== ooIframe.contentWindow || loading || sending) return;
       const left = typeof data.left === "number" && Number.isFinite(data.left) ? data.left : 0;
       const top = typeof data.top === "number" && Number.isFinite(data.top) ? data.top : 0;
       const boxW = typeof data.width === "number" && Number.isFinite(data.width) ? Math.max(0.015, data.width) : 0.1;
@@ -8512,7 +9201,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       const anchorTargets = Array.isArray(data.anchorTargets)
         ? data.anchorTargets.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 8)
         : undefined;
-      const anchorText =
+      const anchorText = data.regions?.length ? t("review.regions", {count:data.regions.length}) :
         typeof data.anchorText === "string" && data.anchorText.trim() ? data.anchorText.trim() : undefined;
       const regionLabel = t("web.boxRegionLabel", {
         x: Math.round(left * 100),
@@ -8531,6 +9220,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         saveY,
         saveW,
         saveH,
+        regions: Array.isArray(data.regions) ? data.regions.slice(0,24) : undefined,
         coordSpace,
         anchorSelector,
         anchorTargets: anchorTargets && anchorTargets.length > 0 ? anchorTargets : undefined,
@@ -8541,7 +9231,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         scrollRatio: evSr,
         selectedText: cleanText || anchorText || hint || regionLabel,
         paragraphText: cleanText || anchorText || hint || regionLabel,
-        focusInput: true,
+        focusInput: !data.adjusting && !data.append,
       });
       if (!sideOpen) {
         sideOpen = true;
@@ -8791,6 +9481,13 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     }
   };
 
+  const clearHover = () => {
+    for (const node of Array.from(root.querySelectorAll?.(".dde-hover") ?? [])) node.remove();
+  };
+  const onKeyUp = (e: MinimalEvent) => { if (e.key === "Alt") clearHover(); };
+  const onBlur = () => { clearHover(); activeMarqueeCleanup?.(); closeTools(); };
+  window.addEventListener("blur", onBlur);
+  window.addEventListener("keyup", onKeyUp);
   window.addEventListener("keydown", onKeyDown);
   window.addEventListener("message", onMessage);
 
@@ -8801,7 +9498,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     pollTimer = window.setTimeout(() => {
       pollTimer = null;
       if (destroyed) return;
-      if (!selectedRelPath || loading) {
+      if (!selectedRelPath || loading || sending) {
         schedulePoll();
         return;
       }
@@ -8923,8 +9620,12 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       if (readPosSaveTimer !== null) window.clearTimeout(readPosSaveTimer);
       if (pendingInPlacePatch) window.clearTimeout(pendingInPlacePatch.timer);
       chatResizeObserver?.disconnect();
+      pageWatcher?.disconnect();
       activeMarqueeCleanup?.();
       clearStagingIframe();
+      window.removeEventListener("mousedown", dismissTools);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("message", onMessage);
       window.removeEventListener("resize", onWindowResize);

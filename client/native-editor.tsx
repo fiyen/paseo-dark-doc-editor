@@ -56,6 +56,7 @@ import {
   getWorkspaceSessionRpc,
   listDocumentsRpc,
   prepareFeedbackRpc,
+  confirmDeliveryRpc,
   saveWorkspaceSessionRpc,
   updateAnnotationRpc,
 } from "../shared/rpc";
@@ -67,7 +68,8 @@ import {
   type NativeComment,
   type PageBox,
   isAiNativeComment,
-  isAnnotationOpen,
+  noteDelivery,
+  type Delivery,
   isHtmlExt,
   isImageExt,
   isSlideExt,
@@ -171,6 +173,10 @@ export function NativeDocEditor({
   const callUpdateAnn = useRpc(updateAnnotationRpc);
   const callDeleteAnn = useRpc(deleteAnnotationRpc);
   const callEditBlock = useRpc(editBlockTextRpc);
+  const confirmDelivery = useRpc(confirmDeliveryRpc);
+  const loadEpoch = useRef(0);
+  const dispatchBusy = useRef(false);
+  const [showCompleted, setShowCompleted] = useState(false);
   const callPrepareFeedback = useRpc(prepareFeedbackRpc);
   const callDispatchBlock = useRpc(dispatchBlockEditRpc);
   const callClearEdits = useRpc(clearAcknowledgedEditsRpc);
@@ -223,8 +229,9 @@ export function NativeDocEditor({
   const [slideshowHudVisible, setSlideshowHudVisible] = useState(true);
   const [slideshowNotesOpen, setSlideshowNotesOpen] = useState(false);
   const [slideshowImgCache, setSlideshowImgCache] = useState<Record<string, string>>({});
-  const slideshowImgCacheRef = useRef<Record<string, string>>({});
-  const slideshowFetchingRef = useRef<Set<string>>(new Set());
+  const slideshowFetchingRef = useRef(new Map<string, Promise<string>>());
+  const [slideError, setSlideError] = useState("");
+  const [slideRetry, setSlideRetry] = useState(0);
   const slideshowSwipeStartRef = useRef<{ pageX: number; pageY: number; locX: number; at: number } | null>(null);
   const slideshowRailWidthRef = useRef(0);
   const [landscapeComposeSide, setLandscapeComposeSide] = useState<"right" | "left">("right");
@@ -666,6 +673,7 @@ export function NativeDocEditor({
     async (opts?: { forceReloadHtml?: boolean; silent?: boolean }) => {
       const curPath = selectedPathRef.current;
       if (!curPath || refreshingDocRef.current) return;
+      const epoch = loadEpoch.current;
       refreshingDocRef.current = true;
       if (!opts?.silent) setLoading(true);
       try {
@@ -697,6 +705,7 @@ export function NativeDocEditor({
         ]);
         if (selectedPathRef.current !== curPath) return;
 
+        if (epoch !== loadEpoch.current) return;
         let docDetail = rawDocDetail;
         if (shouldReloadHtml && htmlSrc) {
           setLiveHtmlDoc({
@@ -730,7 +739,7 @@ export function NativeDocEditor({
         });
         setSelectedNativeIds(
           docDetail.nativeComments
-            .filter((c) => !c.resolved && isAiNativeComment(c.text))
+            .filter((c) => !c.resolved && !c.sentToAgent && isAiNativeComment(c.text))
             .map((c) => c.id),
         );
         if (!opts?.silent) {
@@ -753,6 +762,8 @@ export function NativeDocEditor({
 
   const loadListAndDoc = useCallback(
     async (targetPath: string | null, forceReloadHtml = false) => {
+      if (dispatchBusy.current) return;
+      const epoch = ++loadEpoch.current;
       // Save outgoing document's exact reading position before switching to another document
       if (selectedPathRef.current && targetPath && selectedPathRef.current !== targetPath) {
         flushWorkspaceSessionRef.current({ relPath: selectedPathRef.current });
@@ -768,6 +779,7 @@ export function NativeDocEditor({
             : Promise.resolve(null),
           callGetWorkspaceSession({ workspaceId }).catch(() => null),
         ]);
+        if (epoch !== loadEpoch.current) return;
         if (savedSession) {
           workspaceSessionRef.current = {
             lastRelPath: savedSession.lastRelPath,
@@ -791,9 +803,9 @@ export function NativeDocEditor({
         const rememberedValid =
           rememberedPath && listRes.documents.some((d) => d.relPath === rememberedPath) ? rememberedPath : null;
         const chosen = targetPath ?? rememberedValid ?? listRes.documents[0]?.relPath ?? null;
-        setSelectedPath(chosen);
-        selectedPathRef.current = chosen;
         if (!chosen) {
+          setSelectedPath(null);
+          selectedPathRef.current = null;
           lastKnownVersionRef.current = "";
           setDetail(null);
           setLiveHtmlDoc(null);
@@ -804,21 +816,6 @@ export function NativeDocEditor({
           typeof savedPos?.zoom === "number" && Number.isFinite(savedPos.zoom) && savedPos.zoom >= 1 && savedPos.zoom <= 4
             ? savedPos.zoom
             : 1;
-        scrollRatioRef.current = typeof savedPos?.scrollRatio === "number" ? savedPos.scrollRatio : 0;
-        scrollTopRef.current = typeof savedPos?.scrollTop === "number" ? savedPos.scrollTop : 0;
-        htmlHashRef.current = typeof savedPos?.htmlHash === "string" ? savedPos.htmlHash : "";
-        pendingRestorePosRef.current = savedPos
-          ? {
-              relPath: chosen,
-              page: savedPos.page,
-              scrollRatio: savedPos.scrollRatio,
-              scrollTop: savedPos.scrollTop,
-              htmlHash: savedPos.htmlHash,
-            }
-          : null;
-        zoomRef.current = restoredZoom;
-        setZoom(restoredZoom);
-
         const chosenExt = chosen.split(".").pop()?.toLowerCase() ?? "";
         const chosenIsHtml = isHtmlExt(chosenExt);
         const [rawDocDetail, htmlSrc, verInfo] = await Promise.all([
@@ -835,6 +832,7 @@ export function NativeDocEditor({
           callGetDocVersion({ workspaceId, relPath: chosen }).catch(() => null),
         ]);
 
+        if (epoch !== loadEpoch.current) return;
         let docDetail = rawDocDetail;
         if (chosenIsHtml && htmlSrc) {
           setLiveHtmlDoc({
@@ -848,7 +846,6 @@ export function NativeDocEditor({
             setLiveHtmlReloadSeq((s) => s + 1);
           }
         } else {
-          setLiveHtmlDoc(null);
           if (chosenIsHtml && docDetail.pages.length === 0) {
             docDetail = await callGetDoc({
               workspaceId,
@@ -859,11 +856,30 @@ export function NativeDocEditor({
             });
           }
         }
+        if (epoch !== loadEpoch.current || docDetail.relPath !== chosen) return;
+        if (!chosenIsHtml || !htmlSrc) setLiveHtmlDoc(null);
+        setSelectedPath(chosen);
+        selectedPathRef.current = chosen;
+        scrollRatioRef.current = typeof savedPos?.scrollRatio === "number" ? savedPos.scrollRatio : 0;
+        scrollTopRef.current = typeof savedPos?.scrollTop === "number" ? savedPos.scrollTop : 0;
+        htmlHashRef.current = typeof savedPos?.htmlHash === "string" ? savedPos.htmlHash : "";
+        pendingRestorePosRef.current = savedPos
+          ? {
+              relPath: chosen,
+              page: savedPos.page,
+              scrollRatio: savedPos.scrollRatio,
+              scrollTop: savedPos.scrollTop,
+              htmlHash: savedPos.htmlHash,
+            }
+          : null;
+        zoomRef.current = restoredZoom;
+        setZoom(restoredZoom);
+
         lastKnownVersionRef.current = verInfo?.version ?? docDetail.version;
         setDetail(docDetail);
         setSelectedNativeIds(
           docDetail.nativeComments
-            .filter((c) => !c.resolved && isAiNativeComment(c.text))
+            .filter((c) => !c.resolved && !c.sentToAgent && isAiNativeComment(c.text))
             .map((c) => c.id),
         );
         setSelectedEditIds([]);
@@ -878,9 +894,9 @@ export function NativeDocEditor({
         workspaceSessionRef.current.lastRelPath = chosen;
         void callSaveWorkspaceSession({ workspaceId, lastRelPath: chosen }).catch(() => {});
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        if (epoch === loadEpoch.current) setError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoading(false);
+        if (epoch === loadEpoch.current) setLoading(false);
       }
     },
     [
@@ -962,6 +978,9 @@ export function NativeDocEditor({
 
   useEffect(() => {
     setPageSelection(null);
+    setSelectedTarget(null);
+    setSlideshowImgCache({});
+    setShowCompleted(false);
     setInlineDocCompose(null);
     setRecentSentBanner(null);
     setBoxMode(false);
@@ -977,42 +996,51 @@ export function NativeDocEditor({
     resetExtraInstruction(cachedCompose, { preserveCache: true });
   }, [workspaceId, selectedPath, resetExtraInstruction]);
 
-  // Prefetch current + adjacent slides whenever PPT Slideshow Mode is active for 0ms slide turns
+  // Prioritize the visible slide. A rapid flip can reuse a pending prefetch.
   useEffect(() => {
-    if (!slideshowMode || !detail || !selectedPath || !isSlideExt(detail.ext) || detail.pages.length === 0) {
-      return;
-    }
+    if (!slideshowMode || !detail || !selectedPath || !isSlideExt(detail.ext) || !detail.pages.length) return;
     let cancelled = false;
-    const pagesToFetch = computePrefetchSlidePages(currentPage, detail.pages.length);
-    for (const pg of pagesToFetch) {
-      const cacheKey = `${selectedPath}:${detail.version}:${pg}`;
-      if (slideshowImgCacheRef.current[cacheKey]) continue;
-      const fromPageCache = pageCacheRef.current.get(cacheKey);
-      if (fromPageCache) {
-        slideshowImgCacheRef.current[cacheKey] = fromPageCache;
-        setSlideshowImgCache((prev) => (prev[cacheKey] ? prev : { ...prev, [cacheKey]: fromPageCache }));
-        continue;
-      }
-      if (slideshowFetchingRef.current.has(cacheKey)) continue;
-      slideshowFetchingRef.current.add(cacheKey);
-      void callGetPageImage({ workspaceId, relPath: selectedPath, page: pg })
-        .then((res) => {
-          const uri = `data:${res.mimeType};base64,${res.base64}`;
-          pageCacheRef.current.set(cacheKey, uri);
-          slideshowImgCacheRef.current[cacheKey] = uri;
-          if (!cancelled) {
-            setSlideshowImgCache((prev) => ({ ...prev, [cacheKey]: uri }));
-          }
-        })
-        .catch(() => {})
-        .finally(() => {
-          slideshowFetchingRef.current.delete(cacheKey);
-        });
-    }
-    return () => {
-      cancelled = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const key = (page: number) => selectedPath + ":" + detail.version + ":" + page;
+    const nearby = computePrefetchSlidePages(currentPage, detail.pages.length).filter(pg => pg !== currentPage);
+    setSlideError("");
+    const fetchSlide = async (page: number) => {
+      const id = key(page);
+      const cached = pageCacheRef.current.get(id);
+      if (cached) return cached;
+      const pending = slideshowFetchingRef.current;
+      const existing = pending.get(id);
+      if (existing) return existing;
+      const job = callGetPageImage({workspaceId, relPath:selectedPath, page}).then(res => {
+        const uri = "data:" + res.mimeType + ";base64," + res.base64;
+        pageCacheRef.current.set(id, uri);
+        if (pageCacheRef.current.size > 32) {
+          const oldest = pageCacheRef.current.keys().next().value;
+          if (oldest) pageCacheRef.current.delete(oldest);
+        }
+        return uri;
+      }).finally(() => pending.delete(id));
+      pending.set(id, job);
+      return job;
     };
-  }, [slideshowMode, detail, selectedPath, currentPage, workspaceId, callGetPageImage]);
+    const load = async (attempt: number) => {
+      try {
+        const uri = await fetchSlide(currentPage);
+        if (cancelled) return;
+        setSlideshowImgCache({[key(currentPage)]: uri});
+        for (const pg of nearby) {
+          if (cancelled) break;
+          await fetchSlide(pg).catch(() => undefined);
+        }
+      } catch {
+        if (cancelled) return;
+        setSlideError(key(currentPage));
+        if (attempt < 3) timer = setTimeout(() => void load(attempt+1), [800,2000,4500][attempt]);
+      }
+    };
+    void load(0);
+    return () => { cancelled = true; if (timer) clearTimeout(timer); };
+  }, [slideshowMode, detail?.version, detail?.pages.length, selectedPath, currentPage, workspaceId, callGetPageImage, slideRetry]);
 
   useEffect(() => {
     if (!redrawHintVisible) return;
@@ -1103,7 +1131,7 @@ export function NativeDocEditor({
   const openFeedbackCount = useMemo(() => {
     if (!detail) return 0;
     return (
-      detail.annotations.filter(isAnnotationOpen).length +
+      detail.annotations.filter(a => a.status === "open").length +
       detail.nativeComments.filter((c) => !c.resolved && selectedNativeIds.includes(c.id)).length +
       detail.userEdits.filter((e) => !e.acknowledged && selectedEditIds.includes(e.id)).length
     );
@@ -2221,13 +2249,21 @@ export function NativeDocEditor({
     }
   };
 
+  const recordDelivery = async (relPath: string, delivery: Delivery) => {
+    try {
+      await confirmDelivery({ workspaceId, relPath, delivery });
+    } catch {
+      setTimeout(() => notify(t("review.receipt"), "info"), 600);
+    }
+  };
   const handleSendToAgent = async (forceBatch = false) => {
-    if (sending) return;
+    if (sending || loading || dispatchBusy.current || selectedPath !== detail?.relPath) return;
     const isAsk = !forceBatch && composerMode === "ask";
     if (!isAsk && (!selectedPath || !detail)) return;
+    dispatchBusy.current = true;
     setSending(true);
     try {
-      const targetAgentId = selectedAgentId ?? agentId ?? agents[0]?.id ?? null;
+      const targetAgentId = agents.find(a => a.isCurrentWorkspace && a.id === selectedAgentId)?.id ?? null;
       if (!targetAgentId) {
         throw new Error(t("common.noActiveAgentError"));
       }
@@ -2301,7 +2337,9 @@ export function NativeDocEditor({
         await sendMessageToAgent(paseo, targetAgentId, res.prompt);
         fastPollUntilRef.current = Date.now() + 60_000;
         if (res.annotation) {
-          setDetail((prev) => (prev ? { ...prev, annotations: [...prev.annotations, res.annotation!] } : prev));
+          await recordDelivery(selectedPath, noteDelivery(res.annotation));
+          const sent = { ...res.annotation, status: "sent" as const };
+          setDetail(prev => prev?.relPath === selectedPath ? { ...prev, annotations: [...prev.annotations.filter(a => a.id !== sent.id), sent] } : prev);
         }
         setSelectedTarget(null);
         resetExtraInstruction("");
@@ -2319,38 +2357,46 @@ export function NativeDocEditor({
         includeTrackedChanges: false,
         includeUserEdits: selectedEditIds.length > 0,
         extraInstruction: extraInstructionRef.current.trim() || undefined,
-        markSent: true,
+        annotationIds: detail.annotations.filter(a => a.status === "open").map(a => a.id),
         locale,
       });
+      if (!Object.values(prepared.counts).some(Boolean) && !extraInstructionRef.current.trim()) return;
       await sendMessageToAgent(paseo, targetAgentId, prepared.prompt);
+      await recordDelivery(selectedPath, prepared.delivery);
+      setSelectedEditIds([]);
+      setSelectedNativeIds([]);
+      setDetail(prev => prev?.relPath === selectedPath ? { ...prev, annotations: prev.annotations.map(a =>
+        a.status === "open" && prepared.delivery.notes.some(n => n.id === a.id) ? { ...a, status: "sent" as const } : a) } : prev);
       fastPollUntilRef.current = Date.now() + 60_000;
       resetExtraInstruction("");
       setTab("chat");
       notify(t("mobile.batchSentNotice", { title: chosen?.title ?? "Agent" }), "success");
       await refreshCurrentDoc({ forceReloadHtml: false, silent: true });
     } catch (err) {
-      notify(t("web.sendFailToast", { error: err instanceof Error ? err.message : String(err) }), "error");
+      notify(t("review.failure") + " · " + (err instanceof Error ? err.message : String(err)), "error");
     } finally {
+      dispatchBusy.current = false;
       setSending(false);
     }
   };
 
   // Send directly from the in-place Document tab composer WITHOUT forcing the user off the Doc tab!
   const handleSendInlineSelection = async () => {
-    if (sending || !pageSelection || !inlineDocCompose || !selectedPath || !detail) return;
+    if (sending || loading || dispatchBusy.current || !pageSelection || !inlineDocCompose || !selectedPath || !detail || detail.relPath !== selectedPath) return;
     const cleanInst = extraInstructionRef.current.trim();
     const isAsk = inlineDocCompose === "ask";
     if (!cleanInst) {
       notify(isAsk ? t("mobile.needAskInput") : t("mobile.needEditInput"), "info");
       return;
     }
-    const targetAgentId = selectedAgentId ?? agentId ?? agents[0]?.id ?? null;
+    const targetAgentId = agents.find(a => a.isCurrentWorkspace && a.id === selectedAgentId)?.id ?? null;
     if (!targetAgentId) {
       notify(t("common.noActiveAgentError"), "error");
       return;
     }
     const chosen = agents.find((a) => a.id === targetAgentId);
     const agentTitle = chosen?.title ?? targetAgentId.slice(0, 8);
+    dispatchBusy.current = true;
     setSending(true);
     try {
       const primaryBlockId = pageSelection.blockIds[0] ?? null;
@@ -2389,7 +2435,9 @@ export function NativeDocEditor({
         fastPollUntilRef.current = Date.now() + 60_000;
       }
       if (!isAsk && res.annotation) {
-        setDetail((prev) => (prev ? { ...prev, annotations: [...prev.annotations, res.annotation!] } : prev));
+        await recordDelivery(selectedPath, noteDelivery(res.annotation));
+        const sent = { ...res.annotation, status: "sent" as const };
+        setDetail(prev => prev?.relPath === selectedPath ? { ...prev, annotations: [...prev.annotations.filter(a => a.id !== sent.id), sent] } : prev);
       }
       resetExtraInstruction("");
       setInlineDocCompose(null);
@@ -2404,8 +2452,9 @@ export function NativeDocEditor({
       }
       setRecentSentBanner({ agentTitle, mode: inlineDocCompose });
     } catch (err) {
-      notify(t("web.sendFailToast", { error: err instanceof Error ? err.message : String(err) }), "error");
+      notify(t("review.failure") + " · " + (err instanceof Error ? err.message : String(err)), "error");
     } finally {
+      dispatchBusy.current = false;
       setSending(false);
     }
   };
@@ -3430,6 +3479,10 @@ export function NativeDocEditor({
                       const st = slideshowSwipeStartRef.current;
                       slideshowSwipeStartRef.current = null;
                       if (!st || !interactiveNavEnabled) return;
+                      if (!slideUri && slideKey === slideError) {
+                        setSlideRetry(v => v + 1);
+                        return;
+                      }
                       const pt =
                         evt.nativeEvent.changedTouches && evt.nativeEvent.changedTouches.length > 0
                           ? evt.nativeEvent.changedTouches[0]!
@@ -3487,7 +3540,7 @@ export function NativeDocEditor({
                         <View style={{ flex: 1, backgroundColor: "#111827", alignItems: "center", justifyContent: "center", gap: 8 }}>
                           <ActivityIndicator color={colors.accent} />
                           <Text style={{ color: "#94a3b8", fontSize: 12 }}>
-                            {t("mobile.loadingPage", { page: currentPage })}
+                            {slideError === slideKey ? t("review.retry") : t("mobile.loadingPage", { page: currentPage })}
                           </Text>
                         </View>
                       )}
@@ -4959,6 +5012,13 @@ export function NativeDocEditor({
               <Text style={{ color: colors.foreground, fontWeight: "700", fontSize: 13 }}>
                 {t("mobile.pageNotesHeader", { count: detail.annotations.length })}
               </Text>
+              {detail.annotations.some(a => a.status === "resolved") && (
+                <Pressable accessibilityRole="button" onPress={() => setShowCompleted(v => !v)} style={{paddingVertical: 10}}>
+                  <Text style={{color: colors.foregroundMuted, fontSize: 13}}>
+                    {showCompleted ? t("web.collapseResolved") : t("web.expandResolved", {count: detail.annotations.filter(a => a.status === "resolved").length})}
+                  </Text>
+                </Pressable>
+              )}
               {detail.annotations.length === 0 ? (
                 <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>
                   {t("mobile.pageNotesEmpty")}
@@ -4972,7 +5032,7 @@ export function NativeDocEditor({
                   const resolvedCount = sortedAnns.length - unresolvedCount;
                   const showSectionHeaders = unresolvedCount > 0 && resolvedCount > 0;
                   let renderedResolvedHeader = false;
-                  return sortedAnns.map((ann, idx) => {
+                  return sortedAnns.filter(a => showCompleted || a.status !== "resolved").map((ann, idx) => {
                     const livePage = resolveAnnotationPage(ann, detail.pages) ?? ann.page;
                     const hasEditDraft = mobileAnnEditDraftCache.has(`${docDraftKey}::${ann.id}`);
                     const showUnresolvedHeader = showSectionHeaders && idx === 0;
@@ -5095,7 +5155,7 @@ export function NativeDocEditor({
                                 {hasEditDraft ? `${t("common.edit")} · ${t("mobile.draftBadge")}` : t("common.edit")}
                               </Text>
                             </Pressable>
-                            {ann.targetAgentId ? (
+                            {ann.targetAgentId && agents.some(a => a.id === ann.targetAgentId) ? (
                               <Pressable
                                 onPress={() => {
                                   setSelectedAgentId(ann.targetAgentId!);

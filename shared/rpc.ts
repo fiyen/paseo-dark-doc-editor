@@ -2,6 +2,8 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import {
   annotationSchema,
+  deliverySchema,
+  regionsSchema,
   annotationStatusSchema,
   docSummarySchema,
   documentDetailSchema,
@@ -123,6 +125,7 @@ export const addAnnotationRpc = defineRpc({
     htmlPageSig: z.string().max(260).optional(),
     coordSpace: z.enum(["viewport", "stage", "element", "element_box"]).optional(),
     anchorSelector: z.string().max(400).optional(),
+    regions: regionsSchema.optional(),
     anchorTargets: z.array(z.string().max(400)).max(8).optional(),
     anchorText: z.string().max(200).optional(),
     timingStep: z.number().int().min(0).optional(),
@@ -178,6 +181,23 @@ export const convertToDocxRpc = defineRpc({
   }),
 });
 
+export const captureReviewRpc = defineRpc({
+  name: "doc_editor.capture_review",
+  input: docInput.extend({expectedVersion: z.string().min(1)}),
+  output: z.object({snapshotId: z.string().nullable()}),
+});
+export const restoreReviewRpc = defineRpc({
+  name: "doc_editor.restore_review",
+  input: docInput.extend({expectedVersion: z.string().min(1), snapshotId: z.string().uuid()}),
+  output: z.object({}),
+});
+
+export const confirmDeliveryRpc = defineRpc({
+  name: "doc_editor.confirm_delivery",
+  input: docInput.extend({ delivery: deliverySchema }),
+  output: z.object({}),
+});
+
 export const prepareFeedbackRpc = defineRpc({
   name: "doc_editor.prepare_feedback",
   input: docInput.extend({
@@ -188,11 +208,12 @@ export const prepareFeedbackRpc = defineRpc({
     includeTrackedChanges: z.boolean().optional(),
     includeUserEdits: z.boolean().optional(),
     extraInstruction: z.string().max(4000).optional(),
-    markSent: z.boolean().optional(),
+
     locale: z.string().optional(),
   }),
   output: z.object({
     prompt: z.string(),
+    delivery: deliverySchema,
     counts: z.object({
       annotations: z.number().int(),
       nativeComments: z.number().int(),
@@ -215,6 +236,7 @@ export const dispatchBlockEditRpc = defineRpc({
     htmlPageSig: z.string().max(260).optional(),
     coordSpace: z.enum(["viewport", "stage", "element", "element_box"]).optional(),
     anchorSelector: z.string().max(400).optional(),
+    regions: regionsSchema.optional(),
     anchorTargets: z.array(z.string().max(400)).max(8).optional(),
     anchorText: z.string().max(200).optional(),
     timingStep: z.number().int().min(0).optional(),

@@ -185,7 +185,7 @@ export async function renderDocumentPages(
   absPath: string,
   version: string,
   dpi: number,
-  blocks: readonly DocBlock[],
+  blocks: readonly DocBlock[] | (() => Promise<readonly DocBlock[]>),
 ): Promise<RenderedCacheResult> {
   const ext = path.extname(absPath).toLowerCase().replace(/^\./, "");
   // Native images: zero-latency direct serving without LibreOffice/Chrome conversion
@@ -224,7 +224,7 @@ async function doRender(
   ext: string,
   cacheKey: string,
   dpi: number,
-  blocks: readonly DocBlock[],
+  blocks: readonly DocBlock[] | (() => Promise<readonly DocBlock[]>),
 ): Promise<RenderedCacheResult> {
   const outDir = path.join(CACHE_BASE, cacheKey);
   const metaPath = path.join(outDir, "meta.json");
@@ -331,7 +331,7 @@ async function doRender(
         timeout: 30_000,
         maxBuffer: 25 * 1024 * 1024,
       });
-      parsedPages = parseBboxXml(stdout, blocks);
+      parsedPages = parseBboxXml(stdout, typeof blocks === "function" ? await blocks() : blocks);
     } catch {
       // Fall back to empty boxes if pdftotext fails
     }

@@ -1,3 +1,4 @@
+import { captureReview, restoreReview } from "./review-snapshot";
 import { randomBytes } from "node:crypto";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -21,6 +22,9 @@ import {
   listDocumentsRpc,
   listHomeRpc,
   prepareFeedbackRpc,
+  confirmDeliveryRpc,
+  captureReviewRpc,
+  restoreReviewRpc,
   saveWorkspaceSessionRpc,
   setNativeCommentsResolvedRpc,
   syncFontsRpc,
@@ -142,7 +146,7 @@ export function registerHandlers(
     }
     const st = await stat(absPath);
     const version = makeFileVersion(st.size, st.mtimeMs);
-    const blocks = isEditableBlocksExt(ext) ? (await parseOoxmlBuffer(ext, await readFile(absPath))).blocks : [];
+    const blocks = async () => isEditableBlocksExt(ext) ? (await parseOoxmlBuffer(ext, await readFile(absPath))).blocks : [];
     const rendered = await renderDocumentPages(absPath, version, settings.renderDpi, blocks);
     const target = rendered.pages.find((p) => p.page === page);
     if (!target) {
@@ -221,6 +225,7 @@ export function registerHandlers(
       htmlPageSig: input.htmlPageSig,
       coordSpace: input.coordSpace,
       anchorSelector: input.anchorSelector,
+      regions: input.regions,
       anchorTargets: input.anchorTargets,
       anchorText: input.anchorText,
       timingStep: input.timingStep,
@@ -272,6 +277,18 @@ export function registerHandlers(
     return { newRelPath };
   });
 
+  server.handle(captureReviewRpc, async (input, {paseo}) =>
+    captureReview(await workspaceRoot(paseo, input.workspaceId), input.relPath, input.expectedVersion));
+  server.handle(restoreReviewRpc, async (input, {paseo}) =>
+    restoreReview(await workspaceRoot(paseo, input.workspaceId), input.relPath, input.expectedVersion, input.snapshotId));
+
+  server.handle(confirmDeliveryRpc, async ({ workspaceId, relPath, delivery }, { paseo }) => {
+    const root = await workspaceRoot(paseo, workspaceId);
+    const doc = await resolveDocPath(root, relPath);
+    await store.confirmDelivery(root, doc.relPath, delivery);
+    return {};
+  });
+
   server.handle(prepareFeedbackRpc, async (input, { paseo }) => {
     const root = await workspaceRoot(paseo, input.workspaceId);
     return prepareAgentFeedback({
@@ -284,7 +301,7 @@ export function registerHandlers(
       includeTrackedChanges: input.includeTrackedChanges,
       includeUserEdits: input.includeUserEdits,
       extraInstruction: input.extraInstruction,
-      markSent: input.markSent,
+
       locale: input.locale,
     });
   });
@@ -304,6 +321,7 @@ export function registerHandlers(
       htmlPageSig: input.htmlPageSig,
       coordSpace: input.coordSpace,
       anchorSelector: input.anchorSelector,
+      regions: input.regions,
       anchorTargets: input.anchorTargets,
       anchorText: input.anchorText,
       timingStep: input.timingStep,

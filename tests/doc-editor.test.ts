@@ -255,7 +255,7 @@ describe("Dark Doc Editor core engine", () => {
       nativeCommentIds: ["1"],
       includeTrackedChanges: true,
       extraInstruction: "保持学术论文平实风格",
-      markSent: true,
+
     });
     expect(feedback.counts).toEqual({
       annotations: 1,
@@ -454,7 +454,7 @@ describe("Dark Doc Editor core engine", () => {
     });
 
     expect(dispatch.resolvedBlockId).toBe("p:1");
-    expect(dispatch.annotation?.status).toBe("sent");
+    expect(dispatch.annotation?.status).toBe("open");
     expect(dispatch.annotation?.targetAgentId).toBe("agent_12345678");
     expect(dispatch.annotation?.targetAgentTitle).toBe("文档润色会话");
     expect(dispatch.prompt).toContain("[DarkDoc快改]");
@@ -665,7 +665,7 @@ describe("Dark Doc Editor core engine", () => {
       userEditIds: [],
       includeNativeComments: false,
       includeUserEdits: false,
-      markSent: false,
+
     });
     expect(withoutEdits.counts.userEdits).toBe(0);
 
@@ -677,7 +677,7 @@ describe("Dark Doc Editor core engine", () => {
       userEditIds: [editId],
       includeNativeComments: false,
       includeUserEdits: true,
-      markSent: false,
+
     });
     expect(withEdits.counts.userEdits).toBe(1);
 
@@ -914,18 +914,14 @@ describe("Dark Doc Editor core engine", () => {
       ],
     };
 
-    await sendMessageToAgent(mockPaseo as never, "agent-1", "请看截图和附件", media);
-    expect(calls).toHaveLength(2);
+    await expect(sendMessageToAgent(mockPaseo as never, "agent-1", "请看截图和附件", media)).rejects.toThrow("queue unsupported");
+    expect(calls).toHaveLength(1);
     expect(calls[0]?.opts).toEqual({
       activeTurnBehavior: "queue",
       images: media.images,
       attachments: media.attachments,
     });
-    // Fallback retry without activeTurnBehavior MUST preserve images & attachments!
-    expect(calls[1]?.opts).toEqual({
-      images: media.images,
-      attachments: media.attachments,
-    });
+    // Never issue a second send after a rejected or unconfirmed queue request.
   });
 
   it("does not overwrite edited settings draft on same-revision re-renders", () => {

@@ -22,6 +22,7 @@ export interface StaleConflictNotice {
 export interface DocSidecarState {
   relPath: string;
   nextNumber: number;
+  sentComments?: Record<string, string>;
   annotations: Annotation[];
   nativeCommentResolutions: Record<string, NativeCommentResolution>;
   initialNativeCommentIds?: string[];
@@ -73,6 +74,7 @@ export async function readDocState(root: string, relPath: string): Promise<DocSi
     return {
       relPath,
       nextNumber: typeof parsed.nextNumber === "number" && parsed.nextNumber >= 1 ? parsed.nextNumber : 1,
+      sentComments: parsed.sentComments ?? {},
       annotations: Array.isArray(parsed.annotations) ? parsed.annotations : [],
       nativeCommentResolutions: parsed.nativeCommentResolutions ?? {},
       ...(Array.isArray(parsed.initialNativeCommentIds)
@@ -152,6 +154,7 @@ export async function addAnnotation(
     htmlPageSig?: string;
     coordSpace?: "viewport" | "stage" | "element" | "element_box";
     anchorSelector?: string;
+    regions?: import("../shared/types").Region[];
     anchorTargets?: string[];
     anchorText?: string;
     timingStep?: number;
@@ -183,6 +186,7 @@ export async function addAnnotation(
     ...(input.htmlPageSig ? { htmlPageSig: input.htmlPageSig.slice(0, 260) } : {}),
     ...(input.coordSpace ? { coordSpace: input.coordSpace } : {}),
     ...(input.anchorSelector ? { anchorSelector: input.anchorSelector.slice(0, 400) } : {}),
+    ...(input.regions?.length ? { regions: input.regions } : {}),
     ...(cleanTargets.length > 0 ? { anchorTargets: cleanTargets } : {}),
     ...(input.anchorText ? { anchorText: input.anchorText.slice(0, 200) } : {}),
     ...(typeof input.timingStep === "number" && Number.isFinite(input.timingStep) && input.timingStep >= 0
@@ -215,7 +219,10 @@ export async function updateAnnotation(
   const state = await readDocState(root, relPath);
   const target = state.annotations.find((a) => a.id === id);
   if (!target) throw new Error(`Annotation not found: ${id}`);
-  if (patch.body !== undefined) target.body = patch.body.trim();
+  if (patch.body !== undefined) {
+    if (target.body !== patch.body.trim() && target.status === "sent" && !patch.status) target.status = "open";
+    target.body = patch.body.trim();
+  }
   if (patch.status !== undefined) {
     target.status = patch.status;
     if (patch.status === "resolved") target.resolvedAt = now;
@@ -311,27 +318,26 @@ export async function setNativeCommentsResolved(
   return ids.length;
 }
 
-export async function markFeedbackSent(
+// Only mark the exact, still-pending revisions that were acknowledged by the host.
+export async function confirmDelivery(
   root: string,
   relPath: string,
-  annotationIds: readonly string[],
-  editIds: readonly string[],
+  delivery: import("../shared/types").Delivery,
   now: number = Date.now(),
 ): Promise<void> {
   const state = await readDocState(root, relPath);
-  const annSet = new Set(annotationIds);
-  const editSet = new Set(editIds);
-  for (const ann of state.annotations) {
-    if (annSet.has(ann.id) && ann.status === "open") {
-      ann.status = "sent";
-      ann.sentAt = now;
+  const notes = new Map(delivery.notes.map(n => [n.id, n.revision]));
+  const edits = new Map(delivery.edits.map(e => [e.id, e.revision]));
+  for (const a of state.annotations) {
+    if (a.status === "open" && notes.get(a.id) === (a.updatedAt ?? a.createdAt)) {
+      a.status = "sent";
+      a.sentAt = now;
     }
   }
-  for (const ed of state.userEdits) {
-    if (editSet.has(ed.id)) {
-      ed.sentToAgent = true;
-    }
+  for (const e of state.userEdits) {
+    if (edits.get(e.id) === e.at) e.sentToAgent = true;
   }
+  state.sentComments = { ...state.sentComments, ...Object.fromEntries(delivery.comments.map(c => [c.id, c.text])) };
   await writeDocState(root, relPath, state);
 }
 

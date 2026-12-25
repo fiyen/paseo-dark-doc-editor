@@ -128,6 +128,7 @@ export const nativeCommentSchema = z.object({
   blockId: z.string().nullable(),
   resolved: z.boolean(),
   resolution: z.string().optional(),
+  sentToAgent: z.boolean().optional(),
   isNewSinceOpen: z.boolean().optional(),
 });
 export type NativeComment = z.infer<typeof nativeCommentSchema>;
@@ -142,6 +143,24 @@ export const trackedChangeSchema = z.object({
 });
 export type TrackedChange = z.infer<typeof trackedChangeSchema>;
 
+export const deliverySchema = z.object({
+  notes: z.array(z.object({ id: z.string(), revision: z.number() })),
+  edits: z.array(z.object({ id: z.string(), revision: z.number() })),
+  comments: z.array(z.object({ id: z.string(), text: z.string() })),
+});
+export type Delivery = z.infer<typeof deliverySchema>;
+export function noteDelivery(a: Annotation): Delivery {
+  return { notes: [{ id: a.id, revision: a.updatedAt ?? a.createdAt }], edits: [], comments: [] };
+}
+
+export const regionsSchema = z.array(z.object({
+  page: z.number().int().positive(),
+  x: z.number().min(0).max(1), y: z.number().min(0).max(1),
+  w: z.number().positive().max(1), h: z.number().positive().max(1),
+  ids: z.array(z.string().max(240)).max(8).optional(),
+})).max(24);
+export type Region = z.infer<typeof regionsSchema>[number];
+
 export const annotationSchema = z.object({
   id: z.string(),
   number: z.number().int(),
@@ -155,6 +174,7 @@ export const annotationSchema = z.object({
   htmlPageSig: z.string().max(260).optional(),
   coordSpace: z.enum(["viewport", "stage", "element", "element_box"]).optional(),
   anchorSelector: z.string().max(400).optional(),
+  regions: regionsSchema.optional(),
   anchorTargets: z.array(z.string().max(400)).max(8).optional(),
   anchorText: z.string().max(200).optional(),
   timingStep: z.number().int().min(0).optional(),
@@ -397,10 +417,12 @@ export function matchRegionToNativeElements(
   }
 
   const targetIds: string[] = [];
-  for (const c of contained.sort((a, b) => a.area - b.area)) {
+  // Prefer actual content to connectors and decorative shapes. Deduplicate PDF and native boxes.
+  const rank = (b: PageBox) => ["picture", "chart", "table"].includes(b.elementKind ?? "") ? 2 : b.text.trim() ? 1 : 0;
+  for (const c of contained.sort((a, b) => rank(b.box) - rank(a.box) || b.area - a.area)) {
     const id = c.box.elementId!;
     if (!targetIds.includes(id)) targetIds.push(id);
-    if (targetIds.length >= 6) break;
+    if (targetIds.length >= 8) break;
   }
 
   if (!best || (bestIou < 0.15 && bestBoxCov < 0.45 && targetIds.length === 0)) {

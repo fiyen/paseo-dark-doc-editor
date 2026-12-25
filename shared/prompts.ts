@@ -71,6 +71,7 @@ export function buildAgentFeedbackPrompt(input: FeedbackPromptInput): string {
           .filter(Boolean)
           .join(" · ");
         const lines = [`- **${loc}**`];
+        if (ann.regions?.length) lines.push("  - Page regions (left, top, width, height) " + describeRegions(ann.regions, false));
         if (ann.anchorTargets && ann.anchorTargets.length > 1) {
           lines.push(`  - Bound elements: \`${ann.anchorTargets.join("`, `")}\``);
         }
@@ -164,6 +165,7 @@ export function buildAgentFeedbackPrompt(input: FeedbackPromptInput): string {
         .filter(Boolean)
         .join(" · ");
       const lines = [`- **${loc}**`];
+      if (ann.regions?.length) lines.push("  - 独立选区（页面左、上、宽、高） " + describeRegions(ann.regions, true));
       if (ann.anchorTargets && ann.anchorTargets.length > 1) {
         lines.push(`  - 关联元素组：\`${ann.anchorTargets.join("`, `")}\``);
       }
@@ -243,6 +245,8 @@ export interface TargetedEditPromptInput {
   y?: number | null;
   w?: number | null;
   h?: number | null;
+  regions?: Annotation["regions"];
+  coordSpace?: string | null;
   selectorHint?: string | null;
   anchorSelector?: string | null;
   anchorTargets?: readonly string[] | null;
@@ -259,19 +263,29 @@ export interface TargetedEditPromptInput {
   locale?: string;
 }
 
+function describeRegions(regions: Annotation["regions"], zh: boolean): string {
+  return (regions ?? []).map((r, i) =>
+    "#" + (i + 1) + (zh ? " 第 " + r.page + " 页 " : " p." + r.page + " ") +
+    [r.x, r.y, r.w, r.h].map(v => (v * 100).toFixed(1) + "%").join(", ") +
+    (r.ids?.length ? " [" + r.ids.join(", ") + "]" : "")
+  ).join(" / ");
+}
+
 function formatBoxCoordsLine(
-  input: Pick<TargetedEditPromptInput, "x" | "y" | "w" | "h">,
+  input: Pick<TargetedEditPromptInput, "x" | "y" | "w" | "h" | "coordSpace" | "regions">,
   zh: boolean,
 ): string | null {
+  if (input.regions?.length) return (zh ? "独立选区（相对页面的左、上、宽、高） " : "Separate page regions (left, top, width, height) ") + describeRegions(input.regions, zh);
   if (typeof input.x !== "number" || typeof input.y !== "number") return null;
+  if (input.coordSpace === "element") return zh ? "选中完整元素（相对元素本身）" : "Whole selected element (element-relative)";
   const px = Math.round(input.x * 100);
   const py = Math.round(input.y * 100);
   if (typeof input.w === "number" && typeof input.h === "number" && input.w > 0.005 && input.h > 0.005) {
     const pw = Math.round(input.w * 100);
     const ph = Math.round(input.h * 100);
     return zh
-      ? `框选区域：左上角 (${px}%, ${py}%) · 宽高 ${pw}%×${ph}%`
-      : `Box region: top-left (${px}%, ${py}%) · size ${pw}%×${ph}%`;
+      ? `框选区域${input.coordSpace === "element_box" ? "（相对绑定元素）" : ""}：左上角 (${px}%, ${py}%) · 宽高 ${pw}%×${ph}%`
+      : `Box region${input.coordSpace === "element_box" ? " (relative to element)" : ""}: top-left (${px}%, ${py}%) · size ${pw}%×${ph}%`;
   }
   return zh ? `标注坐标：(${px}%, ${py}%)` : `Marked point: (${px}%, ${py}%)`;
 }
@@ -285,7 +299,7 @@ export function buildTargetedEditPrompt(input: TargetedEditPromptInput): string 
   const isSlide = isSlideExt(ext);
   const hasRegionBox = typeof input.w === "number" && typeof input.h === "number" && input.w > 0.005 && input.h > 0.005;
 
-  if (isVisual || (hasRegionBox && !input.blockId)) {
+  if (isVisual || input.regions?.length || (hasRegionBox && !input.blockId)) {
     const fileRef = input.absPath
       ? zh
         ? `\`${input.relPath}\`（绝对路径：\`${input.absPath}\`）`
@@ -311,7 +325,7 @@ export function buildTargetedEditPrompt(input: TargetedEditPromptInput): string 
       const isSlideEl = input.anchorSelector.startsWith("sld:");
       targetLines.push(
         zh
-          ? `- 唯一绑定${isSlideEl ? "幻灯片元素" : " DOM 元素"}：\`${compact(input.anchorSelector, 220)}\``
+          ? `- 主定位${isSlideEl ? "幻灯片元素" : " DOM 元素"}：\`${compact(input.anchorSelector, 220)}\``
           : `- Bound ${isSlideEl ? "slide element" : "DOM element"}: \`${compact(input.anchorSelector, 220)}\``,
       );
     }
@@ -581,7 +595,7 @@ export function buildTargetedAskPrompt(input: TargetedEditPromptInput): string {
   }
   if (input.anchorSelector?.trim()) {
     const isSlideEl = input.anchorSelector.startsWith("sld:");
-    targetLines.push(`- 唯一绑定${isSlideEl ? "幻灯片元素" : " DOM 元素"}：\`${compact(input.anchorSelector, 220)}\``);
+    targetLines.push(`- 主定位${isSlideEl ? "幻灯片元素" : " DOM 元素"}：\`${compact(input.anchorSelector, 220)}\``);
   }
   if (input.anchorTargets && input.anchorTargets.length > 1) {
     targetLines.push(`- 框内关联元素组：\`${input.anchorTargets.join("`, `")}\``);

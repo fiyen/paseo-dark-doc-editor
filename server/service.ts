@@ -23,7 +23,6 @@ import {
   type UserEditRecord,
   getConvertTargetExt,
   isAiNativeComment,
-  isAnnotationOpen,
   isEditableBlocksExt,
   isEditableOoxmlExt,
   isHtmlExt,
@@ -134,12 +133,13 @@ function mergeNativeCommentResolutions(
 function countPendingAiBadgeComments(
   summary: OoxmlBadgeSummary | null,
   resolutions: Record<string, store.NativeCommentResolution>,
+  sent?: Record<string,string>,
 ): { nativeComments: number; trackedChanges: number } {
   if (!summary) return { nativeComments: 0, trackedChanges: 0 };
   let nativeComments = 0;
   for (const c of summary.nativeComments) {
     const resolved = c.resolved || Boolean(resolutions[c.id]?.resolved);
-    if (!resolved && isAiNativeComment(c.text)) nativeComments += 1;
+    if (!resolved && sent?.[c.id] !== c.text && isAiNativeComment(c.text)) nativeComments += 1;
   }
   return { nativeComments, trackedChanges: summary.trackedChangesCount };
 }
@@ -169,8 +169,8 @@ export async function listWorkspaceDocSummaries(
 
     const documents: DocSummary[] = await mapWithConcurrency(scanned, fastMode ? 8 : 4, async (doc) => {
       const state = await store.readDocState(root, doc.relPath);
-      const openAnnotations = state.annotations.filter(isAnnotationOpen).length;
-      const pendingUserEdits = state.userEdits.filter((e) => !e.acknowledged).length;
+      const openAnnotations = state.annotations.filter(a => a.status === "open").length;
+      const pendingUserEdits = state.userEdits.filter((e) => !e.acknowledged && !e.sentToAgent).length;
 
       const allowDiskRead = !fastMode && Date.now() < deadline;
       const badgeSummary = await getCachedOrInspectBadges(
@@ -183,6 +183,7 @@ export async function listWorkspaceDocSummaries(
       const { nativeComments, trackedChanges } = countPendingAiBadgeComments(
         badgeSummary,
         state.nativeCommentResolutions,
+        state.sentComments,
       );
 
       return {
@@ -258,6 +259,7 @@ export async function loadDocumentDetail(input: {
       state.nativeCommentResolutions,
       initialIds,
     );
+    nativeComments = nativeComments.map(c => ({ ...c, sentToAgent: state.sentComments?.[c.id] === c.text }));
     trackedChanges = parsed.trackedChanges;
   }
 
@@ -356,13 +358,13 @@ export async function getDocumentVersionInfo(
       ).length;
     }
   }
-  const openAnnotations = state.annotations.filter(isAnnotationOpen).length;
+  const openAnnotations = state.annotations.filter(a => a.status === "open").length;
   const sentAnnotations = state.annotations.filter((a) => a.status === "sent").length;
   const annStamp = state.annotations.reduce(
     (mx, a) => Math.max(mx, a.updatedAt ?? 0, a.resolvedAt ?? 0, a.sentAt ?? 0, a.createdAt ?? 0),
     0,
   );
-  const pendingUserEdits = state.userEdits.filter((e) => !e.acknowledged).length;
+  const pendingUserEdits = state.userEdits.filter((e) => !e.acknowledged && !e.sentToAgent).length;
   const conflictStamp = state.lastStaleConflict?.at ?? 0;
   const stateVer = `${state.annotations.length}:${openAnnotations}:${sentAnnotations}:${pendingUserEdits}:${nativeComments}:${conflictStamp}:${annStamp}`;
   const lastAgentPatch =
@@ -482,7 +484,6 @@ export async function prepareAgentFeedback(input: {
   includeTrackedChanges?: boolean;
   includeUserEdits?: boolean;
   extraInstruction?: string;
-  markSent?: boolean;
   locale?: string;
 }) {
   const { absPath, relPath, ext } = await resolveDocPath(input.root, input.relPath);
@@ -502,7 +503,7 @@ export async function prepareAgentFeedback(input: {
 
   const wantedAnnIds = input.annotationIds ? new Set(input.annotationIds) : null;
   const annotations = state.annotations.filter(
-    (a) => isAnnotationOpen(a) && (wantedAnnIds === null || wantedAnnIds.has(a.id)),
+    (a) => a.status === "open" && (wantedAnnIds === null || wantedAnnIds.has(a.id)),
   );
   const wantedNativeIds = input.nativeCommentIds ? new Set(input.nativeCommentIds) : null;
   const chosenNative =
@@ -530,17 +531,13 @@ export async function prepareAgentFeedback(input: {
     locale: input.locale,
   });
 
-  if (input.markSent) {
-    await store.markFeedbackSent(
-      input.root,
-      relPath,
-      annotations.map((a) => a.id),
-      chosenEdits.map((e) => e.id),
-    );
-  }
-
   return {
     prompt,
+    delivery: {
+      notes: annotations.map(a => ({ id: a.id, revision: a.updatedAt ?? a.createdAt })),
+      edits: chosenEdits.map(e => ({ id: e.id, revision: e.at })),
+      comments: chosenNative.map(c => ({ id: c.id, text: c.text })),
+    },
     counts: {
       annotations: annotations.length,
       nativeComments: chosenNative.length,
@@ -563,6 +560,7 @@ export async function prepareTargetedBlockDispatch(input: {
   htmlPageSig?: string;
   coordSpace?: "viewport" | "stage" | "element" | "element_box";
   anchorSelector?: string;
+  regions?: import("../shared/types").Region[];
   anchorTargets?: string[];
   anchorText?: string;
   timingStep?: number;
@@ -598,7 +596,7 @@ export async function prepareTargetedBlockDispatch(input: {
   if (input.blockId && blocks.length > 0) {
     matchedBlock = blocks.find((b) => b.id === input.blockId) ?? null;
   }
-  if (!matchedBlock && blocks.length > 0 && (input.paragraphText || input.selectedText)) {
+  if (!matchedBlock && !input.regions?.length && !input.anchorSelector && blocks.length > 0 && (input.paragraphText || input.selectedText)) {
     const matched = matchTextToBlock(blocks, {
       selectedText: input.selectedText,
       paragraphText: input.paragraphText,
@@ -620,7 +618,15 @@ export async function prepareTargetedBlockDispatch(input: {
   let annotation = null;
   if (shouldRecord) {
     const quoteSource = (input.selectedText?.trim() || paragraphText).slice(0, 900);
-    annotation = await store.addAnnotation(input.root, relPath, {
+    // A manual retry after a transport error reuses the same pending mark.
+    const prior = (await store.readDocState(input.root, relPath)).annotations.find(a =>
+      a.status === "open" && a.targetAgentId === input.targetAgentId && a.body === input.instruction.trim()
+      && a.page === (input.page ?? 1) && a.blockId === resolvedBlockId && a.quote === quoteSource
+      && a.anchorSelector === input.anchorSelector && a.htmlHash === input.htmlHash
+      && a.x === (input.x ?? 0.5) && a.y === (input.y ?? 0.5) && a.w === input.w && a.h === input.h
+      && JSON.stringify(a.regions) === JSON.stringify(input.regions)
+      && JSON.stringify(a.anchorTargets) === JSON.stringify(input.anchorTargets));
+    annotation = prior ?? await store.addAnnotation(input.root, relPath, {
       page: input.page ?? 1,
       x: input.x ?? 0.5,
       y: input.y ?? 0.5,
@@ -630,6 +636,7 @@ export async function prepareTargetedBlockDispatch(input: {
       htmlPageSig: input.htmlPageSig,
       coordSpace: input.coordSpace,
       anchorSelector: input.anchorSelector,
+      regions: input.regions,
       anchorTargets: input.anchorTargets,
       anchorText: input.anchorText,
       timingStep: input.timingStep,
@@ -637,7 +644,7 @@ export async function prepareTargetedBlockDispatch(input: {
       blockId: resolvedBlockId,
       quote: quoteSource,
       body: input.instruction.trim(),
-      status: "sent",
+      status: "open",
       targetAgentId: input.targetAgentId,
       targetAgentTitle: input.targetAgentTitle,
     });
@@ -656,7 +663,9 @@ export async function prepareTargetedBlockDispatch(input: {
     w: input.w ?? null,
     h: input.h ?? null,
     selectorHint: input.selectorHint ?? null,
+    coordSpace: input.coordSpace,
     anchorSelector: input.anchorSelector ?? null,
+    regions: input.regions,
     anchorTargets: input.anchorTargets ?? null,
     anchorText: input.anchorText ?? null,
     htmlHash: input.htmlHash ?? null,

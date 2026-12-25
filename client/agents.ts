@@ -67,21 +67,7 @@ export async function listWorkspaceAgents(
         };
       });
 
-  let scoped = mapEntries(entries).filter((a) => a.isCurrentWorkspace || a.isCurrentAgent);
-
-  // Only if the current workspace has zero sessions yet, show a small recent fallback list (max 15) so the user can still pick one.
-  if (scoped.length === 0) {
-    try {
-      const fb = await paseo.agents.list({
-        filter: { excludeSubagents: true },
-        sort: [{ key: "updated_at", direction: "desc" }],
-        page: { limit: 15 },
-      });
-      scoped = mapEntries(fb.entries);
-    } catch {
-      scoped = mapEntries(entries).slice(0, 15);
-    }
-  }
+  const scoped = mapEntries(entries).filter((a) => a.isCurrentWorkspace);
 
   scoped.sort((a, b) => {
     if (a.isCurrentAgent !== b.isCurrentAgent) return a.isCurrentAgent ? -1 : 1;
@@ -106,13 +92,6 @@ export async function sendMessageToAgent(
   if (media?.attachments && media.attachments.length > 0) {
     mediaOpts.attachments = media.attachments;
   }
-  try {
-    await ref.send(text, { activeTurnBehavior: "queue", ...mediaOpts } as never);
-  } catch {
-    if (Object.keys(mediaOpts).length > 0) {
-      await ref.send(text, mediaOpts as never);
-    } else {
-      await ref.send(text);
-    }
-  }
+  // A timeout can occur after acceptance. Never retry by interrupting an active turn.
+  await ref.send(text, { activeTurnBehavior: "queue", ...mediaOpts } as never);
 }

@@ -198,6 +198,7 @@ export function buildMobilePageFrameHtml(
     commentSingle: tr(norm, "mobile.commentChipSingle"),
     commentMultiTpl: tr(norm, "mobile.commentChipMulti", { count: "__N__" }),
     pageTpl: tr(norm, "block.pageLabel", { page: "__N__" }),
+    retry: tr(norm, "review.retry"),
     loadingPageTpl: tr(norm, "mobile.loadingPage", { page: "__N__" }),
   };
 
@@ -268,6 +269,7 @@ export function buildMobilePageFrameHtml(
     user-select: none;
     -webkit-user-select: none;
   }
+  .loading-mask.failed { color: #1d4ed8; font-weight: 600; cursor: pointer; z-index: 10; padding: 24px; text-align:center; }
   .loading-mask.hidden { display: none; }
   .highlight-layer {
     position: absolute;
@@ -794,6 +796,29 @@ export function buildMobilePageFrameHtml(
     return bestScore > 0 ? bestPage : closestPage;
   }
 
+  function retryPage(entry, reset) {
+    if (state.pageMap[entry.page] !== entry || entry.loaded) return;
+    clearTimeout(entry.retryTimer);
+    entry.retryTimer = 0;
+    if (reset) entry.attempts = 0;
+    entry.exhausted = false;
+    entry.requestedAt = 0;
+    if (Math.abs(entry.page - findDominantPage()) > PREFETCH_RADIUS) return;
+    entry.loadingEl.textContent = L.loadingPageTpl.replace("__N__", String(entry.page));
+    entry.loadingEl.className = "loading-mask";
+    syncVisiblePages(false);
+  }
+  function bindRetry(entry) {
+    entry.loadingEl.addEventListener("click", function(e) {
+      if (!entry.attempts) return;
+      e.stopPropagation();
+      retryPage(entry, true);
+    });
+  }
+  window.addEventListener("online", function(){
+    var entry = state.pageMap[state.currentPage];
+    if (entry && entry.attempts) retryPage(entry, true);
+  });
   function syncVisiblePages(forceEmit) {
     if (state.pages.length === 0) return;
     var active = findDominantPage();
@@ -803,14 +828,14 @@ export function buildMobilePageFrameHtml(
     var now = Date.now();
     var total = state.pages.length;
     var candidates = [active];
-    for (var d = 1; d <= PREFETCH_RADIUS; d++) {
+    for (var d = 1; state.pageMap[active].loaded && d <= PREFETCH_RADIUS; d++) {
       if (active + d <= total) candidates.push(active + d);
       if (active - d >= 1) candidates.push(active - d);
     }
     var needPages = [];
     for (var i = 0; i < candidates.length; i++) {
       var entry = state.pageMap[candidates[i]];
-      if (!entry || entry.loaded) continue;
+      if (!entry || entry.loaded || entry.retryTimer || entry.exhausted) continue;
       if (forceEmit || !entry.requestedAt || now - entry.requestedAt > 2500) {
         entry.requestedAt = now;
         needPages.push(entry.page);
@@ -922,8 +947,9 @@ export function buildMobilePageFrameHtml(
         pinEl: pl,
         boxes: [],
         loaded: false,
-        requestedAt: 0,
+        requestedAt: 0, attempts: 0, retryTimer: 0, exhausted: false,
       };
+      bindRetry(entry);
       renderPageOverlays(entry);
       state.pages.push(entry);
       state.pageMap[entry.page] = entry;
@@ -1513,11 +1539,23 @@ export function buildMobilePageFrameHtml(
         entry.imgEl.src = msg.imageUri;
         entry.loadingEl.className = "loading-mask hidden";
         entry.loaded = true;
+        clearTimeout(entry.retryTimer);
+        entry.retryTimer = entry.attempts = 0;
+        entry.exhausted = false;
+        if (entry.page === state.currentPage) syncVisiblePages(false);
         buildPageTextLayer(entry);
         renderPageHighlights(entry);
       } else if (msg.errorText) {
-        entry.loadingEl.textContent = msg.errorText;
-        entry.loadingEl.className = "loading-mask";
+        if (entry.loaded) return;
+        entry.loadingEl.title = msg.errorText;
+        entry.loadingEl.textContent = L.pageTpl.replace("__N__", String(entry.page)) + " · " + L.retry;
+        entry.loadingEl.className = "loading-mask failed";
+        clearTimeout(entry.retryTimer);
+        entry.attempts++;
+        entry.exhausted = entry.attempts > 3;
+        if (!entry.exhausted) {
+          entry.retryTimer = setTimeout(function() { retryPage(entry, false); }, [800, 2000, 4500][entry.attempts - 1]);
+        }
       }
     } else if (msg.type === "update-overlays") {
       state.pinMode = Boolean(msg.pinMode);
@@ -1615,7 +1653,7 @@ export function buildMobilePageFrameHtml(
       var taX = taRect.left + Math.max(0, Math.min(1, Number(msg.rx) || 0)) * taRect.width;
       var taY = taRect.top + Math.max(0, Math.min(1, Number(msg.ry) || 0)) * taRect.height;
       var taEl = document.elementFromPoint(taX, taY);
-      var pinBtn = taEl && taEl.closest ? taEl.closest(".pin-dot, .comment-chip") : null;
+      var pinBtn = taEl && taEl.closest ? taEl.closest(".pin-dot, .comment-chip, .loading-mask.failed") : null;
       if (pinBtn) {
         pinBtn.click();
       }

@@ -28,6 +28,9 @@ import {
   getWorkspaceSessionRpc,
   listDocumentsRpc,
   prepareFeedbackRpc,
+  confirmDeliveryRpc,
+  captureReviewRpc,
+  restoreReviewRpc,
   saveWorkspaceSessionRpc,
   setNativeCommentsResolvedRpc,
   syncFontsRpc,
@@ -68,6 +71,9 @@ export function useDocEditorApi(
     deleteAnnotation: useRpc(deleteAnnotationRpc),
     editBlockText: useRpc(editBlockTextRpc),
     convertToDocx: useRpc(convertToDocxRpc),
+    captureReview: useRpc(captureReviewRpc),
+    restoreReview: useRpc(restoreReviewRpc),
+    confirmDelivery: useRpc(confirmDeliveryRpc),
     prepareFeedback: useRpc(prepareFeedbackRpc),
     dispatchBlockEdit: useRpc(dispatchBlockEditRpc),
     setNativeCommentsResolved: useRpc(setNativeCommentsResolvedRpc),
@@ -109,6 +115,10 @@ export function useDocEditorApi(
       editBlockText: (relPath, blockId, newText, expectedVersion) =>
         latest.current.calls.editBlockText({ workspaceId, relPath, blockId, newText, expectedVersion }),
       convertToDocx: (relPath) => latest.current.calls.convertToDocx({ workspaceId, relPath }),
+      captureReview: (relPath, expectedVersion) => latest.current.calls.captureReview({workspaceId, relPath, expectedVersion}),
+      restoreReview: (relPath, expectedVersion, snapshotId) =>
+        latest.current.calls.restoreReview({workspaceId, relPath, expectedVersion, snapshotId}).then(() => undefined),
+      confirmDelivery: (relPath, delivery) => latest.current.calls.confirmDelivery({ workspaceId, relPath, delivery }).then(() => undefined),
       prepareFeedback: (relPath, opts) =>
         latest.current.calls.prepareFeedback({ workspaceId, relPath, locale: latest.current.locale, ...opts }),
       dispatchBlockEdit: (relPath, opts) =>
@@ -138,16 +148,7 @@ export function useDocEditorApi(
           latest.current.locale,
         ),
       sendToAgent: async (text, targetAgentId, media) => {
-        let recipient = targetAgentId ?? latest.current.defaultAgentId ?? null;
-        if (!recipient) {
-          const available = await listWorkspaceAgents(
-            latest.current.paseo,
-            workspaceId,
-            null,
-            latest.current.locale,
-          );
-          recipient = available[0]?.id ?? null;
-        }
+        const recipient = targetAgentId;
         if (!recipient) {
           throw new Error(tr(latest.current.locale, "common.noActiveAgentError"));
         }
