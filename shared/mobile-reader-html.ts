@@ -36,7 +36,8 @@ export interface MobilePagePinItem {
   y: number;
   w?: number;
   h?: number;
-  status: "open" | "sent" | "resolved";
+  paragraph?: { x: number; y: number; w: number; h: number };
+  status: "open" | "sent" | "resolved" | "selected";
 }
 
 export interface MobilePageCommentMarker {
@@ -91,12 +92,14 @@ export type MobilePageHostMessage =
       highlightBlockIds?: string[];
       highlightBoxes?: PageBox[];
     }
-  | { type: "scroll-to-page"; page: number }
+  | { type: "scroll-to-page"; page: number; pin?: { x: number; y: number } }
   | { type: "set-zoom"; zoom: number; center?: boolean }
   | { type: "set-pin-mode"; pinMode: boolean }
+  | { type: "set-drawing"; active: boolean }
   | { type: "set-box-mode"; boxMode: boolean }
   | { type: "center-crop-box" }
-  | { type: "resolve-viewport-box"; left: number; top: number; width: number; height: number }
+  | { type: "pick-point"; rx: number; ry: number; requestId: number }
+  | { type: "resolve-viewport-box"; requestId?: number; left: number; top: number; width: number; height: number }
   | { type: "pan-start" }
   | { type: "pan-by"; dx: number; dy: number }
   | { type: "pan-end"; vx: number; vy: number }
@@ -123,8 +126,12 @@ export type MobilePageFrameEvent =
       nx: number;
       ny: number;
     }
+  | { type:"picked-point"; page:number; x:number; y:number; docKey:string; requestId:number }
+  | { type:"empty-box"; docKey:string; requestId:number }
   | {
       type: "box-select";
+      docKey?: string;
+      requestId?: number;
       page: number;
       x: number;
       y: number;
@@ -270,6 +277,19 @@ export function buildMobilePageFrameHtml(
     -webkit-user-select: none;
   }
   .loading-mask.failed { color: #1d4ed8; font-weight: 600; cursor: pointer; z-index: 10; padding: 24px; text-align:center; }
+  .drawing .page-num-pill, .drawing .pin-dot, .drawing .comment-chip,
+  .drawing .pin-box:not(.selected), .drawing #pin-badge, .drawing .highlight-layer {
+    visibility: hidden; pointer-events: none;
+  }
+  .pin-layer .pin-box.selected {
+    border: 0; outline: 1.5px solid #1867dc; outline-offset: 1px;
+    background: transparent; pointer-events: none;
+  }
+  .pin-layer .pin-dot.selected {
+    width: 17px; height: 17px; margin-left: -8px; margin-top: -8px;
+    font-size: 10px; border-width: 1px; border-radius: 5px;
+    background: #1867dc; color: white; pointer-events: none;
+  }
   .loading-mask.hidden { display: none; }
   .highlight-layer {
     position: absolute;
@@ -451,6 +471,16 @@ export function buildMobilePageFrameHtml(
     -webkit-user-select: none;
     z-index: 6;
   }
+  .pin-range {
+    position: absolute;
+    pointer-events: none;
+    width: 5px;
+    border: 2px solid #f59e0b;
+    border-left: 0;
+    border-radius: 0 3px 3px 0;
+  }
+  .pin-range.sent { border-color: #2563eb; }
+  .pin-range.left { transform: scaleX(-1); }
   .pin-dot {
     position: absolute;
     width: 26px;
@@ -679,9 +709,10 @@ export function buildMobilePageFrameHtml(
     entry.pinEl.innerHTML = "";
     var frag = document.createDocumentFragment();
     var pins = entry.pins || [];
+    var height = pins.some(function (p) { return p.status === "selected"; }) ? entry.cardEl.clientHeight : 0;
     for (var i = 0; i < pins.length; i++) {
       var p = pins[i];
-      if (p.w && p.h && p.w > 0.005 && p.h > 0.005) {
+      if (p.w && p.h && (p.status === "selected" || (p.w > 0.005 && p.h > 0.005))) {
         var boxDiv = document.createElement("div");
         boxDiv.className = "pin-box " + (p.status || "open");
         boxDiv.style.left = (p.x * 100) + "%";
@@ -689,6 +720,19 @@ export function buildMobilePageFrameHtml(
         boxDiv.style.width = (p.w * 100) + "%";
         boxDiv.style.height = (p.h * 100) + "%";
         frag.appendChild(boxDiv);
+        // Tiny labels need all their pixels. Their number is still in the list.
+        if (p.status === "selected" && p.h * height < 18) continue;
+      }
+      // Show the paragraph extent in the margin without tinting tracked changes.
+      var r = p.paragraph;
+      if (r && (p.x < r.x || p.x > r.x + r.w)) {
+        var left = p.x < r.x;
+        var range = document.createElement("div");
+        range.className = "pin-range " + p.status + (left ? " left" : "");
+        range.style.left = ((left ? Math.max(p.x, r.x - 0.04) : Math.min(p.x, r.x + r.w + 0.02)) * 100) + "%";
+        range.style.top = (r.y * 100) + "%";
+        range.style.height = (r.h * 100) + "%";
+        frag.appendChild(range);
       }
       var dot = document.createElement("div");
       dot.className = "pin-dot " + (p.status || "open");
@@ -858,10 +902,18 @@ export function buildMobilePageFrameHtml(
     }
   }
 
-  function scrollToPage(pageNum) {
+  function scrollToPage(pageNum, pin) {
     var entry = state.pageMap[pageNum];
     if (!entry) return;
     var targetTop = Math.max(0, entry.cardEl.offsetTop - 4);
+    if (pin) {
+      var card = entry.cardEl;
+      targetTop += Math.max(0, Math.min(card.offsetHeight - scroller.clientHeight + 4,
+        card.offsetHeight * pin.y - scroller.clientHeight * 0.35));
+      if (card.offsetWidth > scroller.clientWidth) {
+        scroller.scrollLeft = card.offsetLeft + card.offsetWidth * pin.x - scroller.clientWidth / 2;
+      }
+    }
     scroller.scrollTop = targetTop;
     state.currentPage = entry.page;
     for (var d = -PREFETCH_RADIUS; d <= PREFETCH_RADIUS; d++) {
@@ -1262,6 +1314,7 @@ export function buildMobilePageFrameHtml(
     };
   }
 
+
   function resolveViewportBox(msg) {
     if (state.pages.length === 0) return;
     var sRect = scroller.getBoundingClientRect();
@@ -1294,13 +1347,13 @@ export function buildMobilePageFrameHtml(
         }
       }
     }
-    if (!bestEntry) return;
-    var rect = bestOverlap ? bestOverlap.cr : bestEntry.cardEl.getBoundingClientRect();
+    if (!bestEntry || !bestOverlap) { post({type:"empty-box", docKey:state.docKey, requestId:msg.requestId}); return; }
+    var rect = bestOverlap.cr;
     if (!(rect.width > 10) || !(rect.height > 10)) return;
-    var bx = bestOverlap ? clamp01((bestOverlap.ix1 - rect.left) / rect.width) : 0.1;
-    var by = bestOverlap ? clamp01((bestOverlap.iy1 - rect.top) / rect.height) : 0.1;
-    var bw = bestOverlap ? Math.max(0.02, clamp01((bestOverlap.ix2 - bestOverlap.ix1) / rect.width)) : 0.8;
-    var bh = bestOverlap ? Math.max(0.02, clamp01((bestOverlap.iy2 - bestOverlap.iy1) / rect.height)) : 0.4;
+    var bx = clamp01((bestOverlap.ix1 - rect.left) / rect.width);
+    var by = clamp01((bestOverlap.iy1 - rect.top) / rect.height);
+    var bw = clamp01((bestOverlap.ix2 - bestOverlap.ix1) / rect.width);
+    var bh = clamp01((bestOverlap.iy2 - bestOverlap.iy1) / rect.height);
 
     var texts = [];
     var blockIds = [];
@@ -1321,6 +1374,7 @@ export function buildMobilePageFrameHtml(
     }
     post({
       type: "box-select",
+      docKey: state.docKey, requestId:msg.requestId,
       page: bestEntry.page,
       x: bx,
       y: by,
@@ -1582,7 +1636,7 @@ export function buildMobilePageFrameHtml(
         renderAllHighlights();
       }
     } else if (msg.type === "scroll-to-page") {
-      scrollToPage(Number(msg.page || 1));
+      scrollToPage(Number(msg.page || 1), msg.pin);
     } else if (msg.type === "set-zoom") {
       if (typeof msg.zoom === "number" && isFinite(msg.zoom)) {
         state.zoom = msg.zoom;
@@ -1594,6 +1648,8 @@ export function buildMobilePageFrameHtml(
     } else if (msg.type === "set-pin-mode") {
       state.pinMode = Boolean(msg.pinMode);
       syncModeBadges();
+    } else if (msg.type === "set-drawing") {
+      document.body.classList.toggle("drawing", Boolean(msg.active));
     } else if (msg.type === "set-box-mode") {
       state.boxMode = Boolean(msg.boxMode);
       syncModeBadges();
@@ -1602,6 +1658,12 @@ export function buildMobilePageFrameHtml(
       state.boxMode = true;
       syncModeBadges();
       placeCropBoxInViewport();
+    } else if (msg.type === "pick-point") {
+      var bounds = scroller.getBoundingClientRect();
+      var point = findAnchorUnderPoint(bounds.left + msg.rx*bounds.width,bounds.top + msg.ry*bounds.height);
+      if (point && point.normX >= 0 && point.normY >= 0 && point.normX <= 1 && point.normY <= 1) {
+        post({type:"picked-point",docKey:state.docKey,requestId:msg.requestId,page:point.page,x:point.normX,y:point.normY});
+      } else post({type:"empty-box",docKey:state.docKey,requestId:msg.requestId});
     } else if (msg.type === "resolve-viewport-box") {
       resolveViewportBox(msg);
     } else if (msg.type === "pan-start") {

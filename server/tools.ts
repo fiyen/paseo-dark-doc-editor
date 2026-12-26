@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { isAnnotationOpen, isEditableBlocksExt, isEditableOoxmlExt } from "../shared/types";
+import { isWordParagraphPin } from "../shared/word-pins";
 import { parseOoxmlBuffer } from "./ooxml";
 import { editDocumentBlocks, listWorkspaceDocSummaries } from "./service";
 import * as store from "./store";
@@ -67,8 +68,9 @@ export function createDocEditorTools(): AgentToolDefinition[] {
         const lines: string[] = [`Document: ${cleanRel}`];
         lines.push(`\nPin annotations (${annotations.length}):`);
         for (const a of annotations) {
+          const location = isWordParagraphPin(ext, a) ? "paragraph" : `page ${a.page}`;
           lines.push(
-            `  #${a.number} [${a.status}] page ${a.page}${a.blockId ? ` (${a.blockId})` : ""}: ${a.body}` +
+            `  #${a.number} [${a.status}] ${location}${a.blockId ? ` (${a.blockId})` : ""}: ${a.body}` +
               (a.quote ? `\n    quote: "${a.quote.slice(0, 160)}"` : ""),
           );
         }
@@ -92,7 +94,8 @@ export function createDocEditorTools(): AgentToolDefinition[] {
 
         return ok(lines.join("\n"), {
           relPath: cleanRel,
-          annotations,
+          annotations: annotations.map(a => isWordParagraphPin(ext, a)
+            ? { ...a, page: null, x: null, y: null } : a),
           nativeComments,
           trackedChanges,
           userEdits,

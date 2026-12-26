@@ -1,34 +1,22 @@
-# Dark Doc Editor for Paseo (`paseo-dark-doc-editor`)
+# Dark Doc Editor 2.0 for Paseo
 
-> Dual-mode Word and WPS document editor (ONLYOFFICE WYSIWYG + zero-Docker Canvas lossless review) with native Paseo `AgentChat` collaboration and five built-in lossless `.docx` agent tools.
-> License: PolyForm-Noncommercial-1.0.0 (Noncommercial / Personal Use Only) | Authors: fiyen & Gemini Neon | Min Paseo: >=0.21.6
+Review Word, WPS, presentations, HTML and images beside a Paseo conversation. The registry ID is `fiyen/dark-doc-editor`. The manifest ID is `dark-doc-editor`. Check the installed source and actual runtime ID with `paseo plugin ls` before updating.
 
-## Quick Install (Paseo CLI)
+## Documentation
 
-```bash
-paseo plugin install git:fiyen/paseo-dark-doc-editor --ref main
-```
+- [Installation guide](INSTALL_FOR_AI.md) covers managed installations, local development, host dependencies and verification.
+- [README](README.md) explains file support, data flows, privacy and setup.
+- [English guide](GUIDE.md) and [中文指南](GUIDE.zh-CN.md) cover selection, mobile gestures, dispatch, notes and recovery.
+- [Release notes](CHANGELOG.md) summarize changes from the original Word and WPS release.
+- [English listing](OVERVIEW.md) and [简体中文介绍](OVERVIEW.zh-CN.md) describe current capabilities.
+- [License](LICENSE) and [Notice](NOTICE) set out noncommercial use and attribution.
 
-## AI-Readable Documentation
+## Runtime and behavior
 
-- [AI Installation & Operations Playbook](INSTALL_FOR_AI.md): Deterministic step-by-step guide for AI coding agents (pre-flight checks, safety/permission gates, GitHub & local install, Canvas LibreOffice/Poppler setup, optional ONLYOFFICE Docker + font sync, verification, and troubleshooting matrix).
-- [Human README (EN / 中文)](README.md): Project overview, features, architecture, configuration, and development guide.
-- [Plugin Overview (English)](OVERVIEW.md): Factual Paseo Registry overview covering behavior, setup, capabilities, and data handling.
-- [Plugin Overview (简体中文)](OVERVIEW.zh-CN.md): Simplified Chinese Paseo Registry overview.
-- [License](LICENSE): PolyForm Noncommercial License 1.0.0 (personal & noncommercial use allowed; commercial use prohibited).
-- [Notice](NOTICE): `Required Notice: Copyright (c) 2026 fiyen and Gemini Neon (https://github.com/fiyen/paseo-dark-doc-editor)`.
-
-## Key Source & Configuration Files
-
-- [paseo-plugin.json](paseo-plugin.json): Paseo plugin manifest (`id: "dark-doc-editor"`, build step, Paseo `>=0.21.6`).
-- [package.json](package.json): Package metadata, runtime dependency (`jszip`), typecheck & test scripts.
-- [shared/settings.ts](shared/settings.ts): Host-scoped plugin settings schema and defaults (`uiLanguage`, `onlyofficeUrl`, `onlyofficeUserName`, `preferredMode`, `autoBackup`, `renderDpi`, `darkPaper`).
-- [index.server.ts](index.server.ts): Daemon entry point — local HTTP bridge (preferred port `18791`), RPC handlers, font watcher, and `agent.open.before` hook injecting agent tools and fast-edit/Q&A rules.
-- [index.client.tsx](index.client.tsx): Client entry point — Document Home/Editor screens, sidebar entry, agent panel, `.docx/.doc/.wps/.rtf/.odt` file panel, `/docedit` slash command, Command Center items, composer pill, and settings screen.
-- [server/tools.ts](server/tools.ts): Five agent tools (`doc_editor_list`, `doc_editor_read_feedback`, `doc_editor_read_structure`, `doc_editor_patch_paragraphs`, `doc_editor_resolve_notes`).
-- [server/ooxml.ts](server/ooxml.ts): Lossless `.docx` OOXML parser and paragraph/table-cell patcher preserving styles, borders, images, comments, tracked changes, and OMML math.
-- [server/bridge.ts](server/bridge.ts): Local HTTP bridge, ONLYOFFICE session proxy, stale-callback overwrite protection, and embedded ONLYOFFICE helper plugin.
-- [shared/bridge-probe.ts](shared/bridge-probe.ts): First-wins multi-host bridge origin prober with preferred-host head-start and immediate abort.
-- [scripts/start-onlyoffice.sh](scripts/start-onlyoffice.sh): Optional Linux helper to launch ONLYOFFICE Document Server Community Edition in Docker with private-IP access and local font mounting.
-- [scripts/sync-onlyoffice-fonts.sh](scripts/sync-onlyoffice-fonts.sh): Optional Linux helper to sync host/WPS/uploaded fonts into ONLYOFFICE and rebuild font indexes.
-- [scripts/enable-auto-font-sync.sh](scripts/enable-auto-font-sync.sh): Optional opt-in Linux helper to install a scoped root helper for passwordless font sync.
+- [Manifest](paseo-plugin.json) requires Paseo 0.21.6 or newer. [Package](package.json) and [lock](package-lock.json) declare jszip, html2canvas and sharp. Optional host tools include LibreOffice, Poppler, Chrome or Chromium and ONLYOFFICE.
+- [Client](index.client.tsx) contributes sidebar, command, agent and file panels, settings and `/docedit`. [Server](index.server.ts) attaches document tools and edit/question instructions to interactive agents.
+- [Tools](server/tools.ts) support discovery, reading feedback, inspecting structure, patching text blocks and resolving notes. Text-block writes support DOCX, PPTX and HTML/HTM. Use a current block ID and review the version before writing.
+- [Prompt generation](shared/prompts.ts) separates questions, revisions and batch feedback. Ask mode requests read-only answers. A saved plugin note and a native document comment are separate records.
+- [Visual delivery](client/visual-delivery.ts) associates captures with numbered selections. Check for missing previews. Never treat a placeholder coordinate as a verified page.
+- [Settings](shared/settings.ts) are host scoped. [Bridge](server/bridge.ts) serves document sessions. Restrict network access and keep all secrets and session URLs out of reports.
+- [Review snapshots](server/review-snapshot.ts) are temporary. Restoration replaces the entire file after backing up the current version.

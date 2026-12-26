@@ -181,6 +181,19 @@ function parseBboxXml(xml: string, blocks: readonly DocBlock[]): Array<{ width: 
   return pages;
 }
 
+/** Read only a previously rendered revision. Selection sends never start a document conversion. */
+export async function cachedSelectionPages(absPath: string, version: string, dpi: number): Promise<RenderedPageMeta[]> {
+  const dir = path.join(CACHE_BASE, renderKey(absPath, version, dpi));
+  const meta = JSON.parse(await readFile(path.join(dir, "meta.json"), "utf8")) as RenderedCacheResult;
+  return meta.pages.filter(p => path.dirname(path.resolve(p.pngPath)) === dir && p.pngPath.endsWith(".png"));
+}
+
+function renderKey(absPath: string, version: string, dpi: number): string {
+  return createHash("sha1")
+    .update(`${RENDER_CACHE_SCHEMA}|${absPath}|${version}|${dpi}`)
+    .digest("hex").slice(0, 20);
+}
+
 export async function renderDocumentPages(
   absPath: string,
   version: string,
@@ -205,10 +218,7 @@ export async function renderDocumentPages(
     };
   }
 
-  const key = createHash("sha1")
-    .update(`${RENDER_CACHE_SCHEMA}|${absPath}|${version}|${dpi}`)
-    .digest("hex")
-    .slice(0, 20);
+  const key = renderKey(absPath, version, dpi);
   const existing = inflight.get(key);
   if (existing) return existing;
 
@@ -261,9 +271,10 @@ async function doRender(
           [
             "--headless=new",
             "--disable-gpu",
-            "--no-sandbox",
             "--disable-dev-shm-usage",
-            "--allow-file-access-from-files",
+            // Keep Chrome's sandbox and local file access policy enabled.
+            "--no-first-run",
+            "--disable-background-networking",
             "--window-size=1400,900",
             "--virtual-time-budget=3000",
             "--no-pdf-header-footer",

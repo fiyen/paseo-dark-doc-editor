@@ -1,7 +1,7 @@
 {
   "name": "paseo-dark-doc-editor",
-  "version": "1.0.0",
-  "description": "Dual-mode Word and WPS document editor for Paseo (ONLYOFFICE WYSIWYG + Canvas lossless review) with native AgentChat collaboration.",
+  "version": "2.0.0",
+  "description": "Review Word, WPS, PowerPoint, HTML and images in Paseo, then send selected text or regions to an agent for questions or edits.",
   "license": "PolyForm-Noncommercial-1.0.0",
   "author": "fiyen & Gemini Neon",
   "contributors": [
@@ -30,7 +30,11 @@
     "onlyoffice",
     "document-editor",
     "annotations",
-    "ai-agent"
+    "ai-agent",
+    "powerpoint",
+    "pptx",
+    "html",
+    "image-review"
   ],
   "type": "module",
   "files": [
@@ -38,6 +42,9 @@
     "LICENSE",
     "NOTICE",
     "README.md",
+    "GUIDE.md",
+    "GUIDE.zh-CN.md",
+    "CHANGELOG.md",
     "INSTALL_FOR_AI.md",
     "llms.txt",
     "OVERVIEW.md",
@@ -57,7 +64,9 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "jszip": "^3.10.1"
+    "html2canvas": "1.4.1",
+    "jszip": "^3.10.1",
+    "sharp": "0.34.5"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.21.6",

@@ -4,6 +4,8 @@
 schema: ai-install-guide/v1
 plugin_id: dark-doc-editor
 package_name: paseo-dark-doc-editor
+release: v2.0.0
+registry_id: fiyen/dark-doc-editor
 repository: https://github.com/fiyen/paseo-dark-doc-editor
 license: PolyForm-Noncommercial-1.0.0
 authors:
@@ -14,6 +16,8 @@ default_bridge_port: 18791
 default_onlyoffice_url: "http://127.0.0.1:8088"
 runtime_dependencies:
   - jszip
+  - sharp
+  - html2canvas
 optional_host_tools:
   canvas_mode:
     - soffice (LibreOffice)
@@ -80,22 +84,22 @@ Verify the JSON output includes `"pluginsEnabled"` in `appliedPaths`.
 
 ## Step 3 — Install Dark Doc Editor
 
-Choose **Option A** for normal installation or **Option B** if the user wants to customize plugin source code locally.
+Run `paseo plugin ls` first. For an existing installation, preserve its source and see Step 8. For a new registry installation, use `paseo plugin add fiyen/dark-doc-editor` to receive the latest approved commit. Registry review can lag behind Git releases. For a new installation of exactly 2.0.0, use Option A. For source development, use Option B. Only use one source per runtime ID.
 
-### Option A — Managed Install Directly from GitHub (Recommended)
+### Option A — Install a specific Git release
 
 ```bash
-paseo plugin install git:fiyen/paseo-dark-doc-editor --ref main
+paseo plugin install git:fiyen/paseo-dark-doc-editor --ref v2.0.0
 ```
 
 Alternative HTTPS URL form (equivalent):
 
 ```bash
-paseo plugin install https://github.com/fiyen/paseo-dark-doc-editor.git --ref main
+paseo plugin install https://github.com/fiyen/paseo-dark-doc-editor.git --ref v2.0.0
 ```
 
 Notes:
-- `paseo-plugin.json` includes `"build": [["npm", "ci", "--omit=dev", "--ignore-scripts"]]`, so Paseo automatically installs the `jszip` runtime dependency from the committed `package-lock.json`.
+- `paseo-plugin.json` includes `"build": [["npm", "ci", "--omit=dev", "--ignore-scripts"]]`, so Paseo automatically installs the `jszip`, `sharp` and `html2canvas` runtime dependencies from the committed `package-lock.json`.
 - To target a remote daemon, prepend `--host <url>` before `plugin install`.
 
 ### Option B — Local Clone (For Development / Custom Builds)
@@ -128,7 +132,9 @@ If `STATUS` is `failed`, inspect `paseo plugin logs dark-doc-editor`, fix the re
 
 ---
 
-## Step 5 — Optional: Install Canvas Mode Dependencies (Zero-Docker)
+## Step 5 — Optional rendering tools
+
+Images open directly. For paginated HTML, check for Google Chrome or Chromium and Poppler. For Office pages, check for LibreOffice and Poppler. Open trusted HTML only.
 
 Skip this step if `soffice`, `pdftoppm`, and `pdftotext` were already found in Step 1. Ask the user before installing OS packages:
 
@@ -205,7 +211,7 @@ Inform the user they can open **Settings > Plugins > Dark Doc Editor** in Paseo 
 Usage entry points inside Paseo:
 - Sidebar header item: **文档编辑** (Document Home)
 - Agent panel: **Doc Editor** (or slash command `/docedit [path/to/file.docx]`)
-- Clicking any `.docx`, `.doc`, `.wps`, `.rtf`, or `.odt` file in the workspace explorer
+- Opening a supported Word, WPS, PowerPoint, HTML or image file from the explorer. See [the user guide](GUIDE.md) and [中文指南](GUIDE.zh-CN.md) for a selection walkthrough.
 
 ---
 
@@ -223,7 +229,7 @@ Usage entry points inside Paseo:
 ### Update, Reload, and Uninstall
 
 ```bash
-# Update a managed Git installation
+# Update a managed installation after checking the source and runtime ID
 paseo plugin update dark-doc-editor
 
 # Reload after local source edits

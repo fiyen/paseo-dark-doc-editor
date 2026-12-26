@@ -4,6 +4,7 @@ import {
   annotationSchema,
   deliverySchema,
   regionsSchema,
+  visualBundleSchema,
   annotationStatusSchema,
   docSummarySchema,
   documentDetailSchema,
@@ -201,6 +202,7 @@ export const confirmDeliveryRpc = defineRpc({
 export const prepareFeedbackRpc = defineRpc({
   name: "doc_editor.prepare_feedback",
   input: docInput.extend({
+    expectedVersion: z.string().optional(),
     annotationIds: z.array(z.string()).optional(),
     nativeCommentIds: z.array(z.string()).optional(),
     userEditIds: z.array(z.string()).optional(),
@@ -213,6 +215,7 @@ export const prepareFeedbackRpc = defineRpc({
   }),
   output: z.object({
     prompt: z.string(),
+    visuals: visualBundleSchema.optional(),
     delivery: deliverySchema,
     counts: z.object({
       annotations: z.number().int(),
@@ -226,6 +229,7 @@ export const prepareFeedbackRpc = defineRpc({
 export const dispatchBlockEditRpc = defineRpc({
   name: "doc_editor.dispatch_block_edit",
   input: docInput.extend({
+    expectedVersion: z.string().optional(),
     blockId: z.string().nullable(),
     page: z.number().int().min(1).optional(),
     x: z.number().min(0).max(1).optional(),
@@ -255,6 +259,7 @@ export const dispatchBlockEditRpc = defineRpc({
   }),
   output: z.object({
     prompt: z.string(),
+    visuals: visualBundleSchema.optional(),
     resolvedBlockId: z.string().nullable(),
     annotation: annotationSchema.nullable(),
   }),

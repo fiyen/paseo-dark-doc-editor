@@ -1,3 +1,6 @@
+import { describeRegions } from "../shared/prompts";
+import { SelectionImages, liveCapture } from "./visual-delivery";
+import type { VisualBundle } from "../shared/types";
 import { Linking, Platform } from "react-native";
 import type {
   Annotation,
@@ -22,9 +25,12 @@ import {
   buildBlockPageIndex,
   extractSearchSnippets,
   filterLocateBlocks,
+  formatBlockKindLabel,
   formatBlockShortTag,
   matchTextToBlock,
+  wordLocateTarget,
 } from "../shared/block-locate";
+import { previewAnnotations, type PreviewAnnotation } from "../shared/word-pins";
 import {
   type DocCategoryFilter,
   docPendingCount,
@@ -47,6 +53,7 @@ import {
   type UiLocale,
 } from "../shared/i18n";
 import {
+  annotationParts,
   noteDelivery,
   isAiNativeComment,
   isAnnotationOpen,
@@ -55,6 +62,7 @@ import {
   isOfficeExt,
   isSlideExt,
   isVisualMediaExt,
+  isWordExt,
   matchRegionToNativeElements,
   projectAnnotationOnPage,
   resolveAnnotationPage,
@@ -404,6 +412,7 @@ export interface DocEditorApi {
   prepareFeedback(
     relPath: string,
     opts: {
+      expectedVersion?: string;
       annotationIds?: string[];
       nativeCommentIds?: string[];
       userEditIds?: string[];
@@ -415,12 +424,14 @@ export interface DocEditorApi {
     },
   ): Promise<{
     prompt: string;
+    visuals?: VisualBundle;
     delivery: Delivery;
     counts: { annotations: number; nativeComments: number; trackedChanges: number; userEdits: number };
   }>;
   dispatchBlockEdit?(
     relPath: string,
     opts: {
+      expectedVersion?: string;
       blockId: string | null;
       page?: number;
       x?: number;
@@ -449,6 +460,7 @@ export interface DocEditorApi {
     },
   ): Promise<{
     prompt: string;
+    visuals?: VisualBundle;
     resolvedBlockId: string | null;
     annotation: Annotation | null;
   }>;
@@ -1358,13 +1370,19 @@ const EDITOR_CSS = `
   cursor: pointer;
 }
 .dde-toast-link:hover { filter: brightness(1.1); }
-.dde-drag-rect {
+.dde-root .dde-drag-rect {
   position: absolute;
-  border: 1.5px dashed rgba(37, 99, 235, 0.82);
-  background: rgba(59, 130, 246, 0.08);
+  border: 2px solid #1677ff;
+  background: rgba(37, 125, 255, 0.14);
+  box-shadow: 0 0 0 1px #fffe, inset 0 0 0 1px #ffffffb3;
+  transition: none;
   border-radius: 3px;
   pointer-events: none;
   z-index: 9;
+}
+.dde-root .dde-drag-rect.dde-hover {
+  border-style: dashed;
+  background: transparent;
 }
 .dde-pending-rect {
   position: absolute;
@@ -1902,7 +1920,7 @@ const EDITOR_CSS = `
 .dde-root.reading .dde-statusbar{display:none}
 .dde-root.reading .dde-side:not(.collapsed){position:absolute;inset:0 0 0 auto;z-index:18}
 .dde-root.reading:has(.dde-side:not(.collapsed)) .dde-toolbar{left:10px;right:auto}
-.dde-root .dde-active-sel-rect.region,.dde-root .dde-drag-rect,.dde-root .dde-box-drag,.dde-root .dde-pending-rect,.dde-root .dde-ann-rect {background:transparent;box-shadow:0 0 0 1px #fff9}
+.dde-root .dde-active-sel-rect.region,.dde-root .dde-pending-rect,.dde-root .dde-ann-rect {background:transparent;box-shadow:0 0 0 1px #fff9}
 .dde-root .dde-active-sel-rect.region{border:2px solid #2381ff}
 .dde-root .dde-active-sel-rect.adjustable {pointer-events:auto;cursor:move}
 .dde-handle {position:absolute;width:15px;height:15px;display:grid;place-items:center;transform:translate(-50%,-50%);pointer-events:auto}
@@ -2176,7 +2194,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   let ooPendingDiskFlush = false;
   let lastSeenConflictAt = 0;
   let pendingOoAutoRestore: { blockId: string | null; snippets: string[] } | null = null;
-  let ooAutoRestoreSilent = false;
+  let ooLocateSeq = 0;
+  let pendingOoLocate: { id: string; blockId: string | null; fromNote: boolean; silent: boolean } | null = null;
   let readPosSaveTimer: number | null = null;
   let suppressScrollSaveUntil = 0;
   let pendingInPlacePatch: {
@@ -2190,7 +2209,6 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   let lastCursorParagraphText = "";
   let blockPageMap = new Map<string, BlockLocationInfo>();
   let locatedBlockId: string | null = null;
-  let pendingLocateFallbackBlockId: string | null = null;
   let clickTimer: number | null = null;
   let lastTextDragAt = 0;
   let lastBoxDragAt = 0;
@@ -2217,6 +2235,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   let boxSelectMode = false;
   let iframeBoxOverlayEl: MinimalElement | null = null;
   let iframeBoxRectEl: MinimalElement | null = null;
+  const visualCache = new SelectionImages();
   let liveHtmlHash = "";
   let liveHtmlScrollRatio = 0;
   let pendingLiveHtmlRestore: { relPath: string; hash?: string; scrollRatio?: number } | null = null;
@@ -2377,7 +2396,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     }
     const snippets: string[] = [];
     const seen = new Set<string>();
-    for (const src of [primaryText, neighborText]) {
+    for (const src of [primaryText, block?.reviewText, neighborText]) {
       if (!src) continue;
       for (const s of extractSearchSnippets(src)) {
         if (!seen.has(s)) {
@@ -3419,6 +3438,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     choiceOpen = false;
     const hadAny = Boolean(selectedTarget || (opts?.clearLocated && locatedBlockId));
     selectedTarget = null;
+    syncSlideMarks();
     if (opts?.clearLocated) locatedBlockId = null;
     closeSelPill();
     if (iframeBoxRectEl) {
@@ -3762,7 +3782,24 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     scheduleCanvasTextLayout();
   }
 
+  // Canvas paints all visible page layers from the same projection as the note list.
+  let previewCache: { doc: DocumentDetail; source: Annotation[]; notes: PreviewAnnotation[] } | undefined;
+  function previewNotes(): PreviewAnnotation[] {
+    if (!detail) return [];
+    if (detail !== previewCache?.doc || detail.annotations !== previewCache.source) {
+      previewCache = { doc: detail, source: detail.annotations, notes: previewAnnotations(detail) };
+    }
+    return previewCache.notes;
+  }
+
+  function canvasLocation(blockId: string) {
+    const note = highlightedAnnId && previewNotes().find(a => a.id === highlightedAnnId);
+    if (note && note.blockId === blockId && note.paragraphLocation !== undefined) return note.paragraphLocation;
+    return blockPageMap.get(blockId);
+  }
+
   function rebuildBlockPageMap(): void {
+    previewCache = undefined;
     blockPageMap = buildBlockPageIndex(detail?.pages ?? []);
   }
 
@@ -3809,7 +3846,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   }
 
   function locateBlockOnCanvas(blockId: string): boolean {
-    const loc = blockPageMap.get(blockId);
+    const loc = canvasLocation(blockId);
     if (!loc) return false;
     locatedBlockId = blockId;
     for (const pageNum of pageNodes.keys()) {
@@ -3826,18 +3863,26 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
 
   function locateBlock(
     blockId: string | null,
-    opts?: { fallbackQuote?: string; fallbackPage?: number; switchCanvasIfNeeded?: boolean },
+    opts?: { fallbackQuote?: string; fallbackPage?: number; switchCanvasIfNeeded?: boolean; fromNote?: boolean },
   ): void {
     locatedBlockId = blockId;
     const block = blockId ? detail?.blocks.find((b) => b.id === blockId) ?? null : null;
-    const loc = blockId ? blockPageMap.get(blockId) ?? null : null;
+    const loc = blockId ? canvasLocation(blockId) ?? null : null;
 
     if (mode === "onlyoffice") {
-      const searchSource = block?.text || opts?.fallbackQuote || "";
-      const snippets = extractSearchSnippets(searchSource);
-      if (ooPluginReady && snippets.length > 0 && sendCommandToOnlyOffice({ type: "locate-text", blockId, snippets })) {
-        pendingLocateFallbackBlockId = blockId;
+      const paragraph = detail && isWordExt(detail.ext)
+        ? wordLocateTarget(detail.blocks, blockId, opts?.fallbackQuote) : undefined;
+      const snippets = paragraph?.snippets ?? extractSearchSnippets(block?.text || opts?.fallbackQuote || "");
+      const id = String(++ooLocateSeq);
+      pendingOoLocate = null;
+      if (ooPluginReady && (snippets.length || paragraph?.texts.length) &&
+          sendCommandToOnlyOffice({ type: "locate-text", requestId: id, blockId, paragraph, snippets })) {
+        pendingOoLocate = { id, blockId, fromNote: !!opts?.fromNote, silent: false };
         renderSide();
+        return;
+      }
+      if (paragraph && !detail?.pages.length) {
+        showToast(ooPluginReady ? t("web.ooLocateNoMatch") : t("web.ooLocateLoading"), 3200);
         return;
       }
       if (opts?.switchCanvasIfNeeded && (loc || opts?.fallbackPage)) {
@@ -4085,7 +4130,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       options.onDirtyChange?.(false);
     }
 
-    const loc = input.blockId ? blockPageMap.get(input.blockId) ?? null : null;
+    // An editor paragraph has no PDF coordinates, even after a prior Canvas visit.
+    const loc = input.blockId && !(mode === "onlyoffice" && isWordExt(detail.ext))
+      ? blockPageMap.get(input.blockId) ?? null : null;
     const page = input.page ?? loc?.page ?? 1;
     const x = input.x ?? loc?.centerX ?? 0.5;
     const y = input.y ?? loc?.centerY ?? 0.5;
@@ -4093,12 +4140,14 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     const h = input.h ?? loc?.rect.h;
 
     let promptToSend = "";
+    let visuals: VisualBundle | undefined;
     let createdAnn: Annotation | null = null;
     let resolvedBlockId = input.blockId;
 
     const baseline = isAsk ? null : await prepareReview(page);
     if (options.api.dispatchBlockEdit) {
       const res = await options.api.dispatchBlockEdit(selectedRelPath, {
+        expectedVersion: detail.version,
         blockId: input.blockId,
         page,
         x,
@@ -4126,6 +4175,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         intent,
       });
       promptToSend = res.prompt;
+      visuals = res.visuals;
       createdAnn = res.annotation;
       resolvedBlockId = res.resolvedBlockId;
     } else if (isAsk) {
@@ -4164,7 +4214,10 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         .join("\n\n");
     }
 
-    await options.api.sendToAgent(promptToSend, input.targetAgentId, input.media);
+    const outgoing = await visualCache.outgoing(promptToSend, visuals, currentLocale, input.media);
+    if (visuals && detail?.version !== visuals.version) throw new Error(t("review.changedSelection"));
+    await options.api.sendToAgent(outgoing.prompt, input.targetAgentId, outgoing.media);
+    if (outgoing.incomplete) showToast(t("review.visualMissing"));
     if (baseline) review = baseline;
     if (createdAnn) {
       await acknowledge(selectedRelPath, noteDelivery(createdAnn));
@@ -4250,7 +4303,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     if (input.focusInput && !input.rects?.some(r => r.kind === "region")) parkSelection();
 
     let block = input.block ?? (input.blockId ? detail.blocks.find((b) => b.id === input.blockId) ?? null : null);
-    if (!block && !input.rects?.some(r => r.kind === "region") && (input.paragraphText || input.selectedText)) {
+    if (!block && !input.regions?.length && !input.rects?.some(r => r.kind === "region") && (input.paragraphText || input.selectedText)) {
       const matched = matchTextToBlock(detail.blocks, {
         selectedText: input.selectedText,
         paragraphText: input.paragraphText,
@@ -4261,7 +4314,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     }
 
     const blockId = block?.id ?? input.blockId ?? null;
-    const loc = blockId ? blockPageMap.get(blockId) ?? null : null;
+    const loc = blockId && !(mode === "onlyoffice" && isWordExt(detail.ext))
+      ? blockPageMap.get(blockId) ?? null : null;
     const page = input.page ?? loc?.page ?? null;
     const paragraphText = (block?.text || input.paragraphText || input.selectedText || "").trim();
     const selectedText = (input.selectedText ?? "").trim();
@@ -4332,6 +4386,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       for (const pageNum of pageNodes.keys()) renderPinsForPage(pageNum);
     }
 
+    syncSlideMarks();
     if (input.prefillInstruction !== undefined) {
       extraInstruction = input.prefillInstruction;
       footerTextarea.value = extraInstruction;
@@ -4362,6 +4417,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     node.style.height = r.h * 100 + "%";
   }
   function regionBoxes(rect: Region) {
+    if (mode === "onlyoffice" && detail && isSlideExt(detail.ext)) {
+      return detail.slideBoxes?.[rect.page] ?? detail.pages.find(p => p.page === rect.page)?.boxes ?? [];
+    }
     return detail?.pages.find(p => p.page === rect.page)?.boxes ?? [];
   }
   function matchesRegion(r: Region, b: PageBox) {
@@ -4383,15 +4441,25 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     return lines.join(" · ");
   }
   function selectedRegions(): Region[] {
-    if (mode !== "canvas") return [];
+    if (mode !== "canvas") return detail && isSlideExt(detail.ext) ? selectedTarget?.regions ?? [] : [];
     return (selectedTarget?.rects ?? []).filter(r => r.kind === "region");
   }
-  function selectRegions(source: Region[], focusInput: boolean, exact = false) {
+  function selectRegions(source: Region[], focusInput: boolean, exact = false, nativeText = "") {
     if (!detail || !source.length || sending || loading || source.some(r => !(r.w > 0 && r.h > 0))) return;
     const regions = source.map(r => {
       const match = matchRegionToNativeElements(regionBoxes(r), r);
       const ids = exact && r.ids ? r.ids : match.anchorTargets ?? (match.anchorSelector ? [match.anchorSelector] : []);
-      return { page: r.page, x:r.x, y:r.y, w:r.w, h:r.h, ids };
+      const a = match.primary;
+      return {
+        page: r.page, x:r.x, y:r.y, w:r.w, h:r.h, ids, visual:true, version:detail!.version,
+        ...(r.capture && mode === "onlyoffice" ? { capture: r.capture } : {}),
+        binding: {
+          coordSpace: match.coordSpace, anchorSelector: a?.elementId, anchorText:match.anchorText,
+          timingStep: match.timingStep,
+          ...(match.normRect ?? {x:r.x,y:r.y,w:r.w,h:r.h}),
+        },
+        blockIds: match.blockId ? [match.blockId] : [],
+      };
     });
     const first = regions[0]!;
     const boxes = regionBoxes(first);
@@ -4419,8 +4487,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       anchorSelector: primary?.elementId, anchorTargets: ids.length ? ids : undefined,
       anchorText: title, timingStep: primary?.timingStep,
       selectorHint: primary ? match.selectorHint : title,
-      rects: regions.map(r => ({ ...r, kind: "region" })), regions: multiple ? regions : undefined,
-      selectedText:quote, paragraphText:quote, focusInput,
+      rects: regions.map(r => ({ ...r, kind: "region" })), regions,
+      selectedText:nativeText || quote, paragraphText:quote, focusInput,
     });
   }
   function addRegion(r: Region, append: boolean) {
@@ -4455,11 +4523,6 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       choiceOpen = false;
       selectRegions(next, true, true);
     };
-    if (pics.length) {
-      const picsBtn = icon(el("button","dde-btn active"),"Images",t("review.onlyPics"),t("review.onlyPics")+" ("+pics.length+")");
-      picsBtn.addEventListener("click", () => use(pics));
-      choices.appendChild(picsBtn);
-    }
     if (rects.length > 1) rects.forEach((r,idx) => {
       const btn = icon(el("button","dde-btn"), "X", t("review.cancel"), "#"+(idx+1)+" · "+t("block.pageLabel",{page:r.page}));
       btn.addEventListener("click", () => selectRegions(rects.filter((_,i) => i !== idx),true));
@@ -4573,7 +4636,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
 
     // 2. Highlight currently located paragraph across its bounding rect (when not already shown by selRects/pending)
     if (locatedBlockId && selRects.length === 0 && !hasPendingHere) {
-      const loc = blockPageMap.get(locatedBlockId);
+      const loc = canvasLocation(locatedBlockId);
       if (loc && loc.page === pageNum) {
         const hl = el("div", "dde-block-highlight");
         const padX = 0.006;
@@ -4615,23 +4678,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     }
 
     const allPages = detail?.pages ?? [];
-    for (const a of detail?.annotations ?? []) {
-      if (a.status === "resolved" && !showResolvedPins) continue;
-      for (const r of a.regions?.slice(1) ?? []) {
-        if (r.page !== pageNum) continue;
-        const marker = el("div", "dde-ann-rect " + a.status);
-        placeRegion(marker, r);
-        marker.title = "#" + a.number + " · " + a.body;
-        marker.addEventListener("click", () => {
-          highlightedAnnId = a.id;
-          sideTab = "notes";
-          sideOpen = true;
-          refreshAnnotationUi();
-        });
-        entry.pinLayer.appendChild(marker);
-      }
-    }
-    const pageAnns = (detail?.annotations ?? []).filter(
+    const pageAnns = previewNotes().filter(a => a.paragraphLocation !== null).flatMap(annotationParts).filter(
       (a) =>
         resolveAnnotationPage(a, allPages) === pageNum &&
         (a.status !== "resolved" || showResolvedPins || a.id === highlightedAnnId),
@@ -4749,6 +4796,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     if (mode !== "onlyoffice" || !detail || !isHtmlExt(detail.ext) || !ooIframe?.contentWindow) return;
     const markers = detail.annotations
       .filter((a) => showResolvedPins || a.status !== "resolved")
+      .flatMap(annotationParts)
       .map((a) => ({
         id: a.id,
         number: a.number,
@@ -5243,7 +5291,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     anchorTargets?: string[];
     anchorText?: string;
     timingStep?: number;
-    existing?: Annotation;
+    existing?: PreviewAnnotation;
     clientX?: number;
     clientY?: number;
   }): void {
@@ -5307,7 +5355,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         "span",
         undefined,
         input.existing
-          ? t("web.popoverEditTitle", { num: input.existing.number, page: input.existing.page })
+          ? input.existing.paragraphLocation === null || (mode === "onlyoffice" && input.existing.paragraphLocation)
+            ? t("web.editNoteNumber", { num: input.existing.number })
+            : t("web.popoverEditTitle", { num: input.existing.number, page: input.existing.page })
           : t("web.popoverNewTitle", {
               page: input.page,
               block: input.blockId ? ` · ${input.blockId}` : "",
@@ -5423,7 +5473,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
             y: input.y,
             w: input.w,
             h: input.h,
-            ...(input.coordSpace ? { coordSpace: input.coordSpace } : {}),
+            coordSpace: input.coordSpace ?? (mode === "canvas" && detail && isWordExt(detail.ext) ? "viewport" : undefined),
             ...(input.anchorSelector ? { anchorSelector: input.anchorSelector } : {}),
             regions: input.regions,
             ...(input.anchorTargets && input.anchorTargets.length > 0 ? { anchorTargets: input.anchorTargets } : {}),
@@ -6491,6 +6541,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     nextFrame.className = "dde-oo-frame";
     ooIframe = nextFrame;
     ooIframeToken = nextToken;
+    ooLocateSeq++;
+    pendingOoLocate = null;
     ooPluginReady = true;
     renderToolbar();
   }
@@ -6503,11 +6555,21 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     return parts.length > 0 ? parts[parts.length - 1]! : null;
   }
 
+  function syncSlideMarks(jump = false): void {
+    if (mode !== "onlyoffice" || !detail || !isSlideExt(detail.ext)) return;
+    const areas = (selectedTarget?.regions ?? []).map(({page,x,y,w,h}) => ({page,x,y,w,h}));
+    sendCommandToOnlyOffice({ type: "slide-marks", areas, jump });
+  }
+
   function syncIframeBoxOverlay(): void {
     if (iframeBoxOverlayEl) {
       iframeBoxOverlayEl.remove();
       iframeBoxOverlayEl = null;
       iframeBoxRectEl = null;
+    }
+    if (mode === "onlyoffice" && detail && isSlideExt(detail.ext)) {
+      sendCommandToOnlyOffice({ type: "slide-box-mode", enabled: boxSelectMode });
+      return;
     }
     if (mode !== "onlyoffice" || !boxSelectMode || !detail || !isVisualMediaExt(detail.ext)) {
       return;
@@ -6830,7 +6892,11 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       if (!(rect.width > 10) || !(rect.height > 10)) return;
       const pt = toLocalOverlayPt(e, rect);
       activeMarqueeCleanup?.();
+      window.addEventListener("mousemove", onSlideMove);
+      window.addEventListener("mouseup", onSlideUp);
       activeMarqueeCleanup = () => {
+        window.removeEventListener("mousemove", onSlideMove);
+        window.removeEventListener("mouseup", onSlideUp);
         boxDragStart = null;
         boxRectEl?.remove();
         boxRectEl = null;
@@ -6839,7 +6905,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       };
       boxDragStart = { x: pt.x, y: pt.y, clientX: e.clientX, clientY: e.clientY, isRight, isAlt };
     });
-    overlay.addEventListener("mousemove", (e) => {
+    const onSlideMove = (e: MinimalEvent) => {
       const rect = overlay.getBoundingClientRect();
       if (!(rect.width > 10) || !(rect.height > 10)) return;
       const pt = toLocalOverlayPt(e, rect);
@@ -6848,7 +6914,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           return;
         }
         if (!boxRectEl) {
-          boxRectEl = el("div", "dde-box-drag");
+          boxRectEl = el("div", "dde-drag-rect");
           overlay.appendChild(boxRectEl);
         }
         boxRectEl.style.left = `${Math.min(boxDragStart.x, pt.x)}px`;
@@ -6875,10 +6941,13 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       } else if (slideHoverEl) {
         clearSlideHover();
       }
-    });
+    };
+    overlay.addEventListener("mousemove", e => { if (!boxDragStart) onSlideMove(e); });
     overlay.addEventListener("mouseleave", clearSlideHover);
-    overlay.addEventListener("mouseup", (e) => {
+    const onSlideUp = (e: MinimalEvent) => {
       if (!boxDragStart) return;
+      window.removeEventListener("mousemove", onSlideMove);
+      window.removeEventListener("mouseup", onSlideUp);
       const start = boxDragStart;
       activeMarqueeCleanup = null;
       boxDragStart = null;
@@ -6916,7 +6985,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       const nw = Math.max(0.015, wPx / Math.max(1, pt.w));
       const nh = Math.max(0.012, hPx / Math.max(1, pt.h));
       dispatchSlideSelection(nx, ny, nw, nh, e.clientX, e.clientY, e.ctrlKey || e.metaKey);
-    });
+    };
 
     wrap.addEventListener("click", (e) => {
       if (boxSelectMode || popoverEl || modalEl || Date.now() - lastBoxDragAt < 220) return;
@@ -7077,6 +7146,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     ooLoadingBanner = null;
     ooIframe = null;
     ooIframeToken = null;
+    ooLocateSeq++;
+    pendingOoLocate = null;
     ooPluginReady = false;
     liveHtmlHash = "";
     liveHtmlScrollRatio = 0;
@@ -7338,7 +7409,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       const label = visual ? [
         distinctPages.length > 1 ? t("block.pageLabel",{page:distinctPages.join(", ")}) :
         selectedTarget.page ? t("block.pageLabel",{page:selectedTarget.page}) : "",
-        (selectedTarget.anchorText || t("review.area")).slice(0,25)
+        (selectedTarget.anchorText || t("review.area")).slice(0,25),
+        selectedTarget.regions?.some(r => r.visual) ? t("review.visualSend") : ""
       ].filter(Boolean).join(" · ") : metaParts.join(" · ");
       head.appendChild(icon(el("span"),visual ? "Images" : "FileText",label,label));
 
@@ -7347,7 +7419,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       toggle.setAttribute("aria-expanded",String(choiceOpen));
       toggle.addEventListener("click", () => { choiceOpen = !choiceOpen; renderSideFooter(); });
       acts.appendChild(toggle);
-      if (options.onInsertToNativeComposer && sideTab === "chat" && !visual) {
+      const isSlide = isSlideExt(detail.ext);
+      if (options.onInsertToNativeComposer && sideTab === "chat" && (!visual || isSlide)) {
         const toNativeBtn = el("button", "dde-target-close", t("web.toNativeComposerBtn"));
         toNativeBtn.title = t("web.toNativeComposerTitle");
         toNativeBtn.addEventListener("click", () => {
@@ -7355,7 +7428,10 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           const quote = (selectedTarget.selectedText || selectedTarget.paragraphText || "").trim();
           const zh = isChineseLocale(currentLocale);
           const tag = isAsk ? (zh ? "[DarkDoc提问]" : "[DarkDocAsk]") : zh ? "[DarkDoc快改]" : "[DarkDocFastEdit]";
-          const refLine = zh
+          const refLine = isSlide
+            ? [selectedRelPath, describeRegions(selectedTarget.regions, zh) || t("block.pageLabel", {page: selectedTarget.page ?? ""}),
+                selectedTarget.anchorSelector, quote.slice(0,500)].filter(Boolean).join("\n") + "\n"
+            : zh
             ? `${tag} 文档 \`${selectedRelPath ?? ""}\`${selectedTarget.blockId ? `（${selectedTarget.blockId}）` : ""}：\n> ${quote.slice(0, 500)}\n`
             : `${tag} Document \`${selectedRelPath ?? ""}\`${selectedTarget.blockId ? ` (${selectedTarget.blockId})` : ""}:\n> ${quote.slice(0, 500)}\n`;
           const ok = options.onInsertToNativeComposer?.(refLine) ?? false;
@@ -7370,11 +7446,13 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         });
         acts.appendChild(icon(toNativeBtn,"ArrowUpRight",t("review.ref")));
       }
-      if (selectedTarget.blockId) {
+      const slideJump = isSlide && mode === "onlyoffice" && !!selectedTarget.regions?.length;
+      if (selectedTarget.blockId || slideJump) {
         const jumpBtn = el("button", "dde-target-close", t("common.locate"));
         jumpBtn.title = t("web.jumpBlockTitle");
         jumpBtn.addEventListener("click", () => {
           if (!selectedTarget) return;
+          if (slideJump) { syncSlideMarks(true); return; }
           locateBlock(selectedTarget.blockId, {
             fallbackQuote: selectedTarget.selectedText || selectedTarget.paragraphText,
             fallbackPage: selectedTarget.page ?? undefined,
@@ -7402,6 +7480,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       quoteEl.title = previewText.slice(0,500);
       quoteEl.addEventListener("click", () => {
         if (!selectedTarget) return;
+        if (slideJump) { syncSlideMarks(true); return; }
         locateBlock(selectedTarget.blockId, {
           fallbackQuote: selectedTarget.selectedText || selectedTarget.paragraphText,
           fallbackPage: selectedTarget.page ?? undefined,
@@ -7567,8 +7646,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
 
   function renderNotesTab(container: MinimalElement): void {
     if (!detail) return;
-    const { annotations, nativeComments, trackedChanges } = detail;
-    const sortedAnns = sortAnnotationsForDisplay(annotations);
+    const { nativeComments, trackedChanges } = detail;
+    const sortedAnns = sortAnnotationsForDisplay(previewNotes());
     const resolvedAnns = sortedAnns.filter((a) => a.status === "resolved");
     const openAnns = sortedAnns.filter((a) => a.status !== "resolved");
 
@@ -7629,7 +7708,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       container.appendChild(bar);
     }
 
-    if (annotations.length === 0 && nativeComments.length === 0 && trackedChanges.length === 0) {
+    if (sortedAnns.length === 0 && nativeComments.length === 0 && trackedChanges.length === 0) {
       const empty = el("div","dde-note-guide");
       empty.appendChild(icon(el("strong"),"Pin",t("review.noNotes"),t("review.noNotes")));
       empty.appendChild(el("div",undefined,mode === "onlyoffice" && !isHtmlExt(detail.ext) ? t("web.emptyNotesOo") : t("review.steps")));
@@ -7645,13 +7724,18 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     const visibleAnns = showResolvedCards ? [...openAnns, ...resolvedAnns] : openAnns;
     for (const ann of visibleAnns) {
       const livePage = detail ? resolveAnnotationPage(ann, detail.pages) ?? ann.page : ann.page;
-      const card = el("div", `dde-card${ann.status === "resolved" ? " resolved" : ""}`);
+      // Without a Canvas page map the legacy page number may just be the default 1.
+      const wordBlock = mode === "onlyoffice" && detail && isWordExt(detail.ext) && ann.blockId
+        ? detail.blocks.find(b => b.id === ann.blockId) : undefined;
+      const locationLabel = wordBlock ? formatBlockKindLabel(wordBlock, currentLocale)
+        : ann.paragraphLocation === null ? t("block.unplaced") : t("block.pageLabel", { page: livePage });
+      const card = el("div", `dde-card${ann.status === "resolved" ? " resolved" : ""}${highlightedAnnId === ann.id ? " located" : ""}`);
       const head = el("div", "dde-card-head");
       head.appendChild(
         el(
           "span",
           undefined,
-          `#${ann.number} · ${t("block.pageLabel", { page: livePage })}${ann.anchorText ? ` · ${ann.anchorText.slice(0,18)}` : ""}`,
+          `#${ann.number} · ${locationLabel}${ann.anchorText ? ` · ${ann.anchorText.slice(0,18)}` : ""}`,
         ),
       );
       const pillLabel =
@@ -7666,7 +7750,11 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       card.appendChild(head);
 
       if (ann.quote.trim()) {
-        card.appendChild(el("div", "dde-quote", ann.quote.slice(0, 140)));
+        // A whole-paragraph capture in markup mode contains both sides of each edit.
+        // Only substitute the preview for a verified full match. Keep the stored quote intact.
+        const preview = wordBlock?.reviewText?.trim() === ann.quote.trim() && wordBlock.text.trim()
+          ? wordBlock.text : ann.quote;
+        card.appendChild(el("div", "dde-quote", preview.slice(0, 140)));
       }
       const textEl = el("div", undefined, ann.body);
       textEl.style.whiteSpace = "pre-wrap";
@@ -7685,6 +7773,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       row.style.marginTop = "2px";
 
       const jumpBtn = el("button", "dde-btn subtle", t("common.locate"));
+      jumpBtn.disabled = mode === "canvas" && ann.paragraphLocation === null;
       jumpBtn.addEventListener("click", () => {
         highlightedAnnId = ann.id;
         if (mode === "onlyoffice" && detail && isHtmlExt(detail.ext) && ooIframe?.contentWindow) {
@@ -7707,8 +7796,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           return;
         }
         locateBlock(ann.blockId, {
+          fromNote: true,
           fallbackQuote: ann.quote,
-          fallbackPage: livePage,
+          fallbackPage: ann.paragraphLocation === null ? undefined : livePage,
           switchCanvasIfNeeded: true,
         });
       });
@@ -8298,7 +8388,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       detail
         ? t("web.statusBarDoc", {
             path: detail.relPath,
-            pages: detail.pages.length,
+            pages: detail.pages.length || Object.keys(detail.slideBoxes ?? {}).length,
             blocks: detail.blocks.length,
             mode:
               mode === "onlyoffice"
@@ -8592,6 +8682,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
 
       const baseline = await prepareReview();
       const prepared = await options.api.prepareFeedback(selectedRelPath, {
+        expectedVersion: detail.version,
         nativeCommentIds: chosenNativeIds,
         userEditIds: chosenEditIds,
         includeNativeComments: chosenNativeIds.length > 0,
@@ -8602,15 +8693,18 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       });
       const targetAgent = agents.find((a) => a.id === targetId);
       if (!extraInstruction.trim() && !media && !Object.values(prepared.counts).some(Boolean)) return;
-      await options.api.sendToAgent(prepared.prompt, targetId, media);
+      const outgoing = await visualCache.outgoing(prepared.prompt, prepared.visuals, currentLocale, media);
+      if (prepared.visuals && detail?.version !== prepared.visuals.version) throw new Error(t("review.changedSelection"));
+      await options.api.sendToAgent(outgoing.prompt, targetId, outgoing.media);
+      if (outgoing.incomplete) showToast(t("review.visualMissing"));
       review = baseline;
       await acknowledge(selectedRelPath, prepared.delivery);
       selectedNativeIds.clear();
       selectedEditIds.clear();
       includeTrackedChanges = false;
-      for (const a of detail.annotations) {
-        if (a.status === "open" && prepared.delivery.notes.some(n => n.id === a.id)) a.status = "sent";
-      }
+      detail.annotations = detail.annotations.map(a =>
+        a.status === "open" && prepared.delivery.notes.some(n => n.id === a.id) ? { ...a, status: "sent" } : a,
+      );
       clearSelectedTarget({ clearLocated: false });
       fastPollUntil = Date.now() + 45_000;
       extraInstruction = "";
@@ -8882,6 +8976,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       }
       const prevAnns = isNewDoc ? null : detail?.annotations;
       const fileVersionChanged = !isNewDoc && detail?.version !== next.version;
+      if (isNewDoc || fileVersionChanged) visualCache.clear();
       rememberComparison(next);
       detail = next;
       if (isNewDoc) {
@@ -8986,13 +9081,13 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     if (k === "f8" && !slideshowMode) { e.preventDefault(); toggleReading(); return; }
     if (k === "escape" && reading && !selectedTarget && !modalEl && !popoverEl && !activeMarqueeCleanup) { toggleReading(); return; }
     if (e.altKey && (k === "arrowup" || k === "arrowdown") && !slideshowMode && detail && !modalEl) {
-      const notes = detail.annotations.filter(isAnnotationOpen).sort((a,b) => a.page - b.page || a.number - b.number);
+      const notes = previewNotes().filter(a => isAnnotationOpen(a) && (mode !== "canvas" || a.paragraphLocation !== null)).sort((a,b) => a.page - b.page || a.number - b.number);
       if (!notes.length) return;
       e.preventDefault();
       const idx = notes.findIndex(a => a.id === highlightedAnnId);
       const item = notes[((idx === -1 && k === "arrowup" ? 0 : idx) + (k === "arrowup" ? -1 : 1) + notes.length) % notes.length]!;
       highlightedAnnId = item.id;
-      locateBlock(item.blockId, { fallbackQuote: item.quote, fallbackPage: resolveAnnotationPage(item, detail.pages) ?? item.page, switchCanvasIfNeeded: true });
+      locateBlock(item.blockId, { fromNote: true, fallbackQuote: item.quote, fallbackPage: item.paragraphLocation === null ? undefined : resolveAnnotationPage(item, detail.pages) ?? item.page, switchCanvasIfNeeded: true });
       refreshAnnotationUi();
       return;
     }
@@ -9136,6 +9231,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       sessionToken?: string;
       adjusting?: boolean;
       append?: boolean;
+      manual?: boolean;
+      page?: number;
       type?: string;
       dirty?: boolean;
       message?: string;
@@ -9145,6 +9242,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       nextText?: string;
       blockId?: string | null;
       found?: boolean;
+      method?: string;
       ok?: boolean;
       version?: string;
       appliedCount?: number;
@@ -9167,8 +9265,57 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       width?: number;
       height?: number;
       normRect?: { x?: number; y?: number; w?: number; h?: number } | null;
+      capture?: unknown;
     } | null;
     if (!data || data.source !== "dark-doc-editor-oo") return;
+    if (data.type?.startsWith("slide-")) {
+      if (mode !== "onlyoffice" || !detail || !isSlideExt(detail.ext) || !ooIframe ||
+          e.source !== ooIframe.contentWindow || !ooIframeToken || data.sessionToken !== ooIframeToken) return;
+      if (data.type === "slide-ready") { syncIframeBoxOverlay(); syncSlideMarks(); return; }
+      if (data.type === "slide-point") {
+        const {page,left:x,top:y} = data;
+        boxSelectMode = false;
+        renderToolbar();
+        if (page === undefined || x === undefined || y === undefined || !Number.isInteger(page)) return;
+        const boxes = detail.slideBoxes?.[page] ?? detail.pages.find(p => p.page === page)?.boxes ?? [];
+        const hit = boxes.filter(b => b.elementId && b.x <= x && b.y <= y && x <= b.x+b.w && y <= b.y+b.h)
+          .sort((a,b) => a.w*a.h - b.w*b.h)[0];
+        if (hit) selectRegions([{page,x:hit.x,y:hit.y,w:hit.w,h:hit.h}],true);
+        return;
+      }
+      if (data.type === "slide-cancel" || data.type === "slide-unavailable") {
+        boxSelectMode = false;
+        syncIframeBoxOverlay();
+        renderToolbar();
+        if (data.type === "slide-unavailable") showToast(t("web.slideUnavailable"));
+        return;
+      }
+      if (data.type !== "slide-selection" || loading || sending) return;
+      const { page, left:x, top:y, width:w, height:h } = data;
+      if (page === undefined || !Number.isInteger(page) || page < 1 ||
+          x === undefined || y === undefined || w === undefined || h === undefined ||
+          ![x,y,w,h].every(Number.isFinite) || x < 0 || y < 0 || w <= 0 || h <= 0 ||
+          x+w > 1.000001 || y+h > 1.000001) return;
+      const manual = data.manual === true;
+      // Ordinary drawing edits never steal input focus or replace a pending instruction.
+      if (!manual && (boxSelectMode || extraInstruction.trim() || pendingAttachments.length)) return;
+      const prev = manual && data.append ? selectedTarget?.regions ?? [] : [];
+      if (manual) { boxSelectMode = false; renderToolbar(); }
+      if (prev.length >= 24) { showToast(t("review.limit")); return; }
+      const capture = liveCapture(data.capture);
+      if (capture) visualCache.receive(data.capture);
+      if (!prev.length && manual) parkSelection();
+      choiceOpen = false;
+      activeRect = prev.length;
+      const nativeText = typeof data.selectedText === "string" ? data.selectedText.trim().slice(0,3900) : "";
+      selectRegions([...prev,{page,x,y,w,h,capture}],manual,false,nativeText);
+      if (!sideOpen) { sideOpen = true; renderSide(); renderToolbar(); }
+      return;
+    }
+    if (data.type === "selection-preview") {
+      if (ooIframe && e.source === ooIframe.contentWindow && detail && isHtmlExt(detail.ext)) visualCache.receive(data);
+      return;
+    }
 
     // Modeless direct right-drag or Alt+click/drag selection from inside Live HTML iframe
     if (data.type === "quick-region-selected" && detail && isHtmlExt(detail.ext)) {
@@ -9220,7 +9367,14 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         saveY,
         saveW,
         saveH,
-        regions: Array.isArray(data.regions) ? data.regions.slice(0,24) : undefined,
+        regions: Array.isArray(data.regions) ? data.regions.slice(0,24).map(r => ({
+          ...r, visual:true, version:detail!.version,
+        })) : [{
+          page:1, x:left, y:top, w:boxW, h:boxH, visual:true, version:detail.version,
+          capture:liveCapture(data.capture), ids:anchorTargets,
+          binding:{x:saveX ?? left,y:saveY ?? top,w:saveW ?? boxW,h:saveH ?? boxH,
+            coordSpace:coordSpace ?? "viewport",anchorSelector,anchorText,htmlHash:evHash,htmlPageSig:evPageSig,scrollRatio:evSr},
+        }],
         coordSpace,
         anchorSelector,
         anchorTargets: anchorTargets && anchorTargets.length > 0 ? anchorTargets : undefined,
@@ -9241,7 +9395,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       return;
     }
 
-    if (data.type === "region-info" && pendingHtmlRegionReq && data.requestId === pendingHtmlRegionReq.requestId) {
+    if (data.type === "region-info" && ooIframe && e.source === ooIframe.contentWindow && pendingHtmlRegionReq && data.requestId === pendingHtmlRegionReq.requestId) {
       const req = pendingHtmlRegionReq;
       pendingHtmlRegionReq = null;
       const cleanText = (data.text ?? "").trim();
@@ -9275,6 +9429,12 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         });
         selectedTarget = {
           ...selectedTarget,
+          regions: [{
+            page:1, x:req.left,y:req.top,w:req.width,h:req.height, visual:true, version:detail.version,
+            capture:liveCapture(data.capture), ids:anchorTargets,
+            binding:{x:saveX ?? req.left,y:saveY ?? req.top,w:saveW ?? req.width,h:saveH ?? req.height,
+              coordSpace:coordSpace ?? "viewport",anchorSelector,anchorText,htmlHash:evHash,htmlPageSig:evPageSig,scrollRatio:evSr},
+          }],
           selectedText: cleanText || regionLabel,
           paragraphText: cleanText || regionLabel,
           selectorHint: hint || undefined,
@@ -9371,14 +9531,15 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       if (pendingOoAutoRestore && pendingOoAutoRestore.snippets.length > 0) {
         const restore = pendingOoAutoRestore;
         pendingOoAutoRestore = null;
+        const seq = ooLocateSeq;
         window.setTimeout(() => {
-          if (destroyed || mode !== "onlyoffice" || !ooPluginReady) return;
-          ooAutoRestoreSilent = true;
-          sendCommandToOnlyOffice({
-            type: "locate-text",
+          if (destroyed || mode !== "onlyoffice" || !ooPluginReady || ooLocateSeq !== seq) return;
+          const id = String(++ooLocateSeq);
+          if (sendCommandToOnlyOffice({
+            type: "locate-text", requestId: id,
             blockId: restore.blockId,
             snippets: restore.snippets,
-          });
+          })) pendingOoLocate = { id, blockId: restore.blockId, fromNote: false, silent: true };
         }, 180);
       }
     } else if (data.type === "patch-result") {
@@ -9425,19 +9586,30 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         focusInput: true,
       });
     } else if (data.type === "locate-result") {
-      const wasSilentRestore = ooAutoRestoreSilent;
-      ooAutoRestoreSilent = false;
-      const targetId = data.blockId ?? pendingLocateFallbackBlockId;
-      pendingLocateFallbackBlockId = null;
-      if (wasSilentRestore) {
+      const pending = pendingOoLocate;
+      if (!pending || data.requestId !== pending.id || mode !== "onlyoffice" ||
+          !ooIframe || e.source !== ooIframe.contentWindow || data.blockId !== pending.blockId) return;
+      pendingOoLocate = null;
+      const targetId = pending.blockId;
+      if (pending.silent) {
         if (data.found) {
           showToast(t("web.restoredPosition"), 1800);
         }
       } else if (data.found) {
+        const block = data.method === "paragraph" && targetId ? detail?.blocks.find(b => b.id === targetId) : null;
+        if (pending.fromNote && block && block.text.trim() && readyToSend()) {
+          const keepDraft = !!selectedTarget && selectedTarget.blockId !== targetId &&
+            (!!extraInstruction.trim() || pendingAttachments.length > 0);
+          if (keepDraft) parkSelection();
+          selectTargetForComposer({ block, focusInput: false });
+          if (keepDraft) return; // Preserve the draft recovery action.
+        }
         showToast(
-          t("web.ooLocatedToast", { target: targetId ? `[${targetId}]` : t("web.ooTargetBlock") }),
+          t("web.ooLocatedToast", { target: block ? formatBlockKindLabel(block, currentLocale) : targetId ? `[${targetId}]` : t("web.ooTargetBlock") }),
           2200,
         );
+      } else if (data.method === "ambiguous") {
+        showToast(t("web.ooLocateAmbiguous"), 3800);
       } else if (targetId && blockPageMap.has(targetId)) {
         showToast(t("web.ooSearchMissToast", { id: targetId }), 3800, {
           label: t("web.switchCanvasLocate"),

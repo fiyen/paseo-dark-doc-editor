@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { type GestureResponderEvent, Text, View } from "react-native";
+import { type GestureResponderEvent, View } from "react-native";
+import { BOX_LONG_PRESS_MS } from "../shared/mobile-selection";
 
 export interface ViewportCropRect {
   x: number;
@@ -21,17 +22,14 @@ interface NativeCropOverlayProps {
   rect: ViewportCropRect;
   containerWidth: number;
   containerHeight: number;
-  bottomReservedPx?: number;
+  onGestureChange?: (active: boolean) => void;
   rotated90?: boolean;
-  accentColor: string;
-  sizeLabel?: string;
   onChange: (next: ViewportCropRect) => void;
   onCommit: (final: ViewportCropRect) => void;
 }
 
 const MIN_W = 0.08;
 const MIN_H = 0.05;
-const EDGE_SAFE_PX = 8;
 const CORNER_HIT = 54;
 const EDGE_HIT = 46;
 const MASK_COLOR = "rgba(15, 23, 42, 0.30)";
@@ -44,6 +42,13 @@ function safeClamp(v: number, lo: number, hi: number): number {
   const a = Math.min(lo, hi);
   const b = Math.max(lo, hi);
   return Math.max(a, Math.min(b, v));
+}
+
+/** Use the same minimum touch target and viewport bounds in live HTML and RN. */
+export function fitDrawRect(left: number, top: number, width: number, height: number): ViewportCropRect {
+  const w = safeClamp(width, MIN_W, 1);
+  const h = safeClamp(height, MIN_H, 1);
+  return { x: safeClamp(left, 0, 1 - w), y: safeClamp(top, 0, 1 - h), w, h };
 }
 
 export function computeNextCropRect(
@@ -98,10 +103,8 @@ export function NativeCropOverlay({
   rect,
   containerWidth,
   containerHeight,
-  bottomReservedPx = 112,
+  onGestureChange,
   rotated90 = false,
-  accentColor,
-  sizeLabel,
   onChange,
   onCommit,
 }: NativeCropOverlayProps) {
@@ -111,7 +114,7 @@ export function NativeCropOverlay({
     rect,
     containerWidth,
     containerHeight,
-    bottomReservedPx,
+    onGestureChange,
     rotated90,
     onChange,
     onCommit,
@@ -120,7 +123,7 @@ export function NativeCropOverlay({
     rect,
     containerWidth,
     containerHeight,
-    bottomReservedPx,
+    onGestureChange,
     rotated90,
     onChange,
     onCommit,
@@ -135,13 +138,19 @@ export function NativeCropOverlay({
   const currentDraftRef = useRef<ViewportCropRect>(rect);
   currentDraftRef.current = rect;
 
+  useEffect(() => () => {
+    if (dragStartRef.current) latestRef.current.onGestureChange?.(false);
+  }, []);
+
   const responderMap = useMemo(() => {
-    const finishDrag = () => {
+    const finishDrag = (commit = true) => {
+      const start = dragStartRef.current;
+      if (!start) return;
+      dragStartRef.current = null;
       setActiveMode(null);
-      if (dragStartRef.current) {
-        dragStartRef.current = null;
-        latestRef.current.onCommit(currentDraftRef.current);
-      }
+      latestRef.current.onGestureChange?.(false);
+      if (commit) latestRef.current.onCommit(currentDraftRef.current);
+      else latestRef.current.onChange(start.orig);
     };
 
     const buildHandle = (mode: CropHandleMode) => ({
@@ -167,6 +176,7 @@ export function NativeCropOverlay({
         };
         currentDraftRef.current = { ...latestRef.current.rect };
         setActiveMode(mode);
+        latestRef.current.onGestureChange?.(true);
         return true;
       },
       onResponderMove: (evt: GestureResponderEvent) => {
@@ -180,42 +190,24 @@ export function NativeCropOverlay({
         const px = Number.isFinite(pt.pageX) ? pt.pageX : evt.nativeEvent.pageX;
         const py = Number.isFinite(pt.pageY) ? pt.pageY : evt.nativeEvent.pageY;
         if (!Number.isFinite(px) || !Number.isFinite(py)) return;
-        const { containerWidth: cw, containerHeight: ch, bottomReservedPx: br, rotated90: rot } = latestRef.current;
+        const { containerWidth: cw, containerHeight: ch, rotated90: rot } = latestRef.current;
         if (cw <= 10 || ch <= 10) return;
         const rawDx = px - start.pageX;
         const rawDy = py - start.pageY;
         const dxPx = rot ? rawDy : rawDx;
         const dyPx = rot ? -rawDx : rawDy;
-        const minX = Math.min(0.06, EDGE_SAFE_PX / cw);
-        const maxRight = Math.max(minX + MIN_W, 1 - minX);
-        const minY = Math.min(0.05, EDGE_SAFE_PX / ch);
-        const maxBottom = Math.max(minY + MIN_H + 0.06, Math.min(0.98, (ch - br) / ch));
-        const next = computeNextCropRect(
-          start.orig,
-          mode,
-          dxPx / cw,
-          dyPx / ch,
-          minX,
-          maxRight,
-          minY,
-          maxBottom,
-        );
+        const next = computeNextCropRect(start.orig, mode, dxPx / cw, dyPx / ch, 0, 1, 0, 1);
         currentDraftRef.current = next;
         latestRef.current.onChange(next);
       },
       onResponderRelease: () => finishDrag(),
-      onResponderTerminate: () => finishDrag(),
-      onResponderEnd: (evt: GestureResponderEvent) => {
-        if ((evt.nativeEvent.touches?.length ?? 0) <= 1) {
-          finishDrag();
-        }
-      },
+      onResponderTerminate: () => finishDrag(false),
       onTouchEnd: (evt: GestureResponderEvent) => {
         if ((evt.nativeEvent.touches?.length ?? 0) === 0) {
           finishDrag();
         }
       },
-      onTouchCancel: () => finishDrag(),
+      onTouchCancel: () => finishDrag(false),
     });
 
     return {
@@ -237,13 +229,10 @@ export function NativeCropOverlay({
   const ch = containerHeight;
   const leftPx = Math.round(rect.x * cw);
   const topPx = Math.round(rect.y * ch);
-  const boxW = Math.max(40, Math.round(rect.w * cw));
-  const boxH = Math.max(32, Math.round(rect.h * ch));
+  const boxW = Math.max(1, Math.round(rect.w * cw));
+  const boxH = Math.max(1, Math.round(rect.h * ch));
   const rightPx = Math.min(cw, leftPx + boxW);
   const bottomPx = Math.min(ch, topPx + boxH);
-  const pillInside = topPx < 28;
-  const displayLabel = sizeLabel || `${Math.round(rect.w * 100)}% × ${Math.round(rect.h * 100)}%`;
-
   // Refined edge-only active highlight (NO blue background slab!)
   const nActive = activeMode === "n" || activeMode === "nw" || activeMode === "ne" || activeMode === "move";
   const sActive = activeMode === "s" || activeMode === "sw" || activeMode === "se" || activeMode === "move";
@@ -383,21 +372,6 @@ export function NativeCropOverlay({
         <View style={{ position: "absolute", left: "66.6%", top: 2, bottom: 2, width: 1, backgroundColor: "rgba(255,255,255,0.22)" }} />
         <View style={{ position: "absolute", top: "33.3%", left: 2, right: 2, height: 1, backgroundColor: "rgba(255,255,255,0.22)" }} />
         <View style={{ position: "absolute", top: "66.6%", left: 2, right: 2, height: 1, backgroundColor: "rgba(255,255,255,0.22)" }} />
-
-        {/* Dimension pill */}
-        <View
-          style={{
-            position: "absolute",
-            left: 4,
-            top: pillInside ? 5 : -24,
-            paddingHorizontal: 6,
-            paddingVertical: 2,
-            borderRadius: 4,
-            backgroundColor: "rgba(15, 23, 42, 0.82)",
-          }}
-        >
-          <Text style={{ color: "#ffffff", fontSize: 10.5, fontWeight: "700" }}>{displayLabel}</Text>
-        </View>
 
         {/* Visual Corner L-Brackets: highlight only when that corner (or move) is dragged */}
         <View style={{ position: "absolute", left: -1, top: -1, width: 18, height: 18, borderTopWidth: 3.5, borderLeftWidth: 3.5, borderColor: nwActive ? ACTIVE_EDGE_COLOR : IDLE_EDGE_COLOR, borderTopLeftRadius: 2 }} />
@@ -540,23 +514,32 @@ export function NativeCropOverlay({
   );
 }
 
+export type ViewportPoint = Pick<ViewportCropRect, "x" | "y">;
+
 export interface NativeDrawOverlayProps {
+  /** A previous stationary hold pinned this corner. Tapping the opposite corner completes the box. */
+  firstCorner?: ViewportPoint | null;
   containerWidth: number;
   containerHeight: number;
-  bottomReservedPx?: number;
+  onGestureChange?: (active: boolean) => void;
   rotated90?: boolean;
-  anchorReadyLabel: string;
+  /** An explicit Box, Redraw or Add action arms the next drag without a hold. */
+  immediate?: boolean;
+  onSwipe?: (rawDx: number, rawDy: number) => void;
+  onCancel?: () => void;
   onDrawComplete: (rect: ViewportCropRect) => void;
   onPanStart?: () => void;
   onPanBy?: (dx: number, dy: number) => void;
   onPanEnd?: (vx: number, vy: number) => void;
+  onObjectPress?: (rx: number, ry: number) => void;
   onQuickTap?: (rx: number, ry: number) => void;
   onPinchStart?: (rx: number, ry: number) => void;
   onPinchMove?: (rx: number, ry: number, ratio: number) => void;
   onPinchEnd?: () => void;
 }
 
-const LONG_PRESS_MS = 220;
+// Keep the tap window short even though a deliberate hold takes a full second.
+const MAX_TAP_MS = 280;
 const MOVE_SLOP_PX = 12;
 const MIN_DRAG_W_PX = 18;
 const MIN_DRAG_H_PX = 14;
@@ -564,6 +547,7 @@ const MIN_DRAG_H_PX = 14;
 type DrawGestureState =
   | {
       kind: "pending";
+      pressedAt: number;
       startPageX: number;
       startPageY: number;
       startLocalX: number;
@@ -573,6 +557,7 @@ type DrawGestureState =
     }
   | {
       kind: "drawing";
+      fromHold: boolean;
       startPageX: number;
       startPageY: number;
       startLocalX: number;
@@ -582,6 +567,8 @@ type DrawGestureState =
     }
   | {
       kind: "panning";
+      startPageX: number;
+      startPageY: number;
       lastPageX: number;
       lastPageY: number;
       pendingDx: number;
@@ -608,63 +595,23 @@ interface DrawVisualState {
 /**
  * Pure React Native long-press-to-draw canvas for mobile Box Mode (before a box is formed).
  *
- * - Holding still (~200ms) locks a crisp start-point anchor dot right under the finger, then dragging
- *   in ANY direction (including rightward!) draws a border-only box with ZERO sidebar drawer conflict
- *   and ZERO blue background slab; releasing forms the box and hands off to `NativeCropOverlay`.
- * - Quick 1-finger swipe (< 200ms) smoothly pans the underlying HtmlFrame via `onPanBy`.
+ * - Box Select, Add and Redraw arm the next drag immediately.
+ * - In browse mode a stationary one-second hold sets the origin. Moving first pans
+ *   the page or navigates slides. Releasing midway must not trigger a slide tap.
  * - 2-finger pinch smoothly zooms around the pinch midpoint via `onPinchStart`/`Move`/`End`.
  */
-export function NativeDrawOverlay({
-  containerWidth,
-  containerHeight,
-  bottomReservedPx = 14,
-  rotated90 = false,
-  anchorReadyLabel,
-  onDrawComplete,
-  onPanStart,
-  onPanBy,
-  onPanEnd,
-  onQuickTap,
-  onPinchStart,
-  onPinchMove,
-  onPinchEnd,
-}: NativeDrawOverlayProps) {
-  const [drawVisual, setDrawVisual] = useState<DrawVisualState | null>(null);
-
-  const latestRef = useRef({
-    containerWidth,
-    containerHeight,
-    bottomReservedPx,
-    rotated90,
-    onDrawComplete,
-    onPanStart,
-    onPanBy,
-    onPanEnd,
-    onQuickTap,
-    onPinchStart,
-    onPinchMove,
-    onPinchEnd,
-  });
-  latestRef.current = {
-    containerWidth,
-    containerHeight,
-    bottomReservedPx,
-    rotated90,
-    onDrawComplete,
-    onPanStart,
-    onPanBy,
-    onPanEnd,
-    onQuickTap,
-    onPinchStart,
-    onPinchMove,
-    onPinchEnd,
-  };
+export function NativeDrawOverlay(props: NativeDrawOverlayProps) {
+  const { containerWidth, containerHeight, firstCorner } = props;
+  const [gestureVisual, setDrawVisual] = useState<DrawVisualState | null>(null);
+  const latestRef = useRef(props);
+  latestRef.current = props;
 
   const lpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const gestureRef = useRef<DrawGestureState | null>(null);
 
   useEffect(() => {
     return () => {
+      if (gestureRef.current?.kind === "drawing") latestRef.current.onGestureChange?.(false);
       if (lpTimerRef.current) {
         clearTimeout(lpTimerRef.current);
         lpTimerRef.current = null;
@@ -680,6 +627,14 @@ export function NativeDrawOverlay({
       }
     };
 
+    const beginDraw = (g: Extract<DrawGestureState, { kind: "pending" }>, fromHold: boolean): Extract<DrawGestureState, { kind: "drawing" }> => {
+      clearTimer();
+      latestRef.current.onGestureChange?.(true);
+      const { startLocalX: x, startLocalY: y } = g;
+      setDrawVisual({ status: "anchored", startX: x, startY: y, curX: x, curY: y });
+      return { ...g, kind: "drawing", fromHold, curLocalX: x, curLocalY: y };
+    };
+
     const beginPinch = (
       touches: readonly {
         pageX: number;
@@ -689,6 +644,7 @@ export function NativeDrawOverlay({
       }[],
     ) => {
       clearTimer();
+      if (gestureRef.current?.kind === "drawing") latestRef.current.onGestureChange?.(false);
       setDrawVisual(null);
       const { containerWidth: cw, containerHeight: ch, onPinchStart: startFn } = latestRef.current;
       if (touches.length < 2 || cw <= 10 || ch <= 10) return;
@@ -711,10 +667,15 @@ export function NativeDrawOverlay({
       gestureRef.current = null;
       setDrawVisual(null);
       if (!g) return;
+      if (g.kind === "drawing") latestRef.current.onGestureChange?.(false);
+      if (!commitDraw) {
+        if (g.kind === "pinch") latestRef.current.onPinchEnd?.();
+        if (latestRef.current.immediate) latestRef.current.onCancel?.();
+        return;
+      }
       const {
         containerWidth: cw,
         containerHeight: ch,
-        bottomReservedPx: br,
         onDrawComplete: completeFn,
         onPanBy: panFn,
         onPanEnd: panEndFn,
@@ -722,12 +683,22 @@ export function NativeDrawOverlay({
         onPinchEnd: pinchEndFn,
       } = latestRef.current;
       if (g.kind === "pending") {
-        if (commitDraw && cw > 10 && ch > 10) {
-          quickTapFn?.(safeClamp(g.startLocalX / cw, 0, 1), safeClamp(g.startLocalY / ch, 0, 1));
+        if (cw <= 10 || ch <= 10) return;
+        const { firstCorner: origin, immediate, onCancel } = latestRef.current;
+        const x = safeClamp(g.startLocalX / cw, 0, 1);
+        const y = safeClamp(g.startLocalY / ch, 0, 1);
+        if (origin && immediate) {
+          const w = Math.abs(x - origin.x);
+          const h = Math.abs(y - origin.y);
+          if (w * cw < MIN_DRAG_W_PX && h * ch < MIN_DRAG_H_PX) onCancel?.();
+          else completeFn(fitDrawRect(Math.min(x, origin.x), Math.min(y, origin.y), w, h));
+        } else if (immediate || Date.now() - g.pressedAt <= MAX_TAP_MS) {
+          quickTapFn?.(x, y);
         }
         return;
       }
       if (g.kind === "panning") {
+        latestRef.current.onSwipe?.(g.lastPageX - g.startPageX, g.lastPageY - g.startPageY);
         if (Math.abs(g.pendingDx) > 0.1 || Math.abs(g.pendingDy) > 0.1) {
           panFn?.(g.pendingDx, g.pendingDy);
         }
@@ -744,21 +715,15 @@ export function NativeDrawOverlay({
         pinchEndFn?.();
         return;
       }
-      if (g.kind === "drawing" && commitDraw && cw > 10 && ch > 10) {
-        const minX = Math.min(0.06, EDGE_SAFE_PX / cw);
-        const maxRight = Math.max(minX + MIN_W, 1 - minX);
-        const minY = Math.min(0.05, EDGE_SAFE_PX / ch);
-        const maxBottom = Math.max(minY + MIN_H + 0.06, Math.min(0.98, (ch - br) / ch));
+      if (g.kind === "drawing" && cw > 10 && ch > 10) {
         const rawW = Math.abs(g.curLocalX - g.startLocalX);
         const rawH = Math.abs(g.curLocalY - g.startLocalY);
         if (rawW >= MIN_DRAG_W_PX || rawH >= MIN_DRAG_H_PX) {
           const left = Math.min(g.startLocalX, g.curLocalX);
           const top = Math.min(g.startLocalY, g.curLocalY);
-          const x = safeClamp(left / cw, minX, maxRight - MIN_W);
-          const y = safeClamp(top / ch, minY, maxBottom - MIN_H);
-          const w = safeClamp(Math.max(rawW / cw, MIN_W), MIN_W, maxRight - x);
-          const h = safeClamp(Math.max(rawH / ch, MIN_H), MIN_H, maxBottom - y);
-          completeFn({ x, y, w, h });
+          completeFn(fitDrawRect(left / cw, top / ch, rawW / cw, rawH / ch));
+        } else if (g.fromHold) {
+          latestRef.current.onObjectPress?.(safeClamp(g.startLocalX / cw, 0, 1), safeClamp(g.startLocalY / ch, 0, 1));
         }
       }
     };
@@ -776,7 +741,7 @@ export function NativeDrawOverlay({
           beginPinch(touches);
           return true;
         }
-        const { containerWidth: cw, containerHeight: ch, bottomReservedPx: br } = latestRef.current;
+        const { containerWidth: cw, containerHeight: ch } = latestRef.current;
         if (cw <= 10 || ch <= 10) return true;
         const pt = touches.length > 0 ? touches[0]! : evt.nativeEvent;
         const pageX = Number.isFinite(pt.pageX) ? pt.pageX : evt.nativeEvent.pageX;
@@ -791,11 +756,11 @@ export function NativeDrawOverlay({
           : Number.isFinite(pt.locationY)
             ? pt.locationY
             : ch * 0.35;
-        const maxY = Math.max(EDGE_SAFE_PX + 24, ch - Math.min(br, ch * 0.45));
-        const startLocalX = safeClamp(rawLocX, EDGE_SAFE_PX, cw - EDGE_SAFE_PX);
-        const startLocalY = safeClamp(rawLocY, EDGE_SAFE_PX, maxY);
+        const startLocalX = safeClamp(rawLocX, 0, cw);
+        const startLocalY = safeClamp(rawLocY, 0, ch);
         gestureRef.current = {
           kind: "pending",
+          pressedAt: Date.now(),
           startPageX: pageX,
           startPageY: pageY,
           startLocalX,
@@ -807,31 +772,19 @@ export function NativeDrawOverlay({
           lpTimerRef.current = null;
           const cur = gestureRef.current;
           if (!cur || cur.kind !== "pending") return;
-          gestureRef.current = {
-            kind: "drawing",
-            startPageX: cur.startPageX,
-            startPageY: cur.startPageY,
-            startLocalX: cur.startLocalX,
-            startLocalY: cur.startLocalY,
-            curLocalX: cur.startLocalX,
-            curLocalY: cur.startLocalY,
-          };
-          setDrawVisual({
-            status: "anchored",
-            startX: cur.startLocalX,
-            startY: cur.startLocalY,
-            curX: cur.startLocalX,
-            curY: cur.startLocalY,
-          });
-        }, LONG_PRESS_MS);
+          gestureRef.current = beginDraw(cur, true);
+        }, BOX_LONG_PRESS_MS);
         return true;
+      },
+      onResponderStart: (evt: GestureResponderEvent) => {
+        const touches = evt.nativeEvent.touches ?? [];
+        if (touches.length >= 2 && gestureRef.current?.kind !== "pinch") beginPinch(touches);
       },
       onResponderMove: (evt: GestureResponderEvent) => {
         const touches = evt.nativeEvent.touches ?? [];
         const {
           containerWidth: cw,
           containerHeight: ch,
-          bottomReservedPx: br,
           rotated90: rot,
           onPanBy: panFn,
           onPinchMove: pinchMoveFn,
@@ -858,13 +811,18 @@ export function NativeDrawOverlay({
           pinchMoveFn?.(rx, ry, dist / curG.startDist);
           return;
         }
-        const g = gestureRef.current;
+        let g = gestureRef.current;
         if (!g || g.kind === "pinch") return;
         const pt = touches.length > 0 ? touches[0]! : evt.nativeEvent;
         const px = Number.isFinite(pt.pageX) ? pt.pageX : evt.nativeEvent.pageX;
         const py = Number.isFinite(pt.pageY) ? pt.pageY : evt.nativeEvent.pageY;
         if (!Number.isFinite(px) || !Number.isFinite(py)) return;
 
+        if (g.kind === "pending" && latestRef.current.immediate &&
+            Math.hypot(px - g.startPageX, py - g.startPageY) >= 6) {
+          g = beginDraw(g, false);
+          gestureRef.current = g;
+        }
         if (g.kind === "pending") {
           const moved = Math.hypot(px - g.startPageX, py - g.startPageY);
           if (moved > MOVE_SLOP_PX) {
@@ -876,6 +834,8 @@ export function NativeDrawOverlay({
             const dy = -(rot ? -rawDx : rawDy);
             gestureRef.current = {
               kind: "panning",
+              startPageX: g.startPageX,
+              startPageY: g.startPageY,
               lastPageX: px,
               lastPageY: py,
               pendingDx: 0,
@@ -916,13 +876,12 @@ export function NativeDrawOverlay({
         }
 
         if (g.kind === "drawing") {
-          const maxY = Math.max(EDGE_SAFE_PX + 24, ch - Math.min(br, ch * 0.45));
           const rawDx = px - g.startPageX;
           const rawDy = py - g.startPageY;
           const dxLocal = rot ? rawDy : rawDx;
           const dyLocal = rot ? -rawDx : rawDy;
-          const curX = safeClamp(g.startLocalX + dxLocal, EDGE_SAFE_PX, cw - EDGE_SAFE_PX);
-          const curY = safeClamp(g.startLocalY + dyLocal, EDGE_SAFE_PX, maxY);
+          const curX = safeClamp(g.startLocalX + dxLocal, 0, cw);
+          const curY = safeClamp(g.startLocalY + dyLocal, 0, ch);
           g.curLocalX = curX;
           g.curLocalY = curY;
           const dragged = Math.hypot(curX - g.startLocalX, curY - g.startLocalY) >= 8;
@@ -936,11 +895,11 @@ export function NativeDrawOverlay({
         }
       },
       onResponderRelease: () => finishGesture(true),
-      onResponderTerminate: () => finishGesture(true),
+      onResponderTerminate: () => finishGesture(false),
+      // RN also emits responderEnd before responderTerminate on cancellation.
+      // Only a pinch ends with one remaining finger. Commit boxes on real releases.
       onResponderEnd: (evt: GestureResponderEvent) => {
-        if ((evt.nativeEvent.touches?.length ?? 0) <= 1) {
-          finishGesture(true);
-        }
+        if (gestureRef.current?.kind === "pinch" && evt.nativeEvent.touches?.length === 1) finishGesture(true);
       },
       onTouchEnd: (evt: GestureResponderEvent) => {
         if ((evt.nativeEvent.touches?.length ?? 0) === 0) {
@@ -956,6 +915,12 @@ export function NativeDrawOverlay({
   const cw = containerWidth;
   const ch = containerHeight;
 
+  const anchorX = (firstCorner?.x ?? 0) * cw;
+  const anchorY = (firstCorner?.y ?? 0) * ch;
+  const drawVisual = gestureVisual ?? (firstCorner ? {
+    status: "anchored", startX: anchorX, startY: anchorY, curX: anchorX, curY: anchorY,
+  } : null);
+
   let drawLeft = 0;
   let drawTop = 0;
   let drawW = 0;
@@ -968,9 +933,6 @@ export function NativeDrawOverlay({
   }
   const drawRight = Math.min(cw, drawLeft + drawW);
   const drawBottom = Math.min(ch, drawTop + drawH);
-  const pctW = Math.max(1, Math.round((drawW / cw) * 100));
-  const pctH = Math.max(1, Math.round((drawH / ch) * 100));
-
   return (
     <View
       pointerEvents="box-none"
@@ -983,7 +945,7 @@ export function NativeDrawOverlay({
         zIndex: 15,
       }}
     >
-      {/* Empty full-screen invisible RN Responder surface (blocks host sidebar drawer; exact locationX/Y) */}
+      {/* The native responder supplies local coordinates. NativeViewerSurface handles panel arbitration. */}
       <View
         collapsable={false}
         {...drawResponder}
@@ -1054,42 +1016,9 @@ export function NativeDrawOverlay({
                     <View style={{ position: "absolute", right: -2.5, bottom: -2.5, width: 14, height: 14, borderBottomWidth: 3.5, borderRightWidth: 3.5, borderColor: IDLE_EDGE_COLOR, borderBottomRightRadius: 2 }} />
                   </>
                 ) : null}
-                {/* Live percentage pill */}
-                <View
-                  style={{
-                    position: "absolute",
-                    left: 2,
-                    top: drawTop < 28 ? 4 : -24,
-                    paddingHorizontal: 6,
-                    paddingVertical: 2,
-                    borderRadius: 4,
-                    backgroundColor: "rgba(15, 23, 42, 0.85)",
-                  }}
-                >
-                  <Text style={{ color: "#ffffff", fontSize: 10.5, fontWeight: "700" }}>
-                    {`${pctW}% × ${pctH}%`}
-                  </Text>
-                </View>
               </View>
             </>
-          ) : (
-            /* Long-press anchored cue pill above start point */
-            <View
-              style={{
-                position: "absolute",
-                left: safeClamp(Math.round(drawVisual.startX - 72), 8, Math.max(8, cw - 152)),
-                top: drawVisual.startY < 54 ? Math.round(drawVisual.startY + 24) : Math.round(drawVisual.startY - 46),
-                paddingHorizontal: 9,
-                paddingVertical: 4,
-                borderRadius: 999,
-                backgroundColor: "rgba(15, 23, 42, 0.88)",
-                borderWidth: 1,
-                borderColor: ACTIVE_EDGE_COLOR,
-              }}
-            >
-              <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "700" }}>{anchorReadyLabel}</Text>
-            </View>
-          )}
+          ) : null}
 
           {/* Glowing start-point anchor dot right at the long-press origin */}
           {drawVisual.status === "anchored" ? (

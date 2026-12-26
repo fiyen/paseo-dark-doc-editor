@@ -1,3 +1,4 @@
+import { isWordParagraphPin } from "./word-pins";
 import { isChineseLocale } from "./i18n";
 import {
   type Annotation,
@@ -16,12 +17,22 @@ function extOfPath(relPath: string): string {
   return idx >= 0 ? relPath.slice(idx + 1).toLowerCase() : "";
 }
 
+// Retain sub-pixel precision even on large originals. UI percentages are display-only.
+function percent(n: number): number {
+  return Number((n * 100).toFixed(4));
+}
+
+function relativePercent(n: number): string {
+  const value = percent(n);
+  return (Number.isInteger(value) ? value.toFixed(1) : String(value)) + "%";
+}
+
 function formatAnnotationCoords(ann: Pick<Annotation, "x" | "y" | "w" | "h">, zh: boolean): string {
-  const px = Math.round(ann.x * 100);
-  const py = Math.round(ann.y * 100);
+  const px = percent(ann.x);
+  const py = percent(ann.y);
   if (ann.w && ann.h && ann.w > 0.005 && ann.h > 0.005) {
-    const pw = Math.round(ann.w * 100);
-    const ph = Math.round(ann.h * 100);
+    const pw = percent(ann.w);
+    const ph = percent(ann.h);
     return zh ? `坐标 (${px}%, ${py}%) · 框选区域 ${pw}%×${ph}%` : `pos (${px}%, ${py}%) · region ${pw}%×${ph}%`;
   }
   return zh ? `坐标 (${px}%, ${py}%)` : `pos (${px}%, ${py}%)`;
@@ -61,7 +72,7 @@ export function buildAgentFeedbackPrompt(input: FeedbackPromptInput): string {
       const items = input.annotations.map((ann) => {
         const loc = [
           `#${ann.number}`,
-          !isImage ? `Page ${ann.page}` : null,
+          !isImage && !isWordParagraphPin(ext, ann) ? `Page ${ann.page}` : null,
           ann.htmlHash ? `route \`${ann.htmlHash}\`` : null,
           ann.anchorSelector ? `element \`${compact(ann.anchorSelector, 120)}\`` : null,
           typeof ann.timingStep === "number" && ann.timingStep > 0 ? `animation step ${ann.timingStep}` : null,
@@ -155,7 +166,7 @@ export function buildAgentFeedbackPrompt(input: FeedbackPromptInput): string {
     const items = input.annotations.map((ann) => {
       const loc = [
         `#${ann.number}`,
-        !isImage ? `第 ${ann.page} 页` : null,
+        !isImage && !isWordParagraphPin(ext, ann) ? `第 ${ann.page} 页` : null,
         ann.htmlHash ? `路由 \`${ann.htmlHash}\`` : null,
         ann.anchorSelector ? `绑定元素 \`${compact(ann.anchorSelector, 120)}\`` : null,
         typeof ann.timingStep === "number" && ann.timingStep > 0 ? `动画第 ${ann.timingStep} 步` : null,
@@ -263,11 +274,20 @@ export interface TargetedEditPromptInput {
   locale?: string;
 }
 
-function describeRegions(regions: Annotation["regions"], zh: boolean): string {
+export function describeRegions(regions: Annotation["regions"], zh: boolean): string {
   return (regions ?? []).map((r, i) =>
     "#" + (i + 1) + (zh ? " 第 " + r.page + " 页 " : " p." + r.page + " ") +
-    [r.x, r.y, r.w, r.h].map(v => (v * 100).toFixed(1) + "%").join(", ") +
-    (r.ids?.length ? " [" + r.ids.join(", ") + "]" : "")
+    [r.x, r.y, r.w, r.h].map(v => percent(v) + "%").join(", ") +
+    (r.ids?.length ? " [" + r.ids.join(", ") + "]" : "") +
+    (r.blockIds?.length ? " {" + r.blockIds.join(", ") + "}" : "") +
+    (r.binding && ["element_box", "stage"].includes(r.binding.coordSpace)
+      ? " " + r.binding.coordSpace + " " + [r.binding.x,r.binding.y,r.binding.w,r.binding.h].map(relativePercent).join(", ")
+      : "") +
+    (r.binding?.htmlHash ? " " + r.binding.htmlHash : "") +
+    (r.binding?.htmlPageSig ? " " + r.binding.htmlPageSig : "") +
+    (r.binding?.timingStep !== undefined ? (zh ? " 动画步骤 " : " step ") + r.binding.timingStep : "") +
+    (r.binding?.scrollRatio !== undefined ? (zh ? " 滚动位置 " : " scroll ") + (100*r.binding.scrollRatio).toFixed(1) + "%" : "") +
+    (r.quote ? " “" + compact(r.quote, 160) + "”" : "")
   ).join(" / ");
 }
 
@@ -275,14 +295,19 @@ function formatBoxCoordsLine(
   input: Pick<TargetedEditPromptInput, "x" | "y" | "w" | "h" | "coordSpace" | "regions">,
   zh: boolean,
 ): string | null {
-  if (input.regions?.length) return (zh ? "独立选区（相对页面的左、上、宽、高） " : "Separate page regions (left, top, width, height) ") + describeRegions(input.regions, zh);
+  if (input.regions?.length) {
+    const area = input.regions[0]!;
+    if (input.regions.length === 1) return (zh ? "原始选框（相对页面） " : "Original page selection ") +
+      formatBoxCoordsLine(area, zh);
+    return (zh ? "独立选区（相对页面的左、上、宽、高） " : "Separate page regions (left, top, width, height) ") + describeRegions(input.regions, zh);
+  }
   if (typeof input.x !== "number" || typeof input.y !== "number") return null;
   if (input.coordSpace === "element") return zh ? "选中完整元素（相对元素本身）" : "Whole selected element (element-relative)";
-  const px = Math.round(input.x * 100);
-  const py = Math.round(input.y * 100);
+  const px = percent(input.x);
+  const py = percent(input.y);
   if (typeof input.w === "number" && typeof input.h === "number" && input.w > 0.005 && input.h > 0.005) {
-    const pw = Math.round(input.w * 100);
-    const ph = Math.round(input.h * 100);
+    const pw = percent(input.w);
+    const ph = percent(input.h);
     return zh
       ? `框选区域${input.coordSpace === "element_box" ? "（相对绑定元素）" : ""}：左上角 (${px}%, ${py}%) · 宽高 ${pw}%×${ph}%`
       : `Box region${input.coordSpace === "element_box" ? " (relative to element)" : ""}: top-left (${px}%, ${py}%) · size ${pw}%×${ph}%`;
@@ -307,7 +332,7 @@ export function buildTargetedEditPrompt(input: TargetedEditPromptInput): string 
       : `\`${input.relPath}\``;
     const coords = formatBoxCoordsLine(input, zh);
     const locParts = [
-      !isImage && input.page ? (zh ? `第 ${input.page} 页` : `Page ${input.page}`) : null,
+      !isImage && (input.regions?.length ?? 0) < 2 && input.page ? (zh ? `第 ${input.page} 页` : `Page ${input.page}`) : null,
       input.htmlHash ? (zh ? `路由 \`${input.htmlHash}\`` : `Route \`${input.htmlHash}\``) : null,
       input.blockId ? `blockId: \`${input.blockId}\`` : null,
       typeof input.timingStep === "number" && input.timingStep > 0
@@ -376,7 +401,7 @@ export function buildTargetedEditPrompt(input: TargetedEditPromptInput): string 
     }
 
     const howZh = isImage
-      ? "请直接查看原图并定位到上述框选区域，修改/重绘该图片（或其生成脚本）后覆盖原文件。"
+      ? "请按原图坐标仅修改框内目标，保留框外内容和原图尺寸，保存回原文件。"
       : isHtml
         ? "请定位到框选区域对应的 HTML 元素、样式或脚本直接修改源码（若仅改纯文字也可用 `doc_editor_patch_paragraphs`），保持页面其他交互与样式完好。"
         : isSlide
@@ -525,7 +550,7 @@ export function buildTargetedAskPrompt(input: TargetedEditPromptInput): string {
       : `\`${input.relPath}\``;
 
     const locParts = [
-      !isImage && input.page ? `Page ${input.page}` : null,
+      !isImage && (input.regions?.length ?? 0) < 2 && input.page ? `Page ${input.page}` : null,
       input.htmlHash ? `Route \`${input.htmlHash}\`` : null,
       input.blockId ? `blockId: \`${input.blockId}\`` : null,
       typeof input.timingStep === "number" && input.timingStep > 0 ? `Animation step ${input.timingStep}` : null,
@@ -580,7 +605,7 @@ export function buildTargetedAskPrompt(input: TargetedEditPromptInput): string {
     : `\`${input.relPath}\``;
 
   const locParts = [
-    !isImage && input.page ? `第 ${input.page} 页` : null,
+    !isImage && (input.regions?.length ?? 0) < 2 && input.page ? `第 ${input.page} 页` : null,
     input.htmlHash ? `路由 \`${input.htmlHash}\`` : null,
     input.blockId ? `blockId: \`${input.blockId}\`` : null,
     typeof input.timingStep === "number" && input.timingStep > 0 ? `动画第 ${input.timingStep} 步` : null,

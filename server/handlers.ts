@@ -1,3 +1,4 @@
+import { setVisualRoot } from "./selection-visuals";
 import { captureReview, restoreReview } from "./review-snapshot";
 import { randomBytes } from "node:crypto";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
@@ -69,6 +70,7 @@ export function registerHandlers(
   getSettings: () => Promise<EditorSettings>,
   pluginRootDir: string,
 ): void {
+  setVisualRoot(pluginRootDir);
   server.handle(getEngineStatusRpc, async () => {
     const settings = await getSettings();
     await bridge.ensureStarted();
@@ -293,6 +295,8 @@ export function registerHandlers(
     const root = await workspaceRoot(paseo, input.workspaceId);
     return prepareAgentFeedback({
       root,
+      expectedVersion: input.expectedVersion,
+      renderDpi: input.expectedVersion ? (await getSettings()).renderDpi : undefined,
       relPath: input.relPath,
       annotationIds: input.annotationIds,
       nativeCommentIds: input.nativeCommentIds,
@@ -310,6 +314,8 @@ export function registerHandlers(
     const root = await workspaceRoot(paseo, input.workspaceId);
     return prepareTargetedBlockDispatch({
       root,
+      expectedVersion: input.expectedVersion,
+      renderDpi: input.expectedVersion ? (await getSettings()).renderDpi : undefined,
       relPath: input.relPath,
       blockId: input.blockId,
       page: input.page,

@@ -5,6 +5,7 @@ import { parseHtmlBuffer, patchHtmlBuffer } from "./html";
 import { inspectPptxBadges, parsePptxBuffer, patchPptxBuffer } from "./pptx";
 
 export interface ParsedDocx {
+  reviewTextByBlock?: Map<string, string>;
   blocks: DocBlock[];
   nativeComments: NativeComment[];
   trackedChanges: TrackedChange[];
@@ -408,9 +409,18 @@ export async function parseDocxBuffer(buffer: Buffer): Promise<ParsedDocx> {
   const spans = collectParagraphSpans(documentXml);
   const blocks: DocBlock[] = [];
   const trackedChanges: TrackedChange[] = [];
+  const reviewTextByBlock = new Map<string, string>();
 
   for (const span of spans) {
     const text = extractParagraphText(span.xml);
+    // In markup view ONLYOFFICE exposes deleted and inserted runs in XML order.
+    // The separate tracked-change list is grouped by kind, so cannot reconstruct that order.
+    if (/<w:delText\b/.test(span.xml)) {
+      const review = extractParagraphText(span.xml
+        .replace(/<\/?w:del\b[^>]*>/g, "")
+        .replace(/<(\/?)w:delText\b/g, "<$1w:t"));
+      if (review !== text) reviewTextByBlock.set(span.id, review);
+    }
     const hasMath = /<m:oMath\b|<m:oMathPara\b/.test(span.xml);
     const hasImage = /<w:drawing\b|<w:pict\b|<v:imagedata\b/.test(span.xml);
     const { styleName } = detectParagraphKind(span.xml);
@@ -435,7 +445,7 @@ export async function parseDocxBuffer(buffer: Buffer): Promise<ParsedDocx> {
   const anchors = extractCommentAnchors(documentXml, spans);
   const nativeComments = parseCommentsXml(commentsXml, commentsExtXml, anchors);
 
-  return { blocks, nativeComments, trackedChanges };
+  return { blocks, nativeComments, trackedChanges, ...(reviewTextByBlock.size ? { reviewTextByBlock } : {}) };
 }
 
 function buildTextRunsXml(newText: string, rPrXml: string): string {

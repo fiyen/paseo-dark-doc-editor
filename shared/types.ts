@@ -113,6 +113,8 @@ export const docBlockSchema = z.object({
   rowIndex: z.number().int().optional(),
   colIndex: z.number().int().optional(),
   text: z.string(),
+  // Locator only. Edits, prompts and baselines must keep using the current text.
+  reviewText: z.string().optional(),
   hasMath: z.boolean(),
   hasImage: z.boolean(),
   styleName: z.string().optional(),
@@ -153,12 +155,51 @@ export function noteDelivery(a: Annotation): Delivery {
   return { notes: [{ id: a.id, revision: a.updatedAt ?? a.createdAt }], edits: [], comments: [] };
 }
 
+export const MAX_REGIONS = 24;
+export const liveCaptureSchema = z.object({
+  id: z.string().min(1).max(100),
+  width: z.number().int().positive().max(65536),
+  height: z.number().int().positive().max(65536),
+});
+export type LiveCapture = z.infer<typeof liveCaptureSchema>;
+
+export const visualBundleSchema = z.object({
+  version: z.string(),
+  images: z.array(z.object({ data: z.string(), mimeType: z.string() })),
+  items: z.array(z.object({
+    page: z.number(), index: z.number(), note: z.number().optional(),
+    width: z.number(), height: z.number(),
+    left: z.number(), top: z.number(), right: z.number(), bottom: z.number(),
+    image: z.number().optional(), tile: z.number().optional(), live: z.string().optional(), slide: z.boolean().optional(),
+  })),
+  overview: z.number().optional(),
+  incomplete: z.boolean(),
+});
+export type VisualBundle = z.infer<typeof visualBundleSchema>;
+
 export const regionsSchema = z.array(z.object({
+  capture: liveCaptureSchema.optional(),
+  visual: z.boolean().optional(),
+  version: z.string().max(128).optional(),
   page: z.number().int().positive(),
   x: z.number().min(0).max(1), y: z.number().min(0).max(1),
   w: z.number().positive().max(1), h: z.number().positive().max(1),
-  ids: z.array(z.string().max(240)).max(8).optional(),
-})).max(24);
+  ids: z.array(z.string().max(400)).max(8).optional(),
+  // x/y/w/h stay in page (HTML viewport) coordinates. Keep binding-relative data separately.
+  binding: z.object({
+    coordSpace: z.enum(["viewport", "stage", "element", "element_box"]),
+    x: z.number().min(0).max(1), y: z.number().min(0).max(1),
+    w: z.number().min(0).max(1), h: z.number().min(0).max(1),
+    anchorSelector: z.string().max(400).optional(),
+    anchorText: z.string().max(200).optional(),
+    timingStep: z.number().int().min(0).optional(),
+    htmlHash: z.string().max(240).optional(),
+    htmlPageSig: z.string().max(260).optional(),
+    scrollRatio: z.number().min(0).max(1).optional(),
+  }).optional(),
+  blockIds: z.array(z.string().max(240)).max(32).optional(),
+  quote: z.string().max(250).optional(),
+})).max(MAX_REGIONS);
 export type Region = z.infer<typeof regionsSchema>[number];
 
 export const annotationSchema = z.object({
@@ -191,6 +232,18 @@ export const annotationSchema = z.object({
   targetAgentTitle: z.string().optional(),
 });
 export type Annotation = z.infer<typeof annotationSchema>;
+
+/** One note number, independently projected for every region on both clients. */
+export function annotationParts(note: Annotation): Annotation[] {
+  if (!note.regions?.length) return [note];
+  return note.regions.map(({page, x, y, w, h, ids, binding, blockIds, quote}) => ({
+    ...note, page, x, y, w, h, regions: undefined,
+    anchorSelector: undefined, coordSpace: "viewport", timingStep: undefined, anchorText: undefined,
+    htmlHash: binding ? undefined : note.htmlHash, htmlPageSig: binding ? undefined : note.htmlPageSig,
+    scrollRatio: binding ? undefined : note.scrollRatio, ...binding,
+    anchorTargets: ids, blockId: blockIds?.[0] ?? null, quote: quote ?? note.quote,
+  }));
+}
 
 export const userEditRecordSchema = z.object({
   id: z.string(),
@@ -297,6 +350,8 @@ export const documentDetailSchema = z.object({
   trackedChanges: z.array(trackedChangeSchema),
   userEdits: z.array(userEditRecordSchema),
   pages: z.array(renderedPageSchema),
+  // Editing mode has no rendered pages. Keep native geometry independent of PDF pagination.
+  slideBoxes: z.record(z.string(), z.array(pageBoxSchema)).optional(),
   renderError: z.string().nullable(),
   onlyofficeEditorUrl: z.string().nullable(),
   onlyofficeEditorPath: z.string().nullable().optional(),

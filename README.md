@@ -1,12 +1,21 @@
-# Dark Doc Editor for Paseo
+# Dark Doc Editor 2.0 for Paseo
 
-Dual-mode Word & WPS document editor and AI collaboration workspace plugin for [Paseo](https://paseo.sh) — combining **ONLYOFFICE WYSIWYG editing**, **zero-Docker Canvas paginated review & lossless OOXML patching**, and **native Paseo `AgentChat` integration**.
+[English guide](GUIDE.md) · [中文使用指南](GUIDE.zh-CN.md) · [Release notes / 更新说明](CHANGELOG.md) · [Install / 安装](#install)
 
-双模式 Word / WPS 文档编辑与 Agent 协同改稿 [Paseo](https://paseo.sh) 插件：融合 **ONLYOFFICE 所见即所得编辑**、**零 Docker 高保真 Canvas 分页审阅与无损改字** 以及 **原生 Paseo `AgentChat` 多模态对话**。
+Review Word, WPS, PowerPoint, HTML and images beside a [Paseo](https://paseo.sh) conversation. Select text or draw around several areas, check the evidence, then ask a question, request a revision or save a note.
 
-**License**: [PolyForm Noncommercial 1.0.0](LICENSE) (Personal / Noncommercial Use Only · 仅限个人与非商用) · **Authors**: [fiyen](https://github.com/fiyen) & Gemini Neon · **Requires**: Paseo `>=0.21.6`
+在 Paseo 会话旁打开文档、演示、网页或图片。可以把图表与结论一起框给助手核对，选中一句话定向改稿，也可以边读边标记，最后一次提交。
 
----
+![Dark Doc Editor 2.0 showing two selected areas and separate review notes](assets/slide-review.png)
+
+## Try it in a minute / 一分钟上手
+
+1. Open a workspace file with **Doc Editor** or enter `/docedit docs/deck.pptx` in a conversation. 也可以从侧栏进入「文档编辑」，按类型筛选文件。
+2. In **Review**, right-drag over a chart. Hold Ctrl or ⌘ and drag over its conclusion. 在手机上按住约一秒再拖动，点「加选」后直接画下一处。
+3. Choose **Ask** to check the figures. Choose **Revise** to change only the conclusion. Check the recipient, then send. 「提问」用于讨论，「修改」用于改稿。只想先记下来时，点「存为标记」。
+4. Inspect the updated file and compare versions when available. 清除当前选区后可批量发送待办。插件标记和 Word 原生批注独立保存。
+
+See the [complete walkthrough](GUIDE.md) or [中文图解](GUIDE.zh-CN.md) for selection gestures, linked regions, speaker notes, review and recovery.
 
 ## Screenshots / 界面预览
 
@@ -23,6 +32,10 @@ Dual-mode Word & WPS document editor and AI collaboration workspace plugin for [
 
 <details>
 <summary>简体中文界面截图 / Simplified Chinese UI Screenshots</summary>
+
+#### 多处框选与待发标记
+
+![框住两期数据和结论，单独修改选区](assets/slide-review.zh-CN.png)
 
 #### 桌面端 — ONLYOFFICE 编辑与原生 `AgentChat` 同屏协同
 ![Desktop Chinese ONLYOFFICE & AgentChat workspace](assets/screenshot-desktop-workspace.jpg)
@@ -57,57 +70,45 @@ Give your AI agent this prompt:
 
 ---
 
-## Quick Install / 快速安装
+<a id="install"></a>
+## Install or upgrade / 安装与升级
 
-Ensure plugins are enabled in your Paseo daemon (`Settings > Plugins > Enable plugins`), then run:
+Requires Paseo 0.21.6 or newer, enabled plugins and npm on the daemon host. Choose **one** source. 请在守护进程所在主机执行命令。同一插件只选一种安装来源。
 
-确保 Paseo 已开启插件开关（**设置 > 插件 > 启用插件**），然后执行：
+**Existing managed installation / 已从商店或 Git 安装**
 
-```bash
-paseo plugin install git:fiyen/paseo-dark-doc-editor --ref main
-```
-
-Verify the plugin is running:
+Save your work and close any active Office editor before updating. Review the source and revision in the prompt. Use the runtime ID reported by `paseo plugin ls` if yours differs.
 
 ```bash
-paseo plugin ls dark-doc-editor
+paseo plugin ls
+paseo plugin update dark-doc-editor
 ```
 
----
+商店安装只获取已经审核的版本。若商店尚未通过 2.0 审核，更新命令仍会显示上一版。通过本地目录安装的用户请更新自己的源码和依赖，再重载插件。请勿直接修改 Paseo 托管目录。
 
-## Core Features / 核心特性
+**New registry installation / 从商店首次安装**
 
-- **Dual-Mode Editing / 双模式互补**
-  - **ONLYOFFICE Mode (Desktop / Web)**: Full Word/WPS layout fidelity, native comments, Track Changes, dark UI shell, optional dark paper view, and in-place partial updates when agents patch paragraphs.
-  - **Canvas Mode (Desktop / Web / iOS / Android — Zero Docker)**: High-fidelity paginated rendering via LibreOffice + Poppler, supporting text selection, box highlights, numbered pin annotations, and direct lossless `.docx` paragraph/table-cell editing.
-- **Native Paseo `AgentChat` Collaboration / 原生会话协同**
-  - Embeds Paseo's native `AgentChat` beside the document with full image paste/upload and file attachment support.
-  - Cleanly separates **Edit mode** (`[DarkDoc快改]`, single-step fast lossless paragraph patching) from **Ask mode** (`[DarkDoc提问]`, strictly read-only Q&A).
-- **Smart Review Triage / 批注与修改精细分流**
-  - Native Word comments prefixed with `@ai` (or `＠ai`) are queued for AI action; ordinary human review comments stay untouched for collaborators.
-  - User direct edits are opt-in when sending batch feedback so manual edits never hijack agent prompts.
-  - **Stale ONLYOFFICE Callback Guard**: Rejects delayed late `status=2` callbacks from superseded ONLYOFFICE sessions so newer disk edits are never overwritten, quarantining unsaved comments into conflict snapshots.
-- **Lossless OOXML Engine / 无损 OOXML 引擎**
-  - Parses and patches `.docx` paragraphs and table cells directly via `jszip` while preserving paragraph styles, run formatting, fonts, table borders, embedded images, comments, and OMML math equations.
-- **Fast Multi-Host Bridge Probing / 多通道极速桥接**
-  - Fixed preferred local bridge port (`18791`, automatic ephemeral fallback) with first-wins parallel origin probing across localhost, Tailscale, and LAN plus preferred-host head-start caching.
-- **Mobile Ready / 移动端原生适配**
-  - Dedicated mobile layout (`Doc | Chat | Notes` / `文档 | 会话 | 标记`) with continuous paginated document browsing, pinch-to-zoom, native `AgentChat`, and Android edge-to-edge keyboard inset handling.
-- **Full 5-Language i18n / 完整五语种国际化**
-  - Built-in support for **English**, **简体中文**, **繁體中文**, **日本語**, and **한국어** across desktop, web, mobile, agent prompts (`[DarkDocFastEdit]` / `[DarkDocAsk]` and `[DarkDoc快改]` / `[DarkDoc提问]`), and the embedded ONLYOFFICE toolbar. Follows Paseo's **Settings > Language** automatically (`auto`) or can be overridden per host in plugin settings.
+```bash
+paseo plugin add fiyen/dark-doc-editor
+```
 
----
+**New installation pinned to 2.0.0 / 按 Git 标签首次安装**
 
-## Supported Formats / 支持格式
+```bash
+paseo plugin install git:fiyen/paseo-dark-doc-editor --ref v2.0.0
+```
 
-| Format | Canvas Preview & Annotations | Lossless XML Patching | ONLYOFFICE WYSIWYG Editing |
-| --- | :---: | :---: | :---: |
-| `.docx` | Yes | Yes (paragraphs & tables) | Yes (Word) |
-| `.pptx` | Yes | Yes (slides, grouped shapes, tables & speaker notes) | Yes (Presentation) |
-| `.doc`, `.wps`, `.rtf`, `.odt` | Yes | Convert to `.docx` / ONLYOFFICE | Yes (Word) |
-| `.ppt`, `.dps`, `.odp` | Yes | Convert to `.pptx` / ONLYOFFICE | Yes (Presentation) |
+Verify with `paseo plugin ls` and reopen the file tab. Direct Git installs and registry installs have different update paths. [Paseo publishing and update rules](https://paseo.sh/docs/plugins/publishing#plugin-registry)
 
----
+## File support / 支持格式
+
+| Files | What you can do | 使用提示 |
+| --- | --- | --- |
+| DOCX | Select text, review tracked paragraphs and patch text in paragraphs and table cells | 编辑模式使用 ONLYOFFICE，审阅模式可按段落定位 |
+| PPTX | Select shapes and text, draw multiple regions, present slides and inspect speaker notes | 选中对象或右键画框，可把当前页和选区带到会话 |
+| DOC, WPS, RTF, ODT, PPT, DPS, ODP | Preview or open in a compatible Office editor. Convert to DOCX or PPTX before structured edits | 转换后先检查版式，并保留原文件 |
+| HTML, HTM | Interact with live pages, preview printed pages and revise identifiable text blocks | 先切到目标画面再框选。动态生成的文字可能需要修改源码 |
+| PNG, JPG, JPEG, WEBP, GIF, BMP, SVG | View, select, annotate and send visual references | 具体图像修改能力取决于目标会话和可用工具 |
 
 ## Built-in Agent Tools / 内置 Agent 工具
 
@@ -117,8 +118,8 @@ When an interactive Paseo agent opens, Dark Doc Editor registers five tools auto
 | --- | --- |
 | `doc_editor_list` | List Word, WPS, and PowerPoint files in the workspace with annotation, comment, revision, and edit counts |
 | `doc_editor_read_feedback` | Read open pin annotations, native Word/PowerPoint comments, tracked changes, and user edit diffs |
-| `doc_editor_read_structure` | Inspect indexed `.docx` paragraphs/tables (`p:N`, `t:T:rR:cC:pP`) and `.pptx` slides/tables/notes (`s:S:sh:H:p:P`, `s:S:t:T:rR:cC:pP`, `s:S:note:p:P`) |
-| `doc_editor_patch_paragraphs` | Losslessly patch `.docx` or `.pptx` blocks (preserving styles, layouts, animations, borders, images, and math) with optional one-shot annotation resolution |
+| `doc_editor_read_structure` | Inspect HTML text blocks (`h:N`), indexed `.docx` paragraphs/tables (`p:N`, `t:T:rR:cC:pP`) and `.pptx` slides/tables/notes (`s:S:sh:H:p:P`, `s:S:t:T:rR:cC:pP`, `s:S:note:p:P`) |
+| `doc_editor_patch_paragraphs` | Update text in DOCX, PPTX and HTML blocks by ID with optional one-shot annotation resolution |
 | `doc_editor_resolve_notes` | Mark handled annotations, native comments, and direct-edit diffs as resolved |
 
 ---
@@ -127,7 +128,7 @@ When an interactive Paseo agent opens, Dark Doc Editor registers five tools auto
 
 ### 1. Canvas Mode Dependencies (Zero Docker)
 
-Install LibreOffice and Poppler on the Paseo daemon host:
+Install LibreOffice and Poppler on the Paseo daemon host for Office review. Paginated HTML prefers Chrome or Chromium and falls back to LibreOffice. Images open directly.
 
 ```bash
 # Ubuntu / Debian
@@ -139,7 +140,7 @@ brew install --cask libreoffice && brew install poppler
 
 ### 2. ONLYOFFICE Document Server (Optional, Linux Docker Helper)
 
-If you want full WYSIWYG Word/WPS editing on desktop/web, start a local ONLYOFFICE Community Edition container using the bundled helper script (inspect it before running with `sudo`):
+If you want WYSIWYG Word, WPS or PowerPoint editing on desktop/web, start a local ONLYOFFICE Community Edition container using the bundled helper script (inspect it before running with `sudo`):
 
 ```bash
 # Locate installed plugin path first via `paseo plugin ls dark-doc-editor`
@@ -168,14 +169,14 @@ Configure options in Paseo under **Settings > Plugins > Dark Doc Editor**:
 
 ---
 
-## Data Privacy & Security / 数据隐私与安全说明
+<a id="privacy"></a>
+## Permissions and data / 权限与数据
 
-- **Local Workspace Storage**: Documents, automatic backups, conflict snapshots, and sidecar review metadata (`.paseo-doc-editor/`) stay strictly inside your active workspace directory.
-- **Agent Provider Disclosure**: When you dispatch selected paragraphs, annotations, comments, diffs, or chat attachments to an agent—or when an agent invokes `doc_editor_*` tools—that selected content is sent to the AI model provider configured for that Paseo agent.
-- **Token-Gated Bridge**: Local bridge URLs use random per-session tokens and strictly validate workspace boundaries so files outside the active workspace cannot be accessed.
-- **Trusted Plugin Scope**: Like all Paseo plugins, Dark Doc Editor runs unsandboxed on your daemon host. Review the source code and scripts before installing or granting `sudo` for optional Docker/font helpers.
-
----
+- The plugin runs with the daemon user's permissions. It reads workspace files, writes requested edits, and keeps review state, backups and conflicts under `.paseo-doc-editor/`. Rendered pages are cached under `~/.cache/dark-doc-editor/` on the host. Treat caches and backups as sensitive.
+- The bridge listens on host network interfaces, prefers port 18791 and uses temporary access URLs for documents. Restrict access to trusted networks. The configured ONLYOFFICE server receives files opened there. Open only trusted HTML, whose scripts and external resources may access the network.
+- Interactive agents can use five document tools and receive instructions for editing and read-only questions. Sending an instruction or invoking tools can disclose paths, file content, quoted text, images including context outside the selection, comments, diffs, attachments and tool results to the configured AI provider.
+- 插件按守护进程用户权限运行。文档服务器可接收打开的文件，HTML 脚本和外部资源可能联网。选区图、周边文字、批注和工具读取的内容可能传给模型服务商。请核对会话和文件授权，妥善保管备份、预览缓存和访问链接。
+- The managed Git build installs the locked runtime packages `jszip`, `sharp` and `html2canvas` with npm lifecycle scripts disabled. Optional Docker and font scripts can make privileged host changes. Read them before use.
 
 ## Development & Testing / 本地开发与测试
 

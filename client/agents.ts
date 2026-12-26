@@ -85,13 +85,10 @@ export async function sendMessageToAgent(
   media?: ChatMediaPayload,
 ): Promise<void> {
   const ref = paseo.agents.ref(agentId);
-  const mediaOpts: Record<string, unknown> = {};
-  if (media?.images && media.images.length > 0) {
-    mediaOpts.images = media.images;
-  }
-  if (media?.attachments && media.attachments.length > 0) {
-    mediaOpts.attachments = media.attachments;
-  }
   // A timeout can occur after acceptance. Never retry by interrupting an active turn.
-  await ref.send(text, { activeTurnBehavior: "queue", ...mediaOpts } as never);
+  await ref.send(text, {
+    activeTurnBehavior: "queue",
+    ...(media?.images?.length ? { images: media.images } : {}),
+    ...(media?.attachments?.length ? { attachments: media.attachments } : {}),
+  });
 }

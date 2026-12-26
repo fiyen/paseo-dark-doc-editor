@@ -1,3 +1,5 @@
+import { extractPptxSlideElements } from "./pptx";
+import { buildVisuals } from "./selection-visuals";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -6,6 +8,7 @@ import {
   formatBlockKindLabel,
   matchTextToBlock,
 } from "../shared/block-locate";
+import { isWordParagraphPin } from "../shared/word-pins";
 import {
   buildAgentFeedbackPrompt,
   buildTargetedAskPrompt,
@@ -231,6 +234,7 @@ export async function loadDocumentDetail(input: {
   const version = makeFileVersion(st.size, st.mtimeMs);
   const state = await store.readDocState(input.root, relPath);
 
+  let slideBoxes: DocumentDetail["slideBoxes"];
   let blocks: DocBlock[] = [];
   let nativeComments: NativeComment[] = [];
   let trackedChanges: TrackedChange[] = [];
@@ -238,6 +242,9 @@ export async function loadDocumentDetail(input: {
   if (isEditableBlocksExt(ext)) {
     const buf = await readFile(absPath);
     const parsed = await parseOoxmlBuffer(ext, buf);
+    if (ext === "pptx" && input.renderPages === false) {
+      slideBoxes = await extractPptxSlideElements(buf).then(map => Object.fromEntries(map)).catch(() => undefined);
+    }
     blocks = parsed.blocks;
     if (isEditableOoxmlExt(ext)) {
       recordOoxmlBadgeCache(absPath, version, {
@@ -261,6 +268,9 @@ export async function loadDocumentDetail(input: {
     );
     nativeComments = nativeComments.map(c => ({ ...c, sentToAgent: state.sentComments?.[c.id] === c.text }));
     trackedChanges = parsed.trackedChanges;
+    // Keep review-only text out of the on-disk baseline and agent-facing blocks.
+    const review = parsed.reviewTextByBlock;
+    if (review) blocks = blocks.map(b => review.has(b.id) ? { ...b, reviewText: review.get(b.id) } : b);
   }
 
   let pages: DocumentDetail["pages"] = [];
@@ -329,6 +339,7 @@ export async function loadDocumentDetail(input: {
     trackedChanges,
     userEdits: state.userEdits,
     pages,
+    slideBoxes,
     renderError,
     onlyofficeEditorUrl,
     onlyofficeEditorPath,
@@ -476,6 +487,8 @@ export async function convertDocumentToDocx(root: string, relPathInput: string):
 
 export async function prepareAgentFeedback(input: {
   root: string;
+  expectedVersion?: string;
+  renderDpi?: number;
   relPath: string;
   annotationIds?: readonly string[];
   nativeCommentIds?: readonly string[];
@@ -521,6 +534,10 @@ export async function prepareAgentFeedback(input: {
         ? state.userEdits.filter((e) => !e.acknowledged)
         : [];
 
+  const targets = annotations.flatMap(a => (a.regions ?? []).map((area,i) => ({area,index:i+1,note:a.number})).filter(t => t.area.visual));
+  const visuals = input.expectedVersion
+    ? await buildVisuals(absPath, ext, input.expectedVersion, input.renderDpi ?? 150, targets)
+    : undefined;
   const prompt = buildAgentFeedbackPrompt({
     relPath,
     annotations,
@@ -533,6 +550,7 @@ export async function prepareAgentFeedback(input: {
 
   return {
     prompt,
+    visuals,
     delivery: {
       notes: annotations.map(a => ({ id: a.id, revision: a.updatedAt ?? a.createdAt })),
       edits: chosenEdits.map(e => ({ id: e.id, revision: e.at })),
@@ -549,6 +567,8 @@ export async function prepareAgentFeedback(input: {
 
 export async function prepareTargetedBlockDispatch(input: {
   root: string;
+  expectedVersion?: string;
+  renderDpi?: number;
   relPath: string;
   blockId: string | null;
   page?: number;
@@ -580,7 +600,15 @@ export async function prepareTargetedBlockDispatch(input: {
   const { absPath, relPath, ext } = await resolveDocPath(input.root, input.relPath);
   let blocks: DocBlock[] = [];
   let trackedBlockIds = new Set<string>();
-  if (isEditableBlocksExt(ext)) {
+  const visualRegions = (input.regions ?? []).filter(r => r.visual);
+  if (input.expectedVersion && visualRegions.some(r => r.version && r.version !== input.expectedVersion)) {
+    throw new Error("文件已更新，请重新框选 / Document changed. Select again.");
+  }
+  const visuals = input.expectedVersion && visualRegions.length
+    ? await buildVisuals(absPath, ext, input.expectedVersion, input.renderDpi ?? 150,
+      visualRegions.map((area,i) => ({area,index:i+1}))) : undefined;
+  // Region dispatch already carries the selected text and native anchors.
+  if (!visuals && isEditableBlocksExt(ext)) {
     try {
       const parsed = await parseOoxmlBuffer(ext, await readFile(absPath));
       blocks = parsed.blocks;
@@ -650,6 +678,7 @@ export async function prepareTargetedBlockDispatch(input: {
     });
   }
 
+  const paragraphOnly = isWordParagraphPin(ext, { ...input, blockId: resolvedBlockId });
   const promptInput = {
     relPath,
     absPath,
@@ -657,9 +686,9 @@ export async function prepareTargetedBlockDispatch(input: {
     blockId: resolvedBlockId,
     blockKindLabel: matchedBlock ? formatBlockKindLabel(matchedBlock, input.locale ?? "zh-CN") : null,
     sectionHeading,
-    page: input.page ?? null,
-    x: input.x ?? null,
-    y: input.y ?? null,
+    page: paragraphOnly ? null : input.page ?? null,
+    x: paragraphOnly ? null : input.x ?? null,
+    y: paragraphOnly ? null : input.y ?? null,
     w: input.w ?? null,
     h: input.h ?? null,
     selectorHint: input.selectorHint ?? null,
@@ -684,6 +713,7 @@ export async function prepareTargetedBlockDispatch(input: {
 
   return {
     prompt,
+    visuals,
     resolvedBlockId,
     annotation,
   };

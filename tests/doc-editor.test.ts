@@ -2565,7 +2565,9 @@ describe("Dark Doc Editor core engine", () => {
 
     // 3. Mobile uses keyboard-safe in-panel overlays (not <Modal>) for pin/edit sheets, caches unsent drafts, sorts unresolved first, and allows editing existing notes
     const nativeSrc = await readFile(path.join(process.cwd(), "client/native-editor.tsx"), "utf8");
-    expect(nativeSrc).toContain("sortAnnotationsForDisplay(detail.annotations)");
+    expect(nativeSrc).toContain("sortAnnotationsForDisplay(previewNotes)");
+    expect(nativeSrc).toContain("previewNotes.find(a => a.id === editingNoteId)");
+    expect(nativeSrc).toContain("a.paragraphLocation !== null");
     expect(nativeSrc).toContain("mobilePinDraftCache");
     expect(nativeSrc).toContain("mobileAnnEditDraftCache");
     expect(nativeSrc).toContain("mobileComposeDraftCache");
@@ -2576,7 +2578,7 @@ describe("Dark Doc Editor core engine", () => {
 
     // 4. Desktop also sorts unresolved first and caches popover drafts
     const webSrc = await readFile(path.join(process.cwd(), "client/web.ts"), "utf8");
-    expect(webSrc).toContain("sortAnnotationsForDisplay(annotations)");
+    expect(webSrc).toContain("sortAnnotationsForDisplay(previewNotes())");
     expect(webSrc).toContain("popoverDraftCache");
   });
 

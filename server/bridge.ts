@@ -21,6 +21,8 @@ import {
   getOnlyOfficeDocumentType,
   isEditableOoxmlExt,
 } from "../shared/types";
+import { onlyOfficeSlideScript } from "./onlyoffice-slides";
+import { onlyOfficeLocateScript } from "./onlyoffice-locate";
 import { buildLiveHtmlBridgeScript, buildLiveHtmlStorageShim } from "./html";
 import { computeBlockDiffs, parseOoxmlBuffer } from "./ooxml";
 import * as store from "./store";
@@ -1181,28 +1183,6 @@ export class LocalBridgeServer {
               }
             }
           }
-          } else if (typeof Api !== "undefined" && typeof Api.GetPresentation === "function") {
-            var pres = Api.GetPresentation();
-            var slide = pres && typeof pres.GetCurrentSlide === "function" ? pres.GetCurrentSlide() : null;
-            if (slide && typeof slide.GetAllShapes === "function") {
-              var shapes = slide.GetAllShapes() || [];
-              var slideTexts = [];
-              for (var si = 0; si < shapes.length; si++) {
-                var sh = shapes[si];
-                var dc = sh && typeof sh.GetDocContent === "function" ? sh.GetDocContent() : null;
-                if (!dc || typeof dc.GetElementsCount !== "function") continue;
-                var ec = dc.GetElementsCount();
-                for (var ei = 0; ei < ec; ei++) {
-                  var elObj = dc.GetElement(ei);
-                  var et = (elObj && typeof elObj.GetText === "function" ? elObj.GetText() : "") || "";
-                  if (et.trim()) slideTexts.push(et.trim());
-                }
-              }
-              if (slideTexts.length > 0 && !res.paragraphText) {
-                res.paragraphText = slideTexts[0];
-                if (slideTexts.length > 1) res.nextText = slideTexts[1].slice(0, 300);
-              }
-            }
           }
         } catch (_) {}
         return res;
@@ -1219,6 +1199,10 @@ export class LocalBridgeServer {
   }
 
   function captureCurrentParagraph(trigger) {
+    if (window.Asc.plugin.info && window.Asc.plugin.info.editorType === "slide") {
+      emitToHost({type:"slide-pick"});
+      return;
+    }
     try {
       window.Asc.plugin.executeMethod("GetSelectedText", [{ Numbering: false, Math: false }], function(selectedText) {
         var sel = typeof selectedText === "string" ? selectedText.trim() : "";
@@ -1243,10 +1227,11 @@ export class LocalBridgeServer {
   var lastEmittedSel = "";
 
   function scheduleSelectionSync(fromClick) {
-    // Do NOT auto-hijack casual clicks/shape selections in PowerPoint slide mode; slides use explicit box selection.
+    // The presentation wrapper reads the actual drawing selection, never the first slide paragraph.
     if (window.Asc && window.Asc.plugin && window.Asc.plugin.info && window.Asc.plugin.info.editorType === "slide") {
       return;
     }
+    var generation = locateGeneration;
     if (fromClick) pendingFromClick = true;
     if (syncTimer) clearTimeout(syncTimer);
     syncTimer = setTimeout(function() {
@@ -1255,11 +1240,13 @@ export class LocalBridgeServer {
       pendingFromClick = false;
       try {
         window.Asc.plugin.executeMethod("GetSelectedText", [{ Numbering: false, Math: false }], function(selectedText) {
+          if (generation !== locateGeneration) return;
           var sel = typeof selectedText === "string" ? selectedText.trim() : "";
           if (sel) {
             if (!wasClick && sel === lastEmittedSel) return;
             lastEmittedSel = sel;
             readParagraphAndNeighbors(function(info) {
+              if (generation !== locateGeneration) return;
               emitToHost({
                 type: "selection-sync",
                 trigger: "selection",
@@ -1274,7 +1261,7 @@ export class LocalBridgeServer {
           if (!wasClick) return;
           lastEmittedSel = "";
           readParagraphAndNeighbors(function(info) {
-            if (!info.paragraphText) return;
+            if (generation !== locateGeneration || !info.paragraphText) return;
             emitToHost({
               type: "selection-sync",
               trigger: "click",
@@ -1289,30 +1276,7 @@ export class LocalBridgeServer {
     }, 180);
   }
 
-  function locateBySnippets(snippets, blockId, idx) {
-    var i = idx || 0;
-    if (!Array.isArray(snippets) || i >= snippets.length) {
-      emitToHost({ type: "locate-result", blockId: blockId || null, found: false });
-      return;
-    }
-    var q = String(snippets[i] || "").trim();
-    if (!q) {
-      locateBySnippets(snippets, blockId, i + 1);
-      return;
-    }
-    try {
-      window.Asc.plugin.executeMethod("SearchNext", [{ searchString: q, matchCase: false }, true], function(found) {
-        if (found) {
-          emitToHost({ type: "locate-result", blockId: blockId || null, found: true, matchedSnippet: q });
-        } else {
-          locateBySnippets(snippets, blockId, i + 1);
-        }
-      });
-    } catch (err) {
-      emitToHost({ type: "locate-result", blockId: blockId || null, found: false, error: String(err) });
-    }
-  }
-
+${onlyOfficeLocateScript}
   function applyInPlacePatches(patches, version) {
     if (!Array.isArray(patches) || patches.length === 0) {
       emitToHost({ type: "patch-result", ok: false, version: version || "", reason: "empty" });
@@ -1449,7 +1413,7 @@ export class LocalBridgeServer {
     if (msg.type === "capture-selection") {
       captureCurrentParagraph("toolbar");
     } else if (msg.type === "locate-text") {
-      locateBySnippets(msg.snippets || [], msg.blockId || null, 0);
+      locateText(msg);
     } else if (msg.type === "apply-patches") {
       applyInPlacePatches(msg.patches || [], msg.version || "");
     } else if (msg.type === "ping-plugin") {
@@ -1486,7 +1450,10 @@ export class LocalBridgeServer {
     if (t === "Selection" || t === "Target" || t === "Table" || t === "Shape" || !t) {
       items.push({
         id: "dde_send_paragraph",
-        text: {
+        text: window.Asc.plugin.info && window.Asc.plugin.info.editorType === "slide" ? {
+          en:"Select slide object for Paseo", zh:"把所选对象带入会话", "zh-TW":"將所選物件帶入對話",
+          ja:"選択したオブジェクトを会話に追加", ko:"선택한 개체를 대화에 추가"
+        } : {
           en: "Select Paragraph for Paseo Composer",
           zh: "选中此段到右下角对话框",
           "zh-TW": "選取此段至右下角對話框",
@@ -1519,6 +1486,7 @@ export class LocalBridgeServer {
     const isMobile = Boolean(opts.isMobile);
     const isCompact = Boolean(opts.isCompact);
     const viewOnly = Boolean(opts.viewOnly);
+    const slides = getOnlyOfficeDocumentType(session.ext) === "slide";
     const resolvedLang =
       opts.langOverride ||
       (settings.uiLanguage && settings.uiLanguage !== "auto"
@@ -1635,8 +1603,10 @@ export class LocalBridgeServer {
         } catch (_) {}
       }
 
+      ${slides ? onlyOfficeSlideScript : ""}
       function forwardToParent(msg) {
         if (!msg || typeof msg !== "object") return;
+        ${slides ? `if (msg.type === "slide-pick" && pickSlideObject) { pickSlideObject(); return; }` : ""}
         if (msg.type === "plugin-ready") {
           emitHost({ source: "dark-doc-editor-oo", sessionToken: SESSION_TOKEN, type: "plugin-ready" });
         } else if (msg.type === "paragraph-picked" || msg.type === "selection-sync") {
@@ -1655,6 +1625,8 @@ export class LocalBridgeServer {
             source: "dark-doc-editor-oo",
             sessionToken: SESSION_TOKEN,
             type: "locate-result",
+            requestId: msg.requestId || "",
+            method: msg.method || "",
             blockId: msg.blockId || null,
             found: Boolean(msg.found),
             matchedSnippet: msg.matchedSnippet || ""
@@ -1676,6 +1648,15 @@ export class LocalBridgeServer {
 
       window.__ddeDispatchCommand = function(data) {
         if (!data || typeof data !== "object") return;
+        ${slides ? `if (data.type === "slide-marks") {
+          if (setSlideSelection) setSlideSelection(data.areas, data.jump);
+          return;
+        }
+        if (data.type === "slide-box-mode") {
+          slideBoxMode = !!data.enabled;
+          if (slideControl) slideControl(slideBoxMode);
+          return;
+        }` : ""}
         var cmd = Object.assign({}, data, { source: "dark-doc-editor-host", sessionToken: SESSION_TOKEN });
         try { if (bc) bc.postMessage(cmd); } catch (_) {}
       };
@@ -1709,7 +1690,7 @@ export class LocalBridgeServer {
           forwardToParent(data);
           return;
         }
-        if (data.source === "dark-doc-editor-paseo") {
+        if (data.source === "dark-doc-editor-paseo" && ev.source === window.parent) {
           window.__ddeDispatchCommand(data);
         }
       });
@@ -1739,6 +1720,10 @@ export class LocalBridgeServer {
       }
       var config = ${configJson};
       config.events = {
+        ${slides ? `onDocumentReady: function() {
+          try { setupSlides(); } catch (_) {}
+          if (!slideControl) slideEvent("slide-unavailable");
+        },` : ""}
         onAppReady: function() {
           emitHost({ source: "dark-doc-editor-oo", sessionToken: SESSION_TOKEN, type: "ready" });
           if (bc) {
