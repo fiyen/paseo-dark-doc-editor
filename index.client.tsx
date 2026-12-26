@@ -64,7 +64,7 @@ export default function contribute(client: PluginClientContext) {
       id: "open-dark-doc-editor",
       title: pluginMessages.message("app.cmdOpenPanel"),
       icon: "FilePenLine",
-      keywords: ["word", "wps", "docx", "doc", "editor", "onlyoffice", "文档", "批注", "编辑"],
+      keywords: ["word", "wps", "docx", "doc", "ppt", "pptx", "dps", "odp", "html", "htm", "png", "jpg", "jpeg", "webp", "svg", "image", "slides", "editor", "onlyoffice", "文档", "幻灯片", "演示", "网页", "图片", "批注", "编辑"],
       context: "agent",
       onSelect: ({ agent, workspaceLayout }) => {
         void workspaceLayout.open({ panelId: PANEL_ID, params: { agentId: agent.id } });
@@ -74,7 +74,7 @@ export default function contribute(client: PluginClientContext) {
       id: "open-dark-doc-editor-home",
       title: pluginMessages.message("app.cmdOpenHome"),
       icon: "FilePenLine",
-      keywords: ["word", "wps", "docx", "doc", "editor", "文档", "编辑"],
+      keywords: ["word", "wps", "docx", "doc", "ppt", "pptx", "dps", "odp", "html", "htm", "png", "jpg", "jpeg", "webp", "svg", "image", "slides", "editor", "文档", "幻灯片", "网页", "图片", "编辑"],
       context: "global",
       onSelect: ({ openScreen }) => {
         openScreen({ screenId: HOME_SCREEN_ID });

@@ -9,19 +9,92 @@ import {
 } from "node:http";
 import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import net from "node:net";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { isChineseLocale, toOnlyOfficeLang } from "../shared/i18n";
 import type { EditorSettings } from "../shared/settings";
-import type { DocBlock } from "../shared/types";
-import { computeBlockDiffs, parseDocxBuffer } from "./ooxml";
+import {
+  type DocBlock,
+  type DocExt,
+  getImageMimeType,
+  getOnlyOfficeDocumentType,
+  isEditableOoxmlExt,
+} from "../shared/types";
+import { onlyOfficeSlideScript } from "./onlyoffice-slides";
+import { onlyOfficeLocateScript } from "./onlyoffice-locate";
+import { buildLiveHtmlBridgeScript, buildLiveHtmlStorageShim } from "./html";
+import { computeBlockDiffs, parseOoxmlBuffer } from "./ooxml";
 import * as store from "./store";
 import { makeFileVersion } from "./workspace";
 
 interface PageTokenEntry {
   pngPath: string;
   expiresAt: number;
+}
+
+interface HtmlPreviewSession {
+  token: string;
+  workspaceRoot: string;
+  relPath: string;
+  absPath: string;
+  version: string;
+  createdAt: number;
+}
+
+const ASSET_MIME_MAP: Record<string, string> = {
+  html: "text/html; charset=utf-8",
+  htm: "text/html; charset=utf-8",
+  css: "text/css; charset=utf-8",
+  js: "application/javascript; charset=utf-8",
+  mjs: "application/javascript; charset=utf-8",
+  json: "application/json; charset=utf-8",
+  svg: "image/svg+xml",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+  bmp: "image/bmp",
+  ico: "image/x-icon",
+  woff: "font/woff",
+  woff2: "font/woff2",
+  ttf: "font/ttf",
+  otf: "font/otf",
+  txt: "text/plain; charset=utf-8",
+  xml: "application/xml; charset=utf-8",
+  pdf: "application/pdf",
+};
+
+function getAssetContentType(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase().replace(/^\./, "");
+  return ASSET_MIME_MAP[ext] ?? "application/octet-stream";
+}
+
+function injectHtmlBridge(html: string, token: string): string {
+  const shim = buildLiveHtmlStorageShim();
+  const script = buildLiveHtmlBridgeScript({
+    sourceTag: "dark-doc-editor-oo",
+    sessionToken: token,
+    enableTextSelection: false,
+  });
+  let out = html;
+  const headMatch = /<head\b[^>]*>/i.exec(out);
+  if (headMatch) {
+    const idx = headMatch.index + headMatch[0].length;
+    out = out.slice(0, idx) + shim + out.slice(idx);
+  } else {
+    out = shim + out;
+  }
+  const bodyClose = out.search(/<\/body\s*>/i);
+  if (bodyClose >= 0) {
+    return out.slice(0, bodyClose) + script + out.slice(bodyClose);
+  }
+  const htmlClose = out.search(/<\/html\s*>/i);
+  if (htmlClose >= 0) {
+    return out.slice(0, htmlClose) + script + out.slice(htmlClose);
+  }
+  return out + script;
 }
 
 interface OnlyOfficeSession {
@@ -203,6 +276,7 @@ export class LocalBridgeServer {
   private pageTokens = new Map<string, PageTokenEntry>();
   private pageTokenByPath = new Map<string, string>();
   private ooSessions = new Map<string, OnlyOfficeSession>();
+  private htmlSessions = new Map<string, HtmlPreviewSession>();
   private ooEventStreams = new Map<string, Set<ServerResponse>>();
   private latestSessionKeyByPath = new Map<string, string>();
   private lastSavedByPath = new Map<string, { version: string; sessionKey: string; at: number }>();
@@ -407,6 +481,37 @@ export class LocalBridgeServer {
     };
   }
 
+  createHtmlPreviewSession(input: {
+    workspaceRoot: string;
+    relPath: string;
+    absPath: string;
+    version: string;
+  }): { previewUrl: string; previewPath: string; token: string } {
+    const token = randomBytes(20).toString("hex");
+    this.htmlSessions.set(token, {
+      token,
+      workspaceRoot: input.workspaceRoot,
+      relPath: input.relPath,
+      absPath: input.absPath,
+      version: input.version,
+      createdAt: Date.now(),
+    });
+    if (this.htmlSessions.size > 120) {
+      const oldest = this.htmlSessions.keys().next().value;
+      if (oldest) this.htmlSessions.delete(oldest);
+    }
+    const encodedRel = input.relPath
+      .split("/")
+      .map((seg) => encodeURIComponent(seg))
+      .join("/");
+    const previewPath = `/__dde__/html/${token}/${encodedRel}`;
+    return {
+      previewUrl: `${this.getLocalOrigin()}${previewPath}`,
+      previewPath,
+      token,
+    };
+  }
+
   async close(): Promise<void> {
     if (!this.server) return;
     for (const set of this.ooEventStreams.values()) {
@@ -456,12 +561,69 @@ export class LocalBridgeServer {
           return;
         }
         const bytes = await readFile(entry.pngPath);
+        const contentType = getImageMimeType(path.extname(entry.pngPath));
         res.writeHead(200, {
-          "Content-Type": "image/png",
+          "Content-Type": contentType,
           "Cache-Control": "private, max-age=3600",
           "Content-Length": String(bytes.length),
         });
         res.end(bytes);
+        return;
+      }
+
+      if (pathname.startsWith("/__dde__/html/")) {
+        const rest = pathname.slice("/__dde__/html/".length);
+        const slashIdx = rest.indexOf("/");
+        const token = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+        const encodedRel = slashIdx >= 0 ? rest.slice(slashIdx + 1) : "";
+        const session = this.htmlSessions.get(token);
+        if (!session) {
+          res.writeHead(404);
+          res.end("HTML preview session not found");
+          return;
+        }
+        try {
+          const decodedRel = encodedRel
+            ? encodedRel
+                .split("/")
+                .map((seg) => decodeURIComponent(seg))
+                .join("/")
+            : session.relPath;
+          const realRoot = await realpath(session.workspaceRoot);
+          const candidate = path.resolve(realRoot, decodedRel);
+          if (candidate !== realRoot && !candidate.startsWith(realRoot + path.sep)) {
+            res.writeHead(403);
+            res.end("Forbidden");
+            return;
+          }
+          const realTarget = await realpath(candidate);
+          if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+            res.writeHead(403);
+            res.end("Forbidden");
+            return;
+          }
+          const rawBytes = await readFile(realTarget);
+          const contentType = getAssetContentType(realTarget);
+          if (realTarget === session.absPath) {
+            const injected = Buffer.from(injectHtmlBridge(rawBytes.toString("utf8"), token), "utf8");
+            res.writeHead(200, {
+              "Content-Type": "text/html; charset=utf-8",
+              "Cache-Control": "no-store",
+              "Content-Length": String(injected.length),
+            });
+            res.end(injected);
+          } else {
+            res.writeHead(200, {
+              "Content-Type": contentType,
+              "Cache-Control": "private, max-age=60",
+              "Content-Length": String(rawBytes.length),
+            });
+            res.end(rawBytes);
+          }
+        } catch {
+          res.writeHead(404);
+          res.end("Not found");
+        }
         return;
       }
 
@@ -476,9 +638,9 @@ export class LocalBridgeServer {
         const [st, bytes] = await Promise.all([stat(session.absPath), readFile(session.absPath)]);
         const servedVer = makeFileVersion(st.size, st.mtimeMs);
         session.diskVersion = servedVer;
-        if (session.ext === "docx") {
+        if (isEditableOoxmlExt(session.ext)) {
           try {
-            const parsed = await parseDocxBuffer(bytes);
+            const parsed = await parseOoxmlBuffer(session.ext as DocExt, bytes);
             session.servedBlocks = parsed.blocks;
             session.servedCommentKeys = new Set(
               parsed.nativeComments.map((c) => `${c.author}|${c.text.trim()}`),
@@ -775,13 +937,13 @@ export class LocalBridgeServer {
       if (isStaleDisk || isSupersededKey) {
         let droppedComments: string[] = [];
         let hadTextChanges = false;
-        if (session.ext === "docx") {
+        if (isEditableOoxmlExt(session.ext)) {
           try {
             const [diskBytes, staleParsed] = await Promise.all([
               readFile(session.absPath),
-              parseDocxBuffer(nextBytes),
+              parseOoxmlBuffer(session.ext as DocExt, nextBytes),
             ]);
-            const diskParsed = await parseDocxBuffer(diskBytes);
+            const diskParsed = await parseOoxmlBuffer(session.ext as DocExt, diskBytes);
             const diskCommentKeys = new Set(
               diskParsed.nativeComments.map((c) => `${c.author}|${c.text.trim()}`),
             );
@@ -831,11 +993,11 @@ export class LocalBridgeServer {
       const prevState = await store.readDocState(session.workspaceRoot, session.relPath);
       let beforeBlocks = prevState.baselineBlocks;
       let diskCommentsSig: string | null = null;
-      let parsedNext: Awaited<ReturnType<typeof parseDocxBuffer>> | null = null;
-      if (session.ext === "docx") {
+      let parsedNext: Awaited<ReturnType<typeof parseOoxmlBuffer>> | null = null;
+      if (isEditableOoxmlExt(session.ext)) {
         try {
           const oldBytes = await readFile(session.absPath);
-          const diskParsed = await parseDocxBuffer(oldBytes);
+          const diskParsed = await parseOoxmlBuffer(session.ext as DocExt, oldBytes);
           // ALWAYS diff against the file currently on disk right before this ONLYOFFICE save —
           // never against an older stale baselineBlocks, or external/Agent disk edits get falsely
           // attributed to ONLYOFFICE as pending user edits!
@@ -844,7 +1006,7 @@ export class LocalBridgeServer {
             .map((c) => `${c.id}:${c.resolved ? 1 : 0}:${c.text}`)
             .sort()
             .join("|");
-          parsedNext = await parseDocxBuffer(nextBytes);
+          parsedNext = await parseOoxmlBuffer(session.ext as DocExt, nextBytes);
           const nextCommentsSig = parsedNext.nativeComments
             .map((c) => `${c.id}:${c.resolved ? 1 : 0}:${c.text}`)
             .sort()
@@ -885,9 +1047,9 @@ export class LocalBridgeServer {
         at: Date.now(),
       });
 
-      if (session.ext === "docx") {
+      if (isEditableOoxmlExt(session.ext)) {
         try {
-          const parsed = parsedNext ?? (await parseDocxBuffer(nextBytes));
+          const parsed = parsedNext ?? (await parseOoxmlBuffer(session.ext as DocExt, nextBytes));
           const diffs = computeBlockDiffs(beforeBlocks, parsed.blocks, "onlyoffice", Date.now());
           if (diffs.length > 0) {
             await store.appendUserEdits(session.workspaceRoot, session.relPath, diffs, newVersion, parsed.blocks);
@@ -912,11 +1074,11 @@ export class LocalBridgeServer {
       version: "1.0.0",
       variations: [
         {
-          description: "Locate paragraph and send targeted edit to Paseo agent session",
+          description: "Locate paragraph or slide text and send targeted edit to Paseo agent session",
           url: "index.html",
           icons: [],
           isViewer: true,
-          editors: ["word"],
+          editors: ["word", "slide"],
           isVisual: false,
           isSystem: true,
           type: "system",
@@ -973,6 +1135,7 @@ export class LocalBridgeServer {
       window.Asc.plugin.callCommand(function() {
         var res = { paragraphText: "", prevText: "", nextText: "" };
         try {
+          if (typeof Api !== "undefined" && typeof Api.GetDocument === "function") {
           var doc = Api.GetDocument();
           var cur = null;
           if (doc && typeof doc.GetCurrentParagraph === "function") {
@@ -1020,6 +1183,7 @@ export class LocalBridgeServer {
               }
             }
           }
+          }
         } catch (_) {}
         return res;
       }, false, true, function(info) {
@@ -1035,6 +1199,10 @@ export class LocalBridgeServer {
   }
 
   function captureCurrentParagraph(trigger) {
+    if (window.Asc.plugin.info && window.Asc.plugin.info.editorType === "slide") {
+      emitToHost({type:"slide-pick"});
+      return;
+    }
     try {
       window.Asc.plugin.executeMethod("GetSelectedText", [{ Numbering: false, Math: false }], function(selectedText) {
         var sel = typeof selectedText === "string" ? selectedText.trim() : "";
@@ -1059,6 +1227,11 @@ export class LocalBridgeServer {
   var lastEmittedSel = "";
 
   function scheduleSelectionSync(fromClick) {
+    // The presentation wrapper reads the actual drawing selection, never the first slide paragraph.
+    if (window.Asc && window.Asc.plugin && window.Asc.plugin.info && window.Asc.plugin.info.editorType === "slide") {
+      return;
+    }
+    var generation = locateGeneration;
     if (fromClick) pendingFromClick = true;
     if (syncTimer) clearTimeout(syncTimer);
     syncTimer = setTimeout(function() {
@@ -1067,11 +1240,13 @@ export class LocalBridgeServer {
       pendingFromClick = false;
       try {
         window.Asc.plugin.executeMethod("GetSelectedText", [{ Numbering: false, Math: false }], function(selectedText) {
+          if (generation !== locateGeneration) return;
           var sel = typeof selectedText === "string" ? selectedText.trim() : "";
           if (sel) {
             if (!wasClick && sel === lastEmittedSel) return;
             lastEmittedSel = sel;
             readParagraphAndNeighbors(function(info) {
+              if (generation !== locateGeneration) return;
               emitToHost({
                 type: "selection-sync",
                 trigger: "selection",
@@ -1086,7 +1261,7 @@ export class LocalBridgeServer {
           if (!wasClick) return;
           lastEmittedSel = "";
           readParagraphAndNeighbors(function(info) {
-            if (!info.paragraphText) return;
+            if (generation !== locateGeneration || !info.paragraphText) return;
             emitToHost({
               type: "selection-sync",
               trigger: "click",
@@ -1101,30 +1276,7 @@ export class LocalBridgeServer {
     }, 180);
   }
 
-  function locateBySnippets(snippets, blockId, idx) {
-    var i = idx || 0;
-    if (!Array.isArray(snippets) || i >= snippets.length) {
-      emitToHost({ type: "locate-result", blockId: blockId || null, found: false });
-      return;
-    }
-    var q = String(snippets[i] || "").trim();
-    if (!q) {
-      locateBySnippets(snippets, blockId, i + 1);
-      return;
-    }
-    try {
-      window.Asc.plugin.executeMethod("SearchNext", [{ searchString: q, matchCase: false }, true], function(found) {
-        if (found) {
-          emitToHost({ type: "locate-result", blockId: blockId || null, found: true, matchedSnippet: q });
-        } else {
-          locateBySnippets(snippets, blockId, i + 1);
-        }
-      });
-    } catch (err) {
-      emitToHost({ type: "locate-result", blockId: blockId || null, found: false, error: String(err) });
-    }
-  }
-
+${onlyOfficeLocateScript}
   function applyInPlacePatches(patches, version) {
     if (!Array.isArray(patches) || patches.length === 0) {
       emitToHost({ type: "patch-result", ok: false, version: version || "", reason: "empty" });
@@ -1148,6 +1300,9 @@ export class LocalBridgeServer {
             .toLowerCase();
         }
         try {
+          if (typeof Api === "undefined" || typeof Api.GetDocument !== "function") {
+            return { ok: false, version: ver, reason: "slide-reload" };
+          }
           var doc = Api.GetDocument();
           if (!doc || typeof doc.GetAllParagraphs !== "function") {
             return { ok: false, version: ver, reason: "no-api" };
@@ -1258,7 +1413,7 @@ export class LocalBridgeServer {
     if (msg.type === "capture-selection") {
       captureCurrentParagraph("toolbar");
     } else if (msg.type === "locate-text") {
-      locateBySnippets(msg.snippets || [], msg.blockId || null, 0);
+      locateText(msg);
     } else if (msg.type === "apply-patches") {
       applyInPlacePatches(msg.patches || [], msg.version || "");
     } else if (msg.type === "ping-plugin") {
@@ -1292,10 +1447,13 @@ export class LocalBridgeServer {
   window.Asc.plugin.attachEvent("onContextMenuShow", function(options) {
     var t = options && options.type;
     var items = [];
-    if (t === "Selection" || t === "Target" || t === "Table" || !t) {
+    if (t === "Selection" || t === "Target" || t === "Table" || t === "Shape" || !t) {
       items.push({
         id: "dde_send_paragraph",
-        text: {
+        text: window.Asc.plugin.info && window.Asc.plugin.info.editorType === "slide" ? {
+          en:"Select slide object for Paseo", zh:"把所选对象带入会话", "zh-TW":"將所選物件帶入對話",
+          ja:"選択したオブジェクトを会話に追加", ko:"선택한 개체를 대화에 추가"
+        } : {
           en: "Select Paragraph for Paseo Composer",
           zh: "选中此段到右下角对话框",
           "zh-TW": "選取此段至右下角對話框",
@@ -1328,6 +1486,7 @@ export class LocalBridgeServer {
     const isMobile = Boolean(opts.isMobile);
     const isCompact = Boolean(opts.isCompact);
     const viewOnly = Boolean(opts.viewOnly);
+    const slides = getOnlyOfficeDocumentType(session.ext) === "slide";
     const resolvedLang =
       opts.langOverride ||
       (settings.uiLanguage && settings.uiLanguage !== "auto"
@@ -1343,7 +1502,7 @@ export class LocalBridgeServer {
       // ONLYOFFICE Community Edition blocks `type: "mobile"` editing with a commercial license prompt;
       // mobile browsers launch with `?compact=1` which keeps `type: "desktop"` + compact toolbar for free editing.
       type: isMobile ? "mobile" : "desktop",
-      documentType: "word",
+      documentType: getOnlyOfficeDocumentType(session.ext),
       document: {
         fileType: session.ext,
         key: session.sessionKey,
@@ -1444,8 +1603,10 @@ export class LocalBridgeServer {
         } catch (_) {}
       }
 
+      ${slides ? onlyOfficeSlideScript : ""}
       function forwardToParent(msg) {
         if (!msg || typeof msg !== "object") return;
+        ${slides ? `if (msg.type === "slide-pick" && pickSlideObject) { pickSlideObject(); return; }` : ""}
         if (msg.type === "plugin-ready") {
           emitHost({ source: "dark-doc-editor-oo", sessionToken: SESSION_TOKEN, type: "plugin-ready" });
         } else if (msg.type === "paragraph-picked" || msg.type === "selection-sync") {
@@ -1464,6 +1625,8 @@ export class LocalBridgeServer {
             source: "dark-doc-editor-oo",
             sessionToken: SESSION_TOKEN,
             type: "locate-result",
+            requestId: msg.requestId || "",
+            method: msg.method || "",
             blockId: msg.blockId || null,
             found: Boolean(msg.found),
             matchedSnippet: msg.matchedSnippet || ""
@@ -1485,6 +1648,15 @@ export class LocalBridgeServer {
 
       window.__ddeDispatchCommand = function(data) {
         if (!data || typeof data !== "object") return;
+        ${slides ? `if (data.type === "slide-marks") {
+          if (setSlideSelection) setSlideSelection(data.areas, data.jump);
+          return;
+        }
+        if (data.type === "slide-box-mode") {
+          slideBoxMode = !!data.enabled;
+          if (slideControl) slideControl(slideBoxMode);
+          return;
+        }` : ""}
         var cmd = Object.assign({}, data, { source: "dark-doc-editor-host", sessionToken: SESSION_TOKEN });
         try { if (bc) bc.postMessage(cmd); } catch (_) {}
       };
@@ -1518,7 +1690,7 @@ export class LocalBridgeServer {
           forwardToParent(data);
           return;
         }
-        if (data.source === "dark-doc-editor-paseo") {
+        if (data.source === "dark-doc-editor-paseo" && ev.source === window.parent) {
           window.__ddeDispatchCommand(data);
         }
       });
@@ -1548,6 +1720,10 @@ export class LocalBridgeServer {
       }
       var config = ${configJson};
       config.events = {
+        ${slides ? `onDocumentReady: function() {
+          try { setupSlides(); } catch (_) {}
+          if (!slideControl) slideEvent("slide-unavailable");
+        },` : ""}
         onAppReady: function() {
           emitHost({ source: "dark-doc-editor-oo", sessionToken: SESSION_TOKEN, type: "ready" });
           if (bc) {

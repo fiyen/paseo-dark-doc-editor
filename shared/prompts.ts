@@ -1,11 +1,42 @@
+import { isWordParagraphPin } from "./word-pins";
 import { isChineseLocale } from "./i18n";
 import {
   type Annotation,
   type NativeComment,
   type TrackedChange,
   type UserEditRecord,
+  isHtmlExt,
+  isImageExt,
+  isSlideExt,
+  isVisualMediaExt,
   stripAiCommentPrefix,
 } from "./types";
+
+function extOfPath(relPath: string): string {
+  const idx = relPath.lastIndexOf(".");
+  return idx >= 0 ? relPath.slice(idx + 1).toLowerCase() : "";
+}
+
+// Retain sub-pixel precision even on large originals. UI percentages are display-only.
+function percent(n: number): number {
+  return Number((n * 100).toFixed(4));
+}
+
+function relativePercent(n: number): string {
+  const value = percent(n);
+  return (Number.isInteger(value) ? value.toFixed(1) : String(value)) + "%";
+}
+
+function formatAnnotationCoords(ann: Pick<Annotation, "x" | "y" | "w" | "h">, zh: boolean): string {
+  const px = percent(ann.x);
+  const py = percent(ann.y);
+  if (ann.w && ann.h && ann.w > 0.005 && ann.h > 0.005) {
+    const pw = percent(ann.w);
+    const ph = percent(ann.h);
+    return zh ? `坐标 (${px}%, ${py}%) · 框选区域 ${pw}%×${ph}%` : `pos (${px}%, ${py}%) · region ${pw}%×${ph}%`;
+  }
+  return zh ? `坐标 (${px}%, ${py}%)` : `pos (${px}%, ${py}%)`;
+}
 
 function compact(text: string, max = 180): string {
   const flat = text.replace(/\s+/g, " ").trim();
@@ -24,6 +55,9 @@ export interface FeedbackPromptInput {
 
 export function buildAgentFeedbackPrompt(input: FeedbackPromptInput): string {
   const zh = input.locale ? isChineseLocale(input.locale) : true;
+  const ext = extOfPath(input.relPath);
+  const isImage = isImageExt(ext);
+  const isHtml = isHtmlExt(ext);
 
   if (!zh) {
     const sections: string[] = [
@@ -38,12 +72,20 @@ export function buildAgentFeedbackPrompt(input: FeedbackPromptInput): string {
       const items = input.annotations.map((ann) => {
         const loc = [
           `#${ann.number}`,
-          `Page ${ann.page}`,
+          !isImage && !isWordParagraphPin(ext, ann) ? `Page ${ann.page}` : null,
+          ann.htmlHash ? `route \`${ann.htmlHash}\`` : null,
+          ann.anchorSelector ? `element \`${compact(ann.anchorSelector, 120)}\`` : null,
+          typeof ann.timingStep === "number" && ann.timingStep > 0 ? `animation step ${ann.timingStep}` : null,
           ann.blockId ? `blockId \`${ann.blockId}\`` : null,
+          isImage || (!ann.blockId && !ann.anchorSelector) ? formatAnnotationCoords(ann, false) : null,
         ]
           .filter(Boolean)
           .join(" · ");
         const lines = [`- **${loc}**`];
+        if (ann.regions?.length) lines.push("  - Page regions (left, top, width, height) " + describeRegions(ann.regions, false));
+        if (ann.anchorTargets && ann.anchorTargets.length > 1) {
+          lines.push(`  - Bound elements: \`${ann.anchorTargets.join("`, `")}\``);
+        }
         if (ann.quote.trim()) {
           lines.push(`  - Quoted text: "${compact(ann.quote, 200)}"`);
         }
@@ -95,10 +137,16 @@ export function buildAgentFeedbackPrompt(input: FeedbackPromptInput): string {
       );
     }
 
+    const execRule1 = isImage
+      ? "1. Inspect the image file directly (using visual/file inspection) and update or regenerate the image (or its generator script) to address every marked region."
+      : isHtml
+        ? "1. Update the HTML file while keeping layout, CSS, and scripts intact (use `doc_editor_patch_paragraphs` for simple text updates, or edit the HTML/CSS/JS directly when visual/layout changes are needed)."
+        : "1. Preserve existing layout, paragraph styles, table borders, images, and OMML math losslessly (use `doc_editor_read_structure` / `doc_editor_patch_paragraphs` or lossless OOXML patching).";
+
     sections.push(
       [
         "### Execution Requirements",
-        "1. Preserve existing layout, paragraph styles, table borders, images, and OMML math losslessly (use `doc_editor_read_structure` / `doc_editor_patch_paragraphs` or lossless OOXML patching).",
+        execRule1,
         `2. After saving all updates, call \`doc_editor_resolve_notes\` (\`relPath: "${input.relPath}"\`) to mark handled notes, comments, and edits as resolved with a brief summary so the editor refreshes automatically.`,
       ].join("\n"),
     );
@@ -107,7 +155,7 @@ export function buildAgentFeedbackPrompt(input: FeedbackPromptInput): string {
   }
 
   const sections: string[] = [
-    `请根据我在 Dark Doc Editor 中对文档 \`${input.relPath}\` 所做的标记与直接修改，对原文档进行进一步修改完善：`,
+    `请根据我在 Dark Doc Editor 中对文件 \`${input.relPath}\` 所做的标记与直接修改，对原文件进行进一步修改完善：`,
   ];
 
   if (input.extraInstruction?.trim()) {
@@ -118,12 +166,20 @@ export function buildAgentFeedbackPrompt(input: FeedbackPromptInput): string {
     const items = input.annotations.map((ann) => {
       const loc = [
         `#${ann.number}`,
-        `第 ${ann.page} 页`,
+        !isImage && !isWordParagraphPin(ext, ann) ? `第 ${ann.page} 页` : null,
+        ann.htmlHash ? `路由 \`${ann.htmlHash}\`` : null,
+        ann.anchorSelector ? `绑定元素 \`${compact(ann.anchorSelector, 120)}\`` : null,
+        typeof ann.timingStep === "number" && ann.timingStep > 0 ? `动画第 ${ann.timingStep} 步` : null,
         ann.blockId ? `位置 \`${ann.blockId}\`` : null,
+        isImage || (!ann.blockId && !ann.anchorSelector) ? formatAnnotationCoords(ann, true) : null,
       ]
         .filter(Boolean)
         .join(" · ");
       const lines = [`- **${loc}**`];
+      if (ann.regions?.length) lines.push("  - 独立选区（页面左、上、宽、高） " + describeRegions(ann.regions, true));
+      if (ann.anchorTargets && ann.anchorTargets.length > 1) {
+        lines.push(`  - 关联元素组：\`${ann.anchorTargets.join("`, `")}\``);
+      }
       if (ann.quote.trim()) {
         lines.push(`  - 对应原文：「${compact(ann.quote, 200)}」`);
       }
@@ -171,10 +227,16 @@ export function buildAgentFeedbackPrompt(input: FeedbackPromptInput): string {
     sections.push(`### 四、我已直接修改的内容（请以此为基准检查上下文并继续完善，${input.userEdits.length} 处）\n${items.join("\n")}`);
   }
 
+  const execRule1Zh = isImage
+    ? "1. 请先查看原图（结合坐标与框选区域定位问题），直接修改/重绘该图片或其生成脚本并覆盖原文件。"
+    : isHtml
+      ? "1. 修改 HTML 时请保持页面结构、样式与脚本完整（纯文字修改可用 `doc_editor_patch_paragraphs`，涉及布局/样式/图表时可直接编辑 HTML/CSS/JS 源码）。"
+      : "1. 修改原文档时请保持原有版式、样式、表格边框与 OMML 数学公式无损（可用 `doc_editor_read_structure` / `doc_editor_patch_paragraphs` 或无损 OOXML 脚本）。";
+
   sections.push(
     [
       "### 执行要求",
-      "1. 修改原文档时请保持原有版式、样式、表格边框与 OMML 数学公式无损（可用 `doc_editor_read_structure` / `doc_editor_patch_paragraphs` 或无损 OOXML 脚本）。",
+      execRule1Zh,
       `2. 全部改完保存后，请调用 \`doc_editor_resolve_notes\` 工具（参数 \`relPath: "${input.relPath}"\`）把你已处理的标记、批注和用户编辑记录标为已解决，并附一句简短修改说明，编辑器会自动刷新并更新状态。`,
     ].join("\n"),
   );
@@ -190,6 +252,18 @@ export interface TargetedEditPromptInput {
   blockKindLabel?: string | null;
   sectionHeading?: string | null;
   page?: number | null;
+  x?: number | null;
+  y?: number | null;
+  w?: number | null;
+  h?: number | null;
+  regions?: Annotation["regions"];
+  coordSpace?: string | null;
+  selectorHint?: string | null;
+  anchorSelector?: string | null;
+  anchorTargets?: readonly string[] | null;
+  anchorText?: string | null;
+  htmlHash?: string | null;
+  timingStep?: number | null;
   selectedText?: string | null;
   paragraphText: string;
   prevText?: string | null;
@@ -200,8 +274,146 @@ export interface TargetedEditPromptInput {
   locale?: string;
 }
 
+export function describeRegions(regions: Annotation["regions"], zh: boolean): string {
+  return (regions ?? []).map((r, i) =>
+    "#" + (i + 1) + (zh ? " 第 " + r.page + " 页 " : " p." + r.page + " ") +
+    [r.x, r.y, r.w, r.h].map(v => percent(v) + "%").join(", ") +
+    (r.ids?.length ? " [" + r.ids.join(", ") + "]" : "") +
+    (r.blockIds?.length ? " {" + r.blockIds.join(", ") + "}" : "") +
+    (r.binding && ["element_box", "stage"].includes(r.binding.coordSpace)
+      ? " " + r.binding.coordSpace + " " + [r.binding.x,r.binding.y,r.binding.w,r.binding.h].map(relativePercent).join(", ")
+      : "") +
+    (r.binding?.htmlHash ? " " + r.binding.htmlHash : "") +
+    (r.binding?.htmlPageSig ? " " + r.binding.htmlPageSig : "") +
+    (r.binding?.timingStep !== undefined ? (zh ? " 动画步骤 " : " step ") + r.binding.timingStep : "") +
+    (r.binding?.scrollRatio !== undefined ? (zh ? " 滚动位置 " : " scroll ") + (100*r.binding.scrollRatio).toFixed(1) + "%" : "") +
+    (r.quote ? " “" + compact(r.quote, 160) + "”" : "")
+  ).join(" / ");
+}
+
+function formatBoxCoordsLine(
+  input: Pick<TargetedEditPromptInput, "x" | "y" | "w" | "h" | "coordSpace" | "regions">,
+  zh: boolean,
+): string | null {
+  if (input.regions?.length) {
+    const area = input.regions[0]!;
+    if (input.regions.length === 1) return (zh ? "原始选框（相对页面） " : "Original page selection ") +
+      formatBoxCoordsLine(area, zh);
+    return (zh ? "独立选区（相对页面的左、上、宽、高） " : "Separate page regions (left, top, width, height) ") + describeRegions(input.regions, zh);
+  }
+  if (typeof input.x !== "number" || typeof input.y !== "number") return null;
+  if (input.coordSpace === "element") return zh ? "选中完整元素（相对元素本身）" : "Whole selected element (element-relative)";
+  const px = percent(input.x);
+  const py = percent(input.y);
+  if (typeof input.w === "number" && typeof input.h === "number" && input.w > 0.005 && input.h > 0.005) {
+    const pw = percent(input.w);
+    const ph = percent(input.h);
+    return zh
+      ? `框选区域${input.coordSpace === "element_box" ? "（相对绑定元素）" : ""}：左上角 (${px}%, ${py}%) · 宽高 ${pw}%×${ph}%`
+      : `Box region${input.coordSpace === "element_box" ? " (relative to element)" : ""}: top-left (${px}%, ${py}%) · size ${pw}%×${ph}%`;
+  }
+  return zh ? `标注坐标：(${px}%, ${py}%)` : `Marked point: (${px}%, ${py}%)`;
+}
+
 export function buildTargetedEditPrompt(input: TargetedEditPromptInput): string {
   const zh = input.locale ? isChineseLocale(input.locale) : true;
+  const ext = extOfPath(input.relPath);
+  const isVisual = isVisualMediaExt(ext);
+  const isImage = isImageExt(ext);
+  const isHtml = isHtmlExt(ext);
+  const isSlide = isSlideExt(ext);
+  const hasRegionBox = typeof input.w === "number" && typeof input.h === "number" && input.w > 0.005 && input.h > 0.005;
+
+  if (isVisual || input.regions?.length || (hasRegionBox && !input.blockId)) {
+    const fileRef = input.absPath
+      ? zh
+        ? `\`${input.relPath}\`（绝对路径：\`${input.absPath}\`）`
+        : `\`${input.relPath}\` (absolute path: \`${input.absPath}\`)`
+      : `\`${input.relPath}\``;
+    const coords = formatBoxCoordsLine(input, zh);
+    const locParts = [
+      !isImage && (input.regions?.length ?? 0) < 2 && input.page ? (zh ? `第 ${input.page} 页` : `Page ${input.page}`) : null,
+      input.htmlHash ? (zh ? `路由 \`${input.htmlHash}\`` : `Route \`${input.htmlHash}\``) : null,
+      input.blockId ? `blockId: \`${input.blockId}\`` : null,
+      typeof input.timingStep === "number" && input.timingStep > 0
+        ? zh
+          ? `动画第 ${input.timingStep} 步`
+          : `Animation step ${input.timingStep}`
+        : null,
+      coords,
+    ].filter(Boolean);
+    const targetLines: string[] = [];
+    if (locParts.length > 0) {
+      targetLines.push(zh ? `- 位置：${locParts.join(" · ")}` : `- Location: ${locParts.join(" · ")}`);
+    }
+    if (input.anchorSelector?.trim()) {
+      const isSlideEl = input.anchorSelector.startsWith("sld:");
+      targetLines.push(
+        zh
+          ? `- 主定位${isSlideEl ? "幻灯片元素" : " DOM 元素"}：\`${compact(input.anchorSelector, 220)}\``
+          : `- Bound ${isSlideEl ? "slide element" : "DOM element"}: \`${compact(input.anchorSelector, 220)}\``,
+      );
+    }
+    if (input.anchorTargets && input.anchorTargets.length > 1) {
+      targetLines.push(
+        zh
+          ? `- 框内关联元素组：\`${input.anchorTargets.join("`, `")}\``
+          : `- Bound element group: \`${input.anchorTargets.join("`, `")}\``,
+      );
+    }
+    if (input.selectorHint?.trim() && input.selectorHint.trim() !== input.anchorSelector?.trim()) {
+      targetLines.push(
+        zh
+          ? `- 框内元素参考：\`${compact(input.selectorHint, 220)}\``
+          : `- Boxed elements: \`${compact(input.selectorHint, 220)}\``,
+      );
+    }
+    const cleanSel = (input.selectedText || input.paragraphText || "").trim();
+    if (cleanSel) {
+      targetLines.push(
+        zh
+          ? `- 框内文字参考：\n  > ${cleanSel.slice(0, 600).replace(/\n/g, "\n  > ")}`
+          : `- Text inside region:\n  > ${cleanSel.slice(0, 600).replace(/\n/g, "\n  > ")}`,
+      );
+    }
+    const resolveHint = input.annotationNumber
+      ? zh
+        ? `改完保存后调用 \`doc_editor_resolve_notes\`（\`relPath: "${input.relPath}"\`，标解决 #${input.annotationNumber}）使视图自动刷新。`
+        : `After saving, call \`doc_editor_resolve_notes\` (\`relPath: "${input.relPath}"\`, resolve #${input.annotationNumber}) so the preview refreshes.`
+      : zh
+        ? `改完保存后如有关联标记请调用 \`doc_editor_resolve_notes\` 结单。`
+        : `After saving, call \`doc_editor_resolve_notes\` if any annotation is linked.`;
+
+    if (!zh) {
+      const how = isImage
+        ? "Inspect the image directly focusing on the boxed region above, then update or regenerate the image (or its generator script) and overwrite the file."
+        : isHtml
+          ? "Inspect the HTML/CSS/JS around the boxed element/text and update the file directly (or use `doc_editor_patch_paragraphs` if strictly pure text)."
+          : isSlide
+            ? "Inspect the target slide (`doc_editor_read_structure` or slide XML) focusing on the boxed region/text, apply lossless edits, and preserve layout/theme."
+            : "Update the boxed region in the file while preserving surrounding formatting.";
+      return [
+        `[DarkDocRegionEdit] Revise the boxed region in ${fileRef}:`,
+        `### Boxed Region\n${targetLines.join("\n")}`,
+        `### Requested Change\n${input.instruction.trim()}`,
+        `### Execution Notes\n- ${how}\n- ${resolveHint}`,
+      ].join("\n\n");
+    }
+
+    const howZh = isImage
+      ? "请按原图坐标仅修改框内目标，保留框外内容和原图尺寸，保存回原文件。"
+      : isHtml
+        ? "请定位到框选区域对应的 HTML 元素、样式或脚本直接修改源码（若仅改纯文字也可用 `doc_editor_patch_paragraphs`），保持页面其他交互与样式完好。"
+        : isSlide
+          ? "请针对该页幻灯片框选区域定位对应文本或版面元素（可调 `doc_editor_read_structure` / `doc_editor_patch_paragraphs` 或无损修改幻灯片 XML），保留原有版式与主题。"
+          : "请针对上述框选区域直接修改原文件并保留原有版式。";
+    return [
+      `[DarkDoc框选修改] 请修改 ${fileRef} 中框选的区域：`,
+      `### 框选定位\n${targetLines.join("\n")}`,
+      `### 修改要求\n${input.instruction.trim()}`,
+      `### 执行说明\n- ${howZh}\n- ${resolveHint}`,
+    ].join("\n\n");
+  }
 
   if (!zh) {
     const fileRef = input.absPath
@@ -328,6 +540,9 @@ export function buildTargetedEditPrompt(input: TargetedEditPromptInput): string 
 
 export function buildTargetedAskPrompt(input: TargetedEditPromptInput): string {
   const zh = input.locale ? isChineseLocale(input.locale) : true;
+  const ext = extOfPath(input.relPath);
+  const isImage = isImageExt(ext);
+  const coords = formatBoxCoordsLine(input, zh);
 
   if (!zh) {
     const fileRef = input.absPath
@@ -335,21 +550,36 @@ export function buildTargetedAskPrompt(input: TargetedEditPromptInput): string {
       : `\`${input.relPath}\``;
 
     const locParts = [
-      input.page ? `Page ${input.page}` : null,
+      !isImage && (input.regions?.length ?? 0) < 2 && input.page ? `Page ${input.page}` : null,
+      input.htmlHash ? `Route \`${input.htmlHash}\`` : null,
       input.blockId ? `blockId: \`${input.blockId}\`` : null,
+      typeof input.timingStep === "number" && input.timingStep > 0 ? `Animation step ${input.timingStep}` : null,
+      coords,
       input.blockKindLabel ? `Type: ${input.blockKindLabel}` : null,
       input.sectionHeading ? `Section: ${compact(input.sectionHeading, 80)}` : null,
     ].filter(Boolean);
 
     const targetLines: string[] = [];
     if (locParts.length > 0) targetLines.push(`- Location: ${locParts.join(" · ")}`);
+    if (input.anchorSelector?.trim()) {
+      const isSlideEl = input.anchorSelector.startsWith("sld:");
+      targetLines.push(
+        `- Bound ${isSlideEl ? "slide element" : "DOM element"}: \`${compact(input.anchorSelector, 220)}\``,
+      );
+    }
+    if (input.anchorTargets && input.anchorTargets.length > 1) {
+      targetLines.push(`- Bound element group: \`${input.anchorTargets.join("`, `")}\``);
+    }
+    if (input.selectorHint?.trim() && input.selectorHint.trim() !== input.anchorSelector?.trim()) {
+      targetLines.push(`- Boxed elements: \`${compact(input.selectorHint, 220)}\``);
+    }
     const cleanSel = input.selectedText?.trim() ?? "";
     const cleanPara = input.paragraphText.trim();
     if (cleanSel && cleanSel !== cleanPara) {
       targetLines.push(`- Selected excerpt: "${compact(cleanSel, 400)}"`);
     }
     if (cleanPara) {
-      targetLines.push(`- Full paragraph:\n  > ${cleanPara.replace(/\n/g, "\n  > ")}`);
+      targetLines.push(`- Content:\n  > ${cleanPara.replace(/\n/g, "\n  > ")}`);
     }
     if (input.prevText?.trim()) {
       targetLines.push(`- Previous block: "${compact(input.prevText, 120)}"`);
@@ -359,12 +589,12 @@ export function buildTargetedAskPrompt(input: TargetedEditPromptInput): string {
     }
 
     return [
-      `[DarkDocAsk] I am reading ${fileRef}. Please answer my question about the excerpt below (**read-only Q&A — do NOT modify the document file**):`,
-      `### Quoted Text\n${targetLines.join("\n")}`,
+      `[DarkDocAsk] I am reviewing ${fileRef}. Please answer my question about the selected region/excerpt below (**read-only Q&A — do NOT modify the file**):`,
+      `### Selected Context\n${targetLines.join("\n")}`,
       `### My Question\n${input.instruction.trim()}`,
       [
         "### Reply Constraints",
-        "- Read-only discussion mode: **Do NOT modify the `.docx` file**, and do NOT call `doc_editor_patch_paragraphs` or `doc_editor_resolve_notes`.",
+        "- Read-only discussion mode: **Do NOT modify the file**, and do NOT call `doc_editor_patch_paragraphs` or `doc_editor_resolve_notes`.",
         "- Keep tool calls minimal and answer concisely from context; only do minimal read-only checks if verification is genuinely required.",
       ].join("\n"),
     ].join("\n\n");
@@ -375,8 +605,11 @@ export function buildTargetedAskPrompt(input: TargetedEditPromptInput): string {
     : `\`${input.relPath}\``;
 
   const locParts = [
-    input.page ? `第 ${input.page} 页` : null,
+    !isImage && (input.regions?.length ?? 0) < 2 && input.page ? `第 ${input.page} 页` : null,
+    input.htmlHash ? `路由 \`${input.htmlHash}\`` : null,
     input.blockId ? `blockId: \`${input.blockId}\`` : null,
+    typeof input.timingStep === "number" && input.timingStep > 0 ? `动画第 ${input.timingStep} 步` : null,
+    coords,
     input.blockKindLabel ? `类型：${input.blockKindLabel}` : null,
     input.sectionHeading ? `所属章节：${compact(input.sectionHeading, 80)}` : null,
   ].filter(Boolean);
@@ -385,13 +618,23 @@ export function buildTargetedAskPrompt(input: TargetedEditPromptInput): string {
   if (locParts.length > 0) {
     targetLines.push(`- 定位：${locParts.join(" · ")}`);
   }
+  if (input.anchorSelector?.trim()) {
+    const isSlideEl = input.anchorSelector.startsWith("sld:");
+    targetLines.push(`- 主定位${isSlideEl ? "幻灯片元素" : " DOM 元素"}：\`${compact(input.anchorSelector, 220)}\``);
+  }
+  if (input.anchorTargets && input.anchorTargets.length > 1) {
+    targetLines.push(`- 框内关联元素组：\`${input.anchorTargets.join("`, `")}\``);
+  }
+  if (input.selectorHint?.trim() && input.selectorHint.trim() !== input.anchorSelector?.trim()) {
+    targetLines.push(`- 框内元素参考：\`${compact(input.selectorHint, 220)}\``);
+  }
   const cleanSel = input.selectedText?.trim() ?? "";
   const cleanPara = input.paragraphText.trim();
   if (cleanSel && cleanSel !== cleanPara) {
     targetLines.push(`- 选中片段：「${compact(cleanSel, 400)}」`);
   }
   if (cleanPara) {
-    targetLines.push(`- 段落全文：\n  > ${cleanPara.replace(/\n/g, "\n  > ")}`);
+    targetLines.push(`- 对应内容：\n  > ${cleanPara.replace(/\n/g, "\n  > ")}`);
   }
   if (input.prevText?.trim()) {
     targetLines.push(`- 上段参考：「${compact(input.prevText, 120)}」`);
@@ -401,12 +644,12 @@ export function buildTargetedAskPrompt(input: TargetedEditPromptInput): string {
   }
 
   return [
-    `[DarkDoc提问] 我正在阅读文档 ${fileRef}，请针对以下选中内容回答我的问题（**纯对话讨论，不要修改文档原件**）：`,
-    `### 引用原文\n${targetLines.join("\n")}`,
+    `[DarkDoc提问] 我正在查看 ${fileRef}，请针对以下选中/框选内容回答我的问题（**纯对话讨论，不要修改原文件**）：`,
+    `### 选中上下文\n${targetLines.join("\n")}`,
     `### 我的问题\n${input.instruction.trim()}`,
     [
       "### 回复要求",
-      "- 本次为纯提问/解释/核实模式：**严禁修改 `.docx` 原件**，不要调用 `doc_editor_patch_paragraphs` 或 `doc_editor_resolve_notes`。",
+      "- 本次为纯提问/解释/核实模式：**严禁修改原文件**，不要调用 `doc_editor_patch_paragraphs` 或 `doc_editor_resolve_notes`。",
       "- 尽量减少多余工具调用，直接结合上下文简明准确地回答；仅当问题确实需要核查文件或数据时才做最小限度只读查询。",
     ].join("\n"),
   ].join("\n\n");

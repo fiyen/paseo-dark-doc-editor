@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -35,10 +35,15 @@ import {
   matchTextToBlock,
 } from "../shared/block-locate";
 import {
+  formatDocTypeBadge,
+  formatExactDateTime,
+  formatFileSize,
+  formatModifiedDateTime,
   formatRelativeTime,
   groupDocsByFolder,
   groupDocsByRecency,
   isTempOrBackupDoc,
+  matchesDocCategory,
   matchesDocQuery,
 } from "../shared/doc-organize";
 import { computeAndroidKeyboardInset } from "../shared/keyboard-inset";
@@ -47,17 +52,38 @@ import {
   type DocBlock,
   type DocSummary,
   type RenderedPage,
+  getConvertTargetExt,
+  getImageMimeType,
+  getOnlyOfficeDocumentType,
   isAiNativeComment,
+  isEditableBlocksExt,
+  isEditableOoxmlExt,
+  isHtmlExt,
+  isImageExt,
+  isOfficeExt,
+  isSlideExt,
+  isVisualMediaExt,
   sanitizeUploadFileName,
   stripAiCommentPrefix,
 } from "../shared/types";
 import { sendMessageToAgent } from "../client/agents";
 import { computeNonEmptyTransition } from "../shared/ime-input";
 import { LocalBridgeServer, signJwtHs256 } from "../server/bridge";
-import { computeBlockDiffs, parseDocxBuffer, patchDocxBuffer } from "../server/ooxml";
+import { extractPptxFontNames } from "../server/fonts";
+import { parseImageDimensionsFromBuffer, readImageDimensions } from "../server/image-meta";
+import {
+  computeBlockDiffs,
+  inspectOoxmlBadges,
+  parseDocxBuffer,
+  parseOoxmlBuffer,
+  patchDocxBuffer,
+  patchOoxmlBuffer,
+} from "../server/ooxml";
 import { renderDocumentPages } from "../server/renderer";
 import {
+  clearOoxmlBadgeCache,
   editDocumentBlocks,
+  listWorkspaceDocSummaries,
   getDocumentVersionInfo,
   prepareAgentFeedback,
   prepareTargetedBlockDispatch,
@@ -229,7 +255,7 @@ describe("Dark Doc Editor core engine", () => {
       nativeCommentIds: ["1"],
       includeTrackedChanges: true,
       extraInstruction: "保持学术论文平实风格",
-      markSent: true,
+
     });
     expect(feedback.counts).toEqual({
       annotations: 1,
@@ -428,7 +454,7 @@ describe("Dark Doc Editor core engine", () => {
     });
 
     expect(dispatch.resolvedBlockId).toBe("p:1");
-    expect(dispatch.annotation?.status).toBe("sent");
+    expect(dispatch.annotation?.status).toBe("open");
     expect(dispatch.annotation?.targetAgentId).toBe("agent_12345678");
     expect(dispatch.annotation?.targetAgentTitle).toBe("文档润色会话");
     expect(dispatch.prompt).toContain("[DarkDoc快改]");
@@ -639,7 +665,7 @@ describe("Dark Doc Editor core engine", () => {
       userEditIds: [],
       includeNativeComments: false,
       includeUserEdits: false,
-      markSent: false,
+
     });
     expect(withoutEdits.counts.userEdits).toBe(0);
 
@@ -651,7 +677,7 @@ describe("Dark Doc Editor core engine", () => {
       userEditIds: [editId],
       includeNativeComments: false,
       includeUserEdits: true,
-      markSent: false,
+
     });
     expect(withEdits.counts.userEdits).toBe(1);
 
@@ -888,18 +914,14 @@ describe("Dark Doc Editor core engine", () => {
       ],
     };
 
-    await sendMessageToAgent(mockPaseo as never, "agent-1", "请看截图和附件", media);
-    expect(calls).toHaveLength(2);
+    await expect(sendMessageToAgent(mockPaseo as never, "agent-1", "请看截图和附件", media)).rejects.toThrow("queue unsupported");
+    expect(calls).toHaveLength(1);
     expect(calls[0]?.opts).toEqual({
       activeTurnBehavior: "queue",
       images: media.images,
       attachments: media.attachments,
     });
-    // Fallback retry without activeTurnBehavior MUST preserve images & attachments!
-    expect(calls[1]?.opts).toEqual({
-      images: media.images,
-      attachments: media.attachments,
-    });
+    // Never issue a second send after a rejected or unconfirmed queue request.
   });
 
   it("does not overwrite edited settings draft on same-revision re-renders", () => {
@@ -1089,15 +1111,1564 @@ describe("Dark Doc Editor core engine", () => {
     expect(computeNonEmptyTransition(true, "中文编辑测试")).toBeNull();
     expect(computeNonEmptyTransition(true, "   ")).toBe(false);
 
-    // 2. Verify native-editor.tsx uses ImeSafeTextInput for all multiline editors and never binds controlled value=
+    // 2. Verify native-editor.tsx uses ImeSafeTextInput for all multiline editors and search input, never controlled value=
     const nativeSrc = await readFile(path.resolve("client/native-editor.tsx"), "utf8");
     const imeMatches = nativeSrc.match(/<ImeSafeTextInput\b/g) ?? [];
-    expect(imeMatches.length).toBe(4);
+    expect(imeMatches.length).toBe(8);
     expect(nativeSrc).not.toMatch(/<TextInput[^>]*\bmultiline\b[^>]*\bvalue=/s);
 
     // 3. Verify ImeSafeTextInput itself never passes controlled value= to HostTextInput
     const imeSrc = await readFile(path.resolve("client/ime-safe-input.tsx"), "utf8");
     expect(imeSrc).toContain("defaultValue={initialValue}");
     expect(imeSrc).not.toMatch(/<HostTextInput[^>]*\bvalue=/s);
+  });
+
+  it("parses, losslessly patches, renders, extracts fonts, and serves ONLYOFFICE slide mode for .pptx presentations", async () => {
+    // Verify extension classification helpers
+    expect(isSlideExt("pptx")).toBe(true);
+    expect(isSlideExt("ppt")).toBe(true);
+    expect(isSlideExt("dps")).toBe(true);
+    expect(isSlideExt("odp")).toBe(true);
+    expect(isSlideExt("docx")).toBe(false);
+    expect(isEditableOoxmlExt("pptx")).toBe(true);
+    expect(isEditableOoxmlExt("ppt")).toBe(false);
+    expect(getOnlyOfficeDocumentType("pptx")).toBe("slide");
+    expect(getOnlyOfficeDocumentType("docx")).toBe("word");
+    expect(getConvertTargetExt("ppt")).toBe("pptx");
+    expect(getConvertTargetExt("doc")).toBe("docx");
+
+    // Build a realistic 2-slide PPTX where presentation.xml orders slide2.xml BEFORE slide1.xml
+    const zip = new JSZip();
+    zip.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+  <Override PartName="/ppt/slides/slide2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+  <Override PartName="/ppt/notesSlides/notesSlide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"/>
+  <Override PartName="/ppt/comments/comment1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.comments+xml"/>
+  <Override PartName="/ppt/commentAuthors.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.commentAuthors+xml"/>
+</Types>`,
+    );
+    zip.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "ppt/presentation.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldIdLst>
+    <p:sldId id="256" r:id="rIdSlideFirst"/>
+    <p:sldId id="257" r:id="rIdSlideSecond"/>
+  </p:sldIdLst>
+  <p:sldSz cx="9144000" cy="5143500"/>
+</p:presentation>`,
+    );
+    zip.file(
+      "ppt/_rels/presentation.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdSlideFirst" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+  <Relationship Id="rIdSlideSecond" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "ppt/slides/_rels/slide2.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdN1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/>
+  <Relationship Id="rIdC1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments/comment1.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "ppt/commentAuthors.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:cmAuthorLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cmAuthor id="0" name="Reviewer"/>
+</p:cmAuthorLst>`,
+    );
+    zip.file(
+      "ppt/comments/comment1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:cmLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cm authorId="0" dt="2026-12-24T03:00:00.000" idx="1"><p:pos x="100" y="100"/><p:text>@ai tighten the opening title</p:text></p:cm>
+</p:cmLst>`,
+    );
+    zip.file(
+      "ppt/notesSlides/notesSlide1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:notes xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="Notes"/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+      <p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="zh-CN" sz="1200"/><a:t>开场演讲备注：强调核心架构</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="3" name="SlideNum"/><p:nvPr><p:ph type="sldNum"/></p:nvPr></p:nvSpPr>
+      <p:txBody><a:bodyPr/><a:p><a:r><a:t>1</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:notes>`,
+    );
+    // Slide 1 in presentation order (slide2.xml): title, styled body, grouped shape, animation timing
+    zip.file(
+      "ppt/slides/slide2.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:nvPr><p:ph type="ctrTitle"/></p:nvPr></p:nvSpPr>
+      <p:spPr><a:xfrm><a:off x="457200" y="274638"/><a:ext cx="8229600" cy="1143000"/></a:xfrm></p:spPr>
+      <p:txBody>
+        <a:bodyPr/>
+        <a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="zh-CN" sz="3600" b="1"><a:solidFill><a:srgbClr val="1F4E79"/></a:solidFill><a:latin typeface="+mj-lt"/><a:ea typeface="微软雅黑"/></a:rPr><a:t>系统总体架构汇报</a:t></a:r><a:endParaRPr lang="zh-CN"/></a:p>
+      </p:txBody>
+    </p:sp>
+    <p:grpSp>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="4" name="Card 1"/><p:nvPr/></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="457200" y="1600200"/><a:ext cx="8229600" cy="1200000"/></a:xfrm></p:spPr>
+        <p:txBody>
+          <a:bodyPr/>
+          <a:p><a:r><a:rPr sz="2000"/><a:t>支持分组图形中的文本框无损修改</a:t></a:r></a:p>
+        </p:txBody>
+      </p:sp>
+    </p:grpSp>
+  </p:spTree></p:cSld>
+  <p:timing><p:tnLst><p:par><p:cTn id="1" dur="indefinite"/></p:par></p:tnLst></p:timing>
+</p:sld>`,
+    );
+    // Slide 2 in presentation order (slide1.xml): table inside graphicFrame
+    zip.file(
+      "ppt/slides/slide1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree>
+    <p:graphicFrame>
+      <p:nvGraphicFramePr><p:cNvPr id="5" name="Table 1"/><p:nvPr/></p:nvGraphicFramePr>
+      <p:xfrm><a:off x="457200" y="900000"/><a:ext cx="8229600" cy="2000000"/></p:xfrm>
+      <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">
+        <a:tbl>
+          <a:tblGrid><a:gridCol w="4114800"/><a:gridCol w="4114800"/></a:tblGrid>
+          <a:tr h="500000">
+            <a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>方案</a:t></a:r></a:p></a:txBody></a:tc>
+            <a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>延迟</a:t></a:r></a:p></a:txBody></a:tc>
+          </a:tr>
+          <a:tr h="500000">
+            <a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>双引擎版</a:t></a:r></a:p></a:txBody></a:tc>
+            <a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1600" b="1"/><a:t>120ms</a:t></a:r></a:p></a:txBody></a:tc>
+          </a:tr>
+        </a:tbl>
+      </a:graphicData></a:graphic>
+    </p:graphicFrame>
+  </p:spTree></p:cSld>
+</p:sld>`,
+    );
+
+    const pptxBuf = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+
+    // 1. Parse PPTX and verify slide ordering, grouped shape, speaker notes, table, and native comments
+    const parsed = await parseOoxmlBuffer("pptx", pptxBuf);
+    expect(parsed.blocks.find((b) => b.id === "s:1:sh:0:p:0")).toMatchObject({
+      kind: "heading",
+      level: 1,
+      slideNumber: 1,
+      text: "系统总体架构汇报",
+    });
+    expect(parsed.blocks.find((b) => b.id === "s:1:sh:1:p:0")).toMatchObject({
+      kind: "paragraph",
+      slideNumber: 1,
+      text: "支持分组图形中的文本框无损修改",
+    });
+    expect(parsed.blocks.find((b) => b.id === "s:1:note:p:0")).toMatchObject({
+      kind: "slide_note",
+      slideNumber: 1,
+      text: "开场演讲备注：强调核心架构",
+    });
+    expect(parsed.blocks.find((b) => b.id === "s:2:t:0:r1:c1:p0")).toMatchObject({
+      kind: "table_cell",
+      slideNumber: 2,
+      text: "120ms",
+    });
+    expect(parsed.nativeComments).toHaveLength(1);
+    expect(parsed.nativeComments[0]).toMatchObject({
+      id: "s1-c1",
+      author: "Reviewer",
+      text: "@ai tighten the opening title",
+      blockId: "s:1:sh:0:p:0",
+    });
+    expect(isAiNativeComment(parsed.nativeComments[0]!.text)).toBe(true);
+
+    // Verify localized slide block labels
+    expect(formatBlockKindLabel(parsed.blocks.find((b) => b.id === "s:1:note:p:0")!, "en")).toBe("Slide 1 · Speaker Note");
+    expect(formatBlockKindLabel(parsed.blocks.find((b) => b.id === "s:1:note:p:0")!, "zh-CN")).toBe("第 1 页 · 演讲者备注");
+
+    // 2. Lossless multi-slide patch preserving typography, alignment, and <p:timing> animations
+    const { buffer: patchedBuf, applied } = await patchOoxmlBuffer("pptx", pptxBuf, [
+      { blockId: "s:1:sh:0:p:0", newText: "新一代系统架构总览" },
+      { blockId: "s:1:sh:1:p:0", newText: "分组文本框已无损更新" },
+      { blockId: "s:1:note:p:0", newText: "开场备注已更新" },
+      { blockId: "s:2:t:0:r1:c1:p0", newText: "45ms" },
+    ]);
+    expect(applied).toHaveLength(4);
+
+    const reparsed = await parseOoxmlBuffer("pptx", patchedBuf);
+    expect(reparsed.blocks.find((b) => b.id === "s:1:sh:0:p:0")?.text).toBe("新一代系统架构总览");
+    expect(reparsed.blocks.find((b) => b.id === "s:1:sh:1:p:0")?.text).toBe("分组文本框已无损更新");
+    expect(reparsed.blocks.find((b) => b.id === "s:1:note:p:0")?.text).toBe("开场备注已更新");
+    expect(reparsed.blocks.find((b) => b.id === "s:2:t:0:r1:c1:p0")?.text).toBe("45ms");
+
+    const patchedZip = await JSZip.loadAsync(patchedBuf);
+    const s1Xml = await patchedZip.file("ppt/slides/slide2.xml")!.async("string");
+    expect(s1Xml).toContain('<a:pPr algn="ctr"/>');
+    expect(s1Xml).toContain('sz="3600"');
+    expect(s1Xml).toContain('val="1F4E79"');
+    expect(s1Xml).toContain('typeface="微软雅黑"');
+    expect(s1Xml).toContain("<p:timing>");
+
+    // 3. End-to-end workspace editDocumentBlocks + font extraction + LibreOffice render + ONLYOFFICE slide mode
+    const tmpWorkspace = await mkdtemp(path.join(os.tmpdir(), "dde-pptx-"));
+    const pptxPath = path.join(tmpWorkspace, "deck.pptx");
+    await writeFile(pptxPath, patchedBuf);
+
+    const fonts = await extractPptxFontNames(pptxPath);
+    expect(fonts).toContain("微软雅黑");
+    expect(fonts).not.toContain("+mj-lt");
+
+    const editRes = await editDocumentBlocks({
+      root: tmpWorkspace,
+      relPath: "deck.pptx",
+      patches: [{ blockId: "s:2:t:0:r1:c1:p0", newText: "38ms" }],
+      source: "canvas",
+      autoBackup: true,
+    });
+    expect(editRes.appliedCount).toBe(1);
+    expect(editRes.edits[0]).toMatchObject({ before: "45ms", after: "38ms" });
+
+    const st = await stat(pptxPath);
+    const afterBlocks = (await parseOoxmlBuffer("pptx", await readFile(pptxPath))).blocks;
+    const rendered = await renderDocumentPages(pptxPath, `${st.mtimeMs}:${st.size}`, 110, afterBlocks);
+    expect(rendered.pages.length).toBe(2);
+    expect((await stat(rendered.pages[0]!.pngPath)).size).toBeGreaterThan(1000);
+
+    const bridge = new LocalBridgeServer(async () => DEFAULT_SETTINGS);
+    try {
+      await bridge.ensureStarted();
+      const sess = bridge.createOnlyOfficeSession({
+        workspaceRoot: tmpWorkspace,
+        relPath: "deck.pptx",
+        absPath: pptxPath,
+        ext: "pptx",
+        version: `${st.mtimeMs}:${st.size}`,
+        darkTheme: true,
+        darkPaper: false,
+        locale: "en",
+      });
+      const editorHtml = await (await fetch(sess.editorUrl)).text();
+      expect(editorHtml).toContain('"documentType":"slide"');
+      expect(editorHtml).toContain('"fileType":"pptx"');
+
+      const pluginCfgUrl = sess.editorUrl.replace("/__dde__/oo/editor/", "/__dde__/oo-plugin/") + "/config.json";
+      const pluginCfg = (await (await fetch(pluginCfgUrl)).json()) as { variations: Array<{ editors: string[] }> };
+      expect(pluginCfg.variations[0]?.editors).toEqual(["word", "slide"]);
+    } finally {
+      await bridge.close();
+    }
+  }, 45_000);
+
+  it("formats file sizes, modified timestamps, Word/PPT category filters, and fast-caches mixed workspace listings", async () => {
+    // 1. Human-readable file sizes
+    expect(formatFileSize(0)).toBe("0 KB");
+    expect(formatFileSize(512)).toBe("1 KB");
+    expect(formatFileSize(45 * 1024)).toBe("45 KB");
+    expect(formatFileSize(2.36 * 1024 * 1024)).toBe("2.4 MB");
+    expect(formatFileSize(14.6 * 1024 * 1024)).toBe("15 MB");
+
+    // 2. Concrete modified date/time across today, yesterday, earlier same year, and prior year
+    const now = new Date(2026, 11, 24, 15, 30, 0).getTime();
+    const todayTs = new Date(2026, 11, 24, 9, 5, 0).getTime();
+    const yesterdayTs = new Date(2026, 11, 23, 21, 59, 0).getTime();
+    const sameYearTs = new Date(2026, 10, 8, 14, 12, 0).getTime();
+    const lastYearTs = new Date(2025, 4, 3, 8, 0, 0).getTime();
+
+    expect(formatModifiedDateTime(todayTs, now, "zh-CN")).toBe("今天 09:05");
+    expect(formatModifiedDateTime(todayTs, now, "en")).toBe("Today 09:05");
+    expect(formatModifiedDateTime(yesterdayTs, now, "zh-CN")).toBe("昨天 21:59");
+    expect(formatModifiedDateTime(sameYearTs, now, "zh-CN")).toBe("11-08 14:12");
+    expect(formatModifiedDateTime(lastYearTs, now, "zh-CN")).toBe("2025-05-03");
+    expect(formatExactDateTime(sameYearTs)).toBe("2026-11-08 14:12");
+
+    // 3. Category filters and format badges
+    expect(matchesDocCategory({ ext: "pptx" }, "all")).toBe(true);
+    expect(matchesDocCategory({ ext: "pptx" }, "ppt")).toBe(true);
+    expect(matchesDocCategory({ ext: "pptx" }, "word")).toBe(false);
+    expect(matchesDocCategory({ ext: "docx" }, "word")).toBe(true);
+    expect(matchesDocCategory({ ext: "docx" }, "ppt")).toBe(false);
+    expect(formatDocTypeBadge("pptx")).toEqual({ label: "PPTX", isSlide: true, kind: "ppt" });
+    expect(formatDocTypeBadge("docx")).toEqual({ label: "DOCX", isSlide: false, kind: "word" });
+
+    // 4. Lightweight OOXML badge inspection & cached workspace summary listing for mixed DOCX + PPTX
+    clearOoxmlBadgeCache();
+    const tmpWs = await mkdtemp(path.join(os.tmpdir(), "dde-mixed-list-"));
+    const docxBuf = await createRichTestDocx();
+
+    const pptZip = new JSZip();
+    pptZip.file(
+      "ppt/presentation.xml",
+      `<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>`,
+    );
+    pptZip.file(
+      "ppt/commentAuthors.xml",
+      `<p:cmAuthorLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cmAuthor id="0" name="Reviewer"/></p:cmAuthorLst>`,
+    );
+    pptZip.file(
+      "ppt/comments/comment1.xml",
+      `<p:cmLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cm authorId="0" dt="2026-12-24T04:00:00.000" idx="1"><p:text>@ai sharpen slide summary</p:text></p:cm></p:cmLst>`,
+    );
+    const pptxBuf = await pptZip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+
+    const docxBadges = await inspectOoxmlBadges("docx", docxBuf);
+    expect(docxBadges.trackedChangesCount).toBeGreaterThanOrEqual(0);
+    const pptxBadges = await inspectOoxmlBadges("pptx", pptxBuf);
+    expect(pptxBadges.nativeComments).toHaveLength(1);
+    expect(isAiNativeComment(pptxBadges.nativeComments[0]!.text)).toBe(true);
+
+    await writeFile(path.join(tmpWs, "report.docx"), docxBuf);
+    await writeFile(path.join(tmpWs, "roadmap.pptx"), pptxBuf);
+
+    // fastMode skips cold ZIP reads but still returns both DOCX and PPTX immediately
+    const fastList = await listWorkspaceDocSummaries(tmpWs, { fastMode: true });
+    expect(fastList.documents.map((d) => d.ext).sort()).toEqual(["docx", "pptx"]);
+
+    // Full mode inspects badges and warms the in-memory cache
+    const fullList = await listWorkspaceDocSummaries(tmpWs);
+    const pptSummary = fullList.documents.find((d) => d.ext === "pptx");
+    expect(pptSummary).toBeDefined();
+    expect(pptSummary?.nativeComments).toBe(1);
+
+    // Subsequent fastMode call immediately reuses the warmed badge cache
+    const cachedFastList = await listWorkspaceDocSummaries(tmpWs, { fastMode: true });
+    expect(cachedFastList.documents.find((d) => d.ext === "pptx")?.nativeComments).toBe(1);
+  });
+
+  it("supports HTML live preview, lossless HTML block patching, native image dimensions/serving, and balanced scanning", async () => {
+    // 1. Extension helpers and 5-way category filters
+    expect(isHtmlExt("html")).toBe(true);
+    expect(isHtmlExt("htm")).toBe(true);
+    expect(isHtmlExt("docx")).toBe(false);
+    expect(isImageExt("png")).toBe(true);
+    expect(isImageExt("jpg")).toBe(true);
+    expect(isImageExt("webp")).toBe(true);
+    expect(isImageExt("svg")).toBe(true);
+    expect(isImageExt("pptx")).toBe(false);
+    expect(isOfficeExt("docx")).toBe(true);
+    expect(isOfficeExt("pptx")).toBe(true);
+    expect(isOfficeExt("html")).toBe(false);
+    expect(isOfficeExt("png")).toBe(false);
+    expect(isEditableBlocksExt("html")).toBe(true);
+    expect(isEditableBlocksExt("png")).toBe(false);
+    expect(getImageMimeType("jpg")).toBe("image/jpeg");
+    expect(getImageMimeType("svg")).toBe("image/svg+xml");
+    expect(matchesDocCategory({ ext: "html" }, "html")).toBe(true);
+    expect(matchesDocCategory({ ext: "png" }, "image")).toBe(true);
+    expect(formatDocTypeBadge("html")).toEqual({ label: "HTML", isSlide: false, kind: "html" });
+    expect(formatDocTypeBadge("svg")).toEqual({ label: "SVG", isSlide: false, kind: "image" });
+
+    // 2. Binary image dimension readers (PNG IHDR + SVG viewBox)
+    const pngHeader = Buffer.alloc(24);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(pngHeader, 0);
+    pngHeader.writeUInt32BE(1920, 16);
+    pngHeader.writeUInt32BE(1080, 20);
+    expect(parseImageDimensionsFromBuffer(pngHeader, "png")).toEqual({ width: 1920, height: 1080 });
+
+    const svgText = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 450"><rect width="800" height="450" fill="#1e293b"/></svg>`;
+    expect(parseImageDimensionsFromBuffer(Buffer.from(svgText, "utf8"), "svg")).toEqual({ width: 800, height: 450 });
+
+    // 3. Lossless HTML parsing & patching preserving styles, scripts, and inline SVG
+    const sampleHtml = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <title>Roadmap Overview</title>
+  <style>.hero { color: #0f172a; }</style>
+</head>
+<body>
+  <h1 class="hero" data-id="t1">Technical Roadmap V1</h1>
+  <p class="lead">Baseline architecture summary for review.</p>
+  <table><tr><th>Metric</th><td>5.69 mm</td></tr></table>
+  <div class="badge">Live Metric Card</div>
+  <svg width="20" height="20"><circle cx="10" cy="10" r="8"/></svg>
+  <script>window.__BOOT__ = { keepMe: true };</script>
+</body>
+</html>`;
+
+    const parsedHtml = await parseOoxmlBuffer("html", Buffer.from(sampleHtml, "utf8"));
+    const h1Block = parsedHtml.blocks.find((b) => b.text === "Technical Roadmap V1");
+    const tdBlock = parsedHtml.blocks.find((b) => b.text === "5.69 mm");
+    expect(h1Block?.kind).toBe("heading");
+    expect(h1Block?.level).toBe(1);
+    expect(tdBlock?.kind).toBe("table_cell");
+    expect(parsedHtml.blocks.some((b) => b.text.includes("__BOOT__"))).toBe(false);
+
+    const { buffer: patchedHtmlBuf, applied } = await patchOoxmlBuffer("html", Buffer.from(sampleHtml, "utf8"), [
+      { blockId: h1Block!.id, newText: "Technical Roadmap V2" },
+      { blockId: tdBlock!.id, newText: "3.77 mm" },
+    ]);
+    expect(applied).toHaveLength(2);
+    const patchedHtml = patchedHtmlBuf.toString("utf8");
+    expect(patchedHtml).toContain('<h1 class="hero" data-id="t1">Technical Roadmap V2</h1>');
+    expect(patchedHtml).toContain("<td>3.77 mm</td>");
+    expect(patchedHtml).toContain("window.__BOOT__ = { keepMe: true };");
+    expect(patchedHtml).toContain('<circle cx="10" cy="10" r="8"/>');
+
+    // 4. End-to-end workspace: HTML live preview bridge + asset serving + image instant render + Chrome HTML render + balanced listing
+    const tmpWs = await mkdtemp(path.join(os.tmpdir(), "dde-html-img-"));
+    const htmlPath = path.join(tmpWs, "report.html");
+    const svgPath = path.join(tmpWs, "diagram.svg");
+    const pngPath = path.join(tmpWs, "chart.png");
+    await writeFile(htmlPath, patchedHtmlBuf);
+    await writeFile(svgPath, svgText, "utf8");
+    await writeFile(pngPath, pngHeader);
+
+    // Instant native image render (zero subprocesses)
+    const imgRender = await renderDocumentPages(pngPath, "1:24", 120, []);
+    expect(imgRender.pages).toHaveLength(1);
+    expect(imgRender.pages[0]).toMatchObject({ page: 1, width: 1920, height: 1080, pngPath });
+    expect(await readImageDimensions(svgPath, "svg")).toEqual({ width: 800, height: 450 });
+
+    // Chrome/LibreOffice HTML paginated render
+    const htmlSt = await stat(htmlPath);
+    const htmlRender = await renderDocumentPages(htmlPath, `${htmlSt.mtimeMs}:${htmlSt.size}`, 110, parsedHtml.blocks);
+    expect(htmlRender.pages.length).toBeGreaterThanOrEqual(1);
+    expect((await stat(htmlRender.pages[0]!.pngPath)).size).toBeGreaterThan(500);
+
+    // Bridge serves Live HTML with selection script + local relative assets
+    const bridge = new LocalBridgeServer(async () => DEFAULT_SETTINGS);
+    try {
+      await bridge.ensureStarted();
+      const sess = bridge.createHtmlPreviewSession({
+        workspaceRoot: tmpWs,
+        relPath: "report.html",
+        absPath: htmlPath,
+        version: `${htmlSt.mtimeMs}:${htmlSt.size}`,
+      });
+      const resHtml = await fetch(sess.previewUrl);
+      expect(resHtml.status).toBe(200);
+      const servedHtml = await resHtml.text();
+      expect(servedHtml).toContain("Technical Roadmap V2");
+      expect(servedHtml).toContain("data-dde-bridge=");
+
+      const assetUrl = sess.previewUrl.replace(/report\.html$/, "diagram.svg");
+      const resAsset = await fetch(assetUrl);
+      expect(resAsset.status).toBe(200);
+      expect(resAsset.headers.get("content-type")).toContain("image/svg+xml");
+
+      const imgTokenUrl = bridge.registerPageImage(svgPath);
+      const resPageSvg = await fetch(imgTokenUrl);
+      expect(resPageSvg.status).toBe(200);
+      expect(resPageSvg.headers.get("content-type")).toContain("image/svg+xml");
+    } finally {
+      await bridge.close();
+    }
+
+    // 5. Image annotation feedback prompt carries exact normalized coordinates
+    const imgPrompt = buildAgentFeedbackPrompt({
+      relPath: "figures/chart.png",
+      annotations: [
+        {
+          id: "ann-img-1",
+          number: 1,
+          status: "open",
+          page: 1,
+          x: 0.34,
+          y: 0.62,
+          w: 0.2,
+          h: 0.15,
+          blockId: null,
+          quote: "",
+          body: "把这里的箭头对齐",
+          createdAt: Date.now(),
+        },
+      ],
+      nativeComments: [],
+      trackedChanges: [],
+      userEdits: [],
+      locale: "zh-CN",
+    });
+    expect(imgPrompt).toContain("坐标 (34%, 62%)");
+    expect(imgPrompt).toContain("框选区域 20%×15%");
+
+    // 6. Workspace listing returns HTML and images together without errors
+    const mixed = await listWorkspaceDocSummaries(tmpWs, { fastMode: true });
+    expect(mixed.documents.map((d) => d.ext).sort()).toEqual(["html", "png", "svg"]);
+  }, 45_000);
+
+  it("separates visual/interactive media (HTML/PPT/images) with zero-interference preview and explicit region box selection", async () => {
+    // 1. Visual media classification separates HTML/PPT/images from Word prose docs
+    for (const ext of ["pptx", "ppt", "dps", "odp", "html", "htm", "png", "jpg", "jpeg", "webp", "gif", "bmp", "svg"]) {
+      expect(isVisualMediaExt(ext)).toBe(true);
+    }
+    for (const ext of ["docx", "doc", "wps", "rtf", "odt"]) {
+      expect(isVisualMediaExt(ext)).toBe(false);
+    }
+
+    // 2. Region box-selection prompts carry normalized coordinates & DOM selector hints without Word-only fast-patch boilerplate
+    const htmlEditZh = buildTargetedEditPrompt({
+      relPath: "dashboard/report.html",
+      absPath: "/workspace/dashboard/report.html",
+      workspaceRoot: "/workspace",
+      blockId: null,
+      paragraphText: "",
+      page: 1,
+      x: 0.12,
+      y: 0.24,
+      w: 0.36,
+      h: 0.28,
+      selectorHint: "#hero-chart > .legend",
+      selectedText: "RMSE Comparison",
+      instruction: "把图例字体调大并改成横向排列",
+      annotationNumber: 3,
+      locale: "zh-CN",
+    });
+    expect(htmlEditZh).toContain("[DarkDoc框选修改]");
+    expect(htmlEditZh).not.toContain("[DarkDoc快改]");
+    expect(htmlEditZh).toContain("左上角 (12%, 24%) · 宽高 36%×28%");
+    expect(htmlEditZh).toContain("#hero-chart > .legend");
+    expect(htmlEditZh).toContain("doc_editor_resolve_notes");
+
+    const imgEditEn = buildTargetedEditPrompt({
+      relPath: "figures/arch.png",
+      blockId: null,
+      paragraphText: "",
+      page: 1,
+      x: 0.5,
+      y: 0.4,
+      w: 0.25,
+      h: 0.2,
+      instruction: "Align the arrow labels in this boxed region",
+      locale: "en",
+    });
+    expect(imgEditEn).toContain("[DarkDocRegionEdit]");
+    expect(imgEditEn).toContain("top-left (50%, 40%) · size 25%×20%");
+    expect(imgEditEn).toContain("Inspect the image directly");
+
+    const wordEditZh = buildTargetedEditPrompt({
+      relPath: "docs/proposal.docx",
+      blockId: "p:12",
+      paragraphText: "原文段落内容",
+      instruction: "精简表述",
+      locale: "zh-CN",
+    });
+    expect(wordEditZh).toContain("[DarkDoc快改]");
+    expect(wordEditZh).toContain("doc_editor_patch_paragraphs");
+
+    const htmlAskEn = buildTargetedAskPrompt({
+      relPath: "dashboard/report.html",
+      blockId: null,
+      paragraphText: "",
+      page: 1,
+      x: 0.1,
+      y: 0.2,
+      w: 0.3,
+      h: 0.2,
+      selectorHint: "section.kpi-grid",
+      instruction: "What metric is plotted here?",
+      locale: "en",
+    });
+    expect(htmlAskEn).toContain("[DarkDocAsk]");
+    expect(htmlAskEn).toContain("top-left (10%, 20%) · size 30%×20%");
+    expect(htmlAskEn).toContain("section.kpi-grid");
+
+    // 3. Live HTML bridge uses explicit on-demand inspect-region (ZERO passive mouseup/keyup selection-sync)
+    //    and ONLYOFFICE plugin skips auto selection-sync on PowerPoint slides
+    const tmpWs = await mkdtemp(path.join(os.tmpdir(), "dde-visual-box-"));
+    const htmlPath = path.join(tmpWs, "interactive.html");
+    const docPath = path.join(tmpWs, "slides.pptx");
+    await writeFile(htmlPath, "<!doctype html><html><body><button id='go'>Click</button></body></html>", "utf8");
+    await writeFile(docPath, await createRichTestDocx());
+
+    const bridge = new LocalBridgeServer(async () => DEFAULT_SETTINGS);
+    try {
+      await bridge.ensureStarted();
+      const htmlSess = bridge.createHtmlPreviewSession({
+        workspaceRoot: tmpWs,
+        relPath: "interactive.html",
+        absPath: htmlPath,
+        version: "1:1",
+      });
+      const servedHtml = await (await fetch(htmlSess.previewUrl)).text();
+      expect(servedHtml).toContain("inspect-region");
+      expect(servedHtml).toContain("region-info");
+      expect(servedHtml).not.toContain("selection-sync");
+
+      const ooSess = bridge.createOnlyOfficeSession({
+        workspaceRoot: tmpWs,
+        relPath: "slides.pptx",
+        absPath: docPath,
+        ext: "pptx",
+        version: "1:1",
+        darkTheme: false,
+        darkPaper: false,
+      });
+      const token = ooSess.editorPath.split("/").pop()!;
+      const codeJs = await (await fetch(`${bridge.getLocalOrigin()}/__dde__/oo-plugin/${token}/code.js`)).text();
+      expect(codeJs).toContain('editorType === "slide"');
+    } finally {
+      await bridge.close();
+    }
+
+    // 4. Mobile reader HTML uses mature adjustable crop-frame (handles + move interior, outside pans natively!)
+    //    and focal-point pinch-zoom (never snaps back to center), while NativeDocEditor exposes doc switcher on leftmost Doc tab
+    const mobileHtml = buildMobilePageFrameHtml(
+      {
+        surface0: "#111",
+        surface1: "#222",
+        surface2: "#333",
+        foreground: "#fff",
+        foregroundMuted: "#aaa",
+        border: "#444",
+        accent: "#2563eb",
+        accentForeground: "#fff",
+        statusSuccess: "#22c55e",
+        statusWarning: "#f59e0b",
+        statusDanger: "#ef4444",
+      },
+      "zh-CN",
+    );
+    expect(mobileHtml).toContain("box-select");
+    expect(mobileHtml).toContain("crop-frame");
+    expect(mobileHtml).toContain("data-crop-handle");
+    expect(mobileHtml).toContain("crop-move-area");
+    expect(mobileHtml).toContain("center-crop-box");
+    expect(mobileHtml).toContain("placeCropBoxInViewport");
+    expect(mobileHtml).toContain("resolve-viewport-box");
+    expect(mobileHtml).toContain("viewport-changed");
+    expect(mobileHtml).toContain("pan-start");
+    expect(mobileHtml).toContain("pan-by");
+    expect(mobileHtml).toContain("pan-end");
+    expect(mobileHtml).toContain("tap-at");
+    expect(mobileHtml).toContain("pinch-start");
+    expect(mobileHtml).toContain("pinch-move");
+    expect(mobileHtml).toContain("pinch-end");
+    expect(mobileHtml).toContain("overscroll-behavior: contain");
+    expect(mobileHtml).toContain("findAnchorUnderPoint");
+    expect(mobileHtml).toContain("translate3d(");
+    expect(mobileHtml).not.toContain("applyLayout(true, true)");
+    expect(mobileHtml).toContain("set-box-mode");
+    expect(mobileHtml).toContain("visualMode");
+
+    const nativeSrc = await readFile(path.join(process.cwd(), "client/native-editor.tsx"), "utf8");
+    expect(nativeSrc).toContain("renderDocSwitcherPill(true)");
+    expect(nativeSrc).toContain("stableOnPageFrameMessage");
+    expect(nativeSrc).toContain("NativeCropOverlay");
+    expect(nativeSrc).toContain("NativeDrawOverlay");
+    expect(nativeSrc).toContain("hasCropBox");
+    expect(nativeSrc).toContain("onPanEnd");
+    expect(nativeSrc).toContain("onQuickTap");
+    expect(nativeSrc).toContain("handleSendInlineSelection");
+    expect(nativeSrc).toContain('display: tab === "pages" ? "flex" : "none"');
+
+    const cropSrc = await readFile(path.join(process.cwd(), "client/native-crop-overlay.tsx"), "utf8");
+    expect(cropSrc).toContain("onResponderTerminationRequest: () => false");
+    expect(cropSrc).toContain("onResponderMove:");
+    expect(cropSrc).toContain("onResponderEnd:");
+    expect(cropSrc).not.toContain("PanResponder.create");
+    expect(cropSrc).not.toMatch(/\bfor\s*\(\s*(const|let|var)\s+mode\b/);
+    expect(cropSrc).toContain('buildHandle("n")');
+    expect(cropSrc).toContain('buildHandle("s")');
+    expect(cropSrc).toContain('buildHandle("w")');
+    expect(cropSrc).toContain('buildHandle("e")');
+    expect(cropSrc).toContain('pointerEvents="box-none"');
+    expect(cropSrc).toContain("collapsable={false}");
+    expect(cropSrc).toContain("px - start.pageX");
+    expect(cropSrc).toContain("HIT_SURFACE_TRANSPARENT");
+    expect(cropSrc).toContain("ACTIVE_EDGE_COLOR");
+    expect(cropSrc).not.toContain("HIT_FILL_ACTIVE");
+    expect(cropSrc).toContain("export function NativeDrawOverlay");
+    expect(cropSrc).toContain("LONG_PRESS_MS");
+    expect(cropSrc).toContain("rotated90");
+
+    const webSrc = await readFile(path.join(process.cwd(), "client/web.ts"), "utf8");
+    expect(webSrc).toContain("function pruneResolvedVisualMarkers(");
+
+    const rendererSrc = await readFile(path.join(process.cwd(), "server/renderer.ts"), "utf8");
+    expect(rendererSrc).toContain("--no-pdf-header-footer");
+
+    expect(nativeSrc).toContain("getHtmlSourceRpc");
+    expect(nativeSrc).toContain("dark-doc-mobile-live-html-frame");
+    expect(nativeSrc).toContain("isLandscapeRotated");
+    expect(nativeSrc).toContain('rotate: "90deg"');
+    expect(nativeSrc).toContain("landscapeComposeSide");
+    expect(nativeSrc).toContain("getWorkspaceSessionRpc");
+    expect(nativeSrc).toContain("saveWorkspaceSessionRpc");
+  });
+
+  it("20. prepareLiveHtmlForFrame bundles local CSS/woff2/JS/images, strips woff/ttf fallbacks, blocks traversal, and extracts CSP domains", async () => {
+    const { prepareLiveHtmlForFrame } = await import("../server/html");
+    const ws = await mkdtemp(path.join(os.tmpdir(), "dde-live-html-"));
+    try {
+      await mkdir(path.join(ws, "vendor", "fonts"), { recursive: true });
+      await writeFile(path.join(ws, "vendor", "fonts", "demo.woff2"), Buffer.from("wOF2demo"));
+      await writeFile(path.join(ws, "vendor", "fonts", "demo.ttf"), Buffer.from("TTF-heavy-unused"));
+      await writeFile(
+        path.join(ws, "vendor", "style.css"),
+        `@font-face{font-family:Demo;src:url(fonts/demo.woff2) format("woff2"),url(fonts/demo.ttf) format("truetype")}.title{color:#111}`,
+      );
+      await writeFile(path.join(ws, "vendor", "app.js"), `window.__LIVE_OK__ = "</script>";`);
+      await writeFile(
+        path.join(ws, "pic.png"),
+        Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2d8AAAAASUVORK5CYII=",
+          "base64",
+        ),
+      );
+      const htmlPath = path.join(ws, "deck.html");
+      await writeFile(
+        htmlPath,
+        `<!doctype html><html><head>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter">
+<link rel="stylesheet" href="vendor/style.css">
+<script src="../../../etc/passwd"></script>
+</head><body>
+<h1 class="title">Interactive Slide</h1>
+<img src="pic.png" />
+<script src="vendor/app.js"></script>
+</body></html>`,
+      );
+
+      const res = await prepareLiveHtmlForFrame(htmlPath, ws);
+      expect(res.html).toContain('data-inlined-href="vendor/style.css"');
+      expect(res.html).toContain("data:font/woff2;base64,");
+      expect(res.html).not.toContain("demo.ttf");
+      expect(res.html).toContain('data-inlined-src="vendor/app.js"');
+      expect(res.html).toContain("<\\/script>");
+      expect(res.html).toContain("data:image/png;base64,");
+      expect(res.html).toContain('src="../../../etc/passwd"');
+      expect(res.html).toContain('data-dde-shim="1"');
+      expect(res.html).toContain('data-dde-mobile-live="1"');
+      expect(res.html).toContain('data-dde-bridge="1"');
+      expect(res.html).toContain("selectionchange");
+      expect(res.html).toContain("free-selection");
+      expect(res.html).toContain("restore-position");
+      expect(res.html).toContain("position-change");
+      expect(res.html).toContain("set-markers");
+      expect(res.html).toContain("__dde-live-markers__");
+      expect(res.html).toContain("findStageInfo");
+      expect(res.html).toContain("computePageSig");
+      expect(res.html).toContain("MutationObserver");
+      expect(res.html).toContain("coordSpace");
+      expect(res.html).toContain("anchorSelector");
+      expect(res.html).toContain("element_box");
+      expect(res.resourceDomains).toContain("https://fonts.googleapis.com/");
+      expect(res.resourceDomains).toContain("https://fonts.gstatic.com/");
+
+      // Desktop Live HTML preview shares the exact same scale-invariant marker & pagination bridge
+      const bridge = new LocalBridgeServer(async () => DEFAULT_SETTINGS);
+      try {
+        await bridge.ensureStarted();
+        const preview = bridge.createHtmlPreviewSession({
+          workspaceRoot: ws,
+          relPath: "deck.html",
+          absPath: htmlPath,
+          version: "v1",
+        });
+        const servedHtml = await (await fetch(preview.previewUrl)).text();
+        expect(servedHtml).toContain('data-dde-bridge="1"');
+        expect(servedHtml).toContain("findStageInfo");
+        expect(servedHtml).toContain("set-markers");
+        expect(servedHtml).toContain("pin-tap");
+      } finally {
+        await bridge.close();
+      }
+
+      // Cross-device scale-invariant anchor metadata persists in annotation state
+      const { addAnnotation, readDocState } = await import("../server/store");
+      const savedAnn = await addAnnotation(ws, "deck.html", {
+        page: 1,
+        x: 0.25,
+        y: 0.3,
+        w: 0.4,
+        h: 0.2,
+        htmlHash: "#s1-b1",
+        htmlPageSig: "h:#s1-b1|a:§1",
+        coordSpace: "stage",
+        anchorSelector: "#canvas",
+        anchorText: "Interactive Slide",
+        scrollRatio: 0,
+        blockId: null,
+        quote: "Interactive Slide",
+        body: "Keep aligned across desktop and mobile",
+      });
+      expect(savedAnn.coordSpace).toBe("stage");
+      expect(savedAnn.anchorSelector).toBe("#canvas");
+      expect(savedAnn.htmlHash).toBe("#s1-b1");
+      expect(savedAnn.htmlPageSig).toBe("h:#s1-b1|a:§1");
+
+      const loadedState = await readDocState(ws, "deck.html");
+      expect(loadedState.annotations[0]).toMatchObject({
+        coordSpace: "stage",
+        anchorSelector: "#canvas",
+        anchorText: "Interactive Slide",
+        htmlHash: "#s1-b1",
+        htmlPageSig: "h:#s1-b1|a:§1",
+      });
+
+      const webSrc = await readFile(path.join(process.cwd(), "client/web.ts"), "utf8");
+      expect(webSrc).toContain("function syncLiveHtmlMarkersToIframe(");
+      expect(webSrc).toContain('data.type === "pin-tap"');
+
+      // Execute the real bridge script against a vertically letterboxed #canvas (top=200px, left=40px)
+      // to verify stage-normalized width/height subtract cr.left and cr.top and never inflate downward
+      const { buildLiveHtmlBridgeScript } = await import("../server/html");
+      const rawScript = buildLiveHtmlBridgeScript({ sourceTag: "test-bridge", enableTextSelection: false })
+        .replace(/^[\s\S]*?<script[^>]*>/, "")
+        .replace(/<\/script>[\s\S]*$/, "");
+      const posted: Array<Record<string, unknown>> = [];
+      let onMsg: ((ev: { data: unknown }) => void) | null = null;
+      const stageRect = { left: 40, top: 200, width: 800, height: 500, right: 840, bottom: 700 };
+      const fakeStage = {
+        id: "canvas",
+        nodeType: 1,
+        tagName: "DIV",
+        children: [],
+        innerText: "Slide body",
+        getBoundingClientRect: () => stageRect,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      };
+      const fakeDoc = {
+        documentElement: { clientWidth: 880, clientHeight: 900, scrollHeight: 900, scrollWidth: 880, scrollTop: 0, scrollLeft: 0 },
+        scrollingElement: { clientWidth: 880, clientHeight: 900, scrollHeight: 900, scrollWidth: 880, scrollTop: 0, scrollLeft: 0 },
+        body: { appendChild: () => {}, querySelectorAll: () => [] },
+        querySelector: (sel: string) => (sel.includes("#canvas") ? fakeStage : null),
+        querySelectorAll: () => [],
+        createElement: () => ({ id: "", style: {}, setAttribute: () => {}, appendChild: () => {}, addEventListener: () => {} }),
+        addEventListener: () => {},
+      };
+      const fakeWin: Record<string, unknown> = {
+        innerWidth: 880,
+        innerHeight: 900,
+        scrollX: 0,
+        scrollY: 0,
+        location: { hash: "#1-2" },
+        parent: { postMessage: (msg: Record<string, unknown>) => posted.push(msg) },
+        getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1", transform: "scale(0.57)" }),
+        addEventListener: (type: string, fn: (ev: { data: unknown }) => void) => {
+          if (type === "message") onMsg = fn;
+        },
+        dispatchEvent: () => {},
+      };
+      const runBridge = new Function("window", "document", "MutationObserver", rawScript);
+      runBridge(fakeWin, fakeDoc, class { observe() {} });
+      expect(onMsg).toBeTruthy();
+      // Select box inside #canvas from (x=440, y=450) to (x=760, y=600) in viewport (880x900)
+      // Relative to #canvas (left=40, top=200, w=800, h=500): expected normRect = (0.50, 0.50, 0.40, 0.30)
+      onMsg!({
+        data: {
+          source: "dark-doc-editor-paseo",
+          type: "inspect-region",
+          requestId: "r1",
+          left: 440 / 880,
+          top: 450 / 900,
+          width: 320 / 880,
+          height: 150 / 900,
+        },
+      });
+      const regionReply = posted.find((m) => m.type === "region-info" && m.requestId === "r1");
+      expect(regionReply).toBeTruthy();
+      expect(regionReply?.coordSpace).toBe("stage");
+      expect(regionReply?.anchorSelector).toBe("#canvas");
+      const nr = regionReply?.normRect as { x: number; y: number; w: number; h: number };
+      expect(nr.x).toBeCloseTo(0.5, 4);
+      expect(nr.y).toBeCloseTo(0.5, 4);
+      expect(nr.w).toBeCloseTo(0.4, 4);
+      expect(nr.h).toBeCloseTo(0.3, 4);
+      expect(nr.x + nr.w).toBeLessThanOrEqual(1);
+      expect(nr.y + nr.h).toBeLessThanOrEqual(1);
+    } finally {
+      await rm(ws, { recursive: true, force: true });
+    }
+  });
+
+  it("21. workspace session store persists and restores lastRelPath and per-document reading positions independently per workspace", async () => {
+    const { readWorkspaceSession, saveWorkspaceSession } = await import("../server/store");
+    const wsA = await mkdtemp(path.join(os.tmpdir(), "dde-ws-a-"));
+    const wsB = await mkdtemp(path.join(os.tmpdir(), "dde-ws-b-"));
+    try {
+      await saveWorkspaceSession(wsA, {
+        lastRelPath: "slides/dp.html",
+        lastAgentId: "agent-a",
+        docPath: "slides/dp.html",
+        docPos: { page: 1, scrollRatio: 0.42, htmlHash: "#s2-b3", zoom: 1 },
+      });
+      await saveWorkspaceSession(wsA, {
+        lastRelPath: "docs/report.docx",
+        docPath: "docs/report.docx",
+        docPos: { page: 14, scrollRatio: 0.68, zoom: 1.4 },
+      });
+      await saveWorkspaceSession(wsB, {
+        lastRelPath: "notes/other.html",
+        docPath: "notes/other.html",
+        docPos: { scrollTop: 840, scrollRatio: 0.55 },
+      });
+
+      const sessA = await readWorkspaceSession(wsA);
+      const sessB = await readWorkspaceSession(wsB);
+
+      expect(sessA.lastRelPath).toBe("docs/report.docx");
+      expect(sessA.lastAgentId).toBe("agent-a");
+      expect(sessA.docs["slides/dp.html"]?.htmlHash).toBe("#s2-b3");
+      expect(sessA.docs["docs/report.docx"]?.page).toBe(14);
+      expect(sessA.docs["docs/report.docx"]?.scrollRatio).toBeCloseTo(0.68, 2);
+      expect(sessB.lastRelPath).toBe("notes/other.html");
+      expect(sessB.docs["notes/other.html"]?.scrollTop).toBe(840);
+      expect(sessB.docs["docs/report.docx"]).toBeUndefined();
+    } finally {
+      await rm(wsA, { recursive: true, force: true });
+      await rm(wsB, { recursive: true, force: true });
+    }
+  });
+
+  it("22. HTML live bridge binds directly to inner semantic DOM elements, extracts inline-child text, and gates marker rendering by ancestor-chain effective visibility & text state", async () => {
+    const { buildLiveHtmlBridgeScript } = await import("../server/html");
+    const rawScript = buildLiveHtmlBridgeScript({ sourceTag: "test-bridge-el", enableTextSelection: false })
+      .replace(/^[\s\S]*?<script[^>]*>/, "")
+      .replace(/<\/script>[\s\S]*$/, "");
+
+    const posted: Array<Record<string, unknown>> = [];
+    let onMsg: ((ev: { data: unknown }) => void) | null = null;
+    const styleByEl = new Map<unknown, { display: string; visibility: string; opacity: string; transform?: string }>();
+    const createdChildren: Array<{ tag: string; textContent: string; style: { cssText: string } }> = [];
+
+    const stageEl = {
+      id: "canvas",
+      nodeType: 1,
+      tagName: "DIV",
+      isConnected: true,
+      parentElement: null as unknown,
+      children: [] as unknown[],
+      innerText: "",
+      getAttribute: () => null,
+      getBoundingClientRect: () => ({ left: 40, top: 200, width: 800, height: 500, right: 840, bottom: 700 }),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    const parentCard = {
+      id: "cardR",
+      nodeType: 1,
+      tagName: "DIV",
+      isConnected: true,
+      parentElement: stageEl,
+      children: [] as unknown[],
+      innerText: "Bellman (1954)：状态即最少必要历史",
+      getAttribute: () => null,
+      getBoundingClientRect: () => ({ left: 440, top: 260, width: 380, height: 400, right: 820, bottom: 660 }),
+      contains: (other: unknown) => other === quoteEl,
+    };
+    const boldChild = { nodeType: 1, tagName: "B", children: [] };
+    const spanChild = { nodeType: 1, tagName: "SPAN", children: [] };
+    const quoteEl = {
+      id: "",
+      nodeType: 1,
+      tagName: "DIV",
+      isConnected: true,
+      parentElement: parentCard,
+      children: [boldChild, spanChild],
+      innerText: "Bellman (1954)：状态即最少必要历史",
+      getAttribute: (k: string) => (k === "data-e" ? "r12e" : null),
+      getBoundingClientRect: () => ({ left: 460, top: 460, width: 340, height: 120, right: 800, bottom: 580 }),
+      contains: () => false,
+    };
+    parentCard.children = [quoteEl];
+    stageEl.children = [parentCard];
+
+    styleByEl.set(stageEl, { display: "block", visibility: "visible", opacity: "1", transform: "scale(0.57)" });
+    styleByEl.set(parentCard, { display: "block", visibility: "visible", opacity: "1" });
+    styleByEl.set(quoteEl, { display: "block", visibility: "visible", opacity: "1" });
+
+    const layerEl = {
+      id: "",
+      style: { position: "", width: "", height: "", cssText: "" },
+      parentNode: {},
+      set innerHTML(v: string) {
+        if (v === "") createdChildren.length = 0;
+      },
+      setAttribute: () => {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 880, height: 900, right: 880, bottom: 900 }),
+      appendChild: (ch: { tag: string; textContent: string; style: { cssText: string } }) => createdChildren.push(ch),
+    };
+
+    const fakeDoc = {
+      documentElement: { clientWidth: 880, clientHeight: 900, scrollHeight: 900, scrollWidth: 880, scrollTop: 0, scrollLeft: 0 },
+      scrollingElement: { clientWidth: 880, clientHeight: 900, scrollHeight: 900, scrollWidth: 880, scrollTop: 0, scrollLeft: 0 },
+      body: { appendChild: () => {}, querySelectorAll: () => [] },
+      querySelector: (sel: string) => {
+        if (sel.includes("#canvas")) return stageEl;
+        if (sel === '[data-e="r12e"]') return quoteEl;
+        if (sel === "#cardR") return parentCard;
+        return null;
+      },
+      querySelectorAll: (sel: string) => {
+        if (sel === '[data-e="r12e"]') return [quoteEl];
+        if (sel === "#cardR") return [parentCard];
+        if (sel.includes("blockquote")) return [parentCard, quoteEl];
+        return [];
+      },
+      createElement: (tag: string) => {
+        if (tag === "div" && createdChildren.length === 0 && !layerEl.id) return layerEl;
+        return { tag, id: "", textContent: "", title: "", style: { cssText: "" }, setAttribute: () => {}, addEventListener: () => {} };
+      },
+      addEventListener: () => {},
+    };
+
+    const fakeWin: Record<string, unknown> = {
+      innerWidth: 880,
+      innerHeight: 900,
+      scrollX: 0,
+      scrollY: 0,
+      location: { hash: "#1-2" },
+      parent: { postMessage: (msg: Record<string, unknown>) => posted.push(msg) },
+      getComputedStyle: (el: unknown) => styleByEl.get(el) ?? { display: "block", visibility: "visible", opacity: "1" },
+      addEventListener: (type: string, fn: (ev: { data: unknown }) => void) => {
+        if (type === "message") onMsg = fn;
+      },
+      dispatchEvent: () => {},
+    };
+
+    const runBridge = new Function("window", "document", "MutationObserver", rawScript);
+    runBridge(fakeWin, fakeDoc, class { observe() {} });
+    expect(onMsg).toBeTruthy();
+
+    // 1. Box tightly over [data-e="r12e"] -> binds directly to the element & extracts full inline-child text
+    onMsg!({
+      data: {
+        source: "dark-doc-editor-paseo",
+        type: "inspect-region",
+        requestId: "el1",
+        left: 455 / 880,
+        top: 455 / 900,
+        width: 350 / 880,
+        height: 130 / 900,
+      },
+    });
+    const reply = posted.find((m) => m.type === "region-info" && m.requestId === "el1");
+    expect(reply).toBeTruthy();
+    expect(reply?.coordSpace).toBe("element");
+    expect(reply?.anchorSelector).toBe('[data-e="r12e"]');
+    expect(String(reply?.text)).toContain("Bellman (1954)");
+    expect(String(reply?.anchorText)).toContain("状态即最少必要历史");
+
+    const marker = {
+      id: "m-bellman",
+      number: 5,
+      status: "open",
+      x: 0,
+      y: 0,
+      w: 1,
+      h: 1,
+      coordSpace: "element",
+      anchorSelector: '[data-e="r12e"]',
+      anchorText: "Bellman (1954)：状态即最少必要历史",
+      htmlHash: "#1-2",
+      body: "Tighten wording",
+    };
+
+    // 2. When ancestor #cardR is hidden (opacity: 0), marker MUST NOT render even if quoteEl itself has opacity: 1
+    styleByEl.set(parentCard, { display: "block", visibility: "visible", opacity: "0" });
+    onMsg!({ data: { source: "dark-doc-editor-paseo", type: "set-markers", markers: [marker] } });
+    expect(createdChildren).toHaveLength(0);
+
+    // 3. When ancestor is visible but quoteEl itself is visibility: hidden -> marker MUST NOT render
+    styleByEl.set(parentCard, { display: "block", visibility: "visible", opacity: "1" });
+    styleByEl.set(quoteEl, { display: "block", visibility: "hidden", opacity: "1" });
+    onMsg!({ data: { source: "dark-doc-editor-paseo", type: "set-markers", markers: [marker] } });
+    expect(createdChildren).toHaveLength(0);
+
+    // 4. When both ancestor & quoteEl become effectively visible -> marker renders right on quoteEl
+    styleByEl.set(quoteEl, { display: "block", visibility: "visible", opacity: "1" });
+    onMsg!({ data: { source: "dark-doc-editor-paseo", type: "set-markers", markers: [marker] } });
+    expect(createdChildren.length).toBeGreaterThanOrEqual(2);
+    expect(createdChildren[0]?.style.cssText).toContain("left:458px");
+    expect(createdChildren[0]?.style.cssText).toContain("top:458px");
+
+    // 5. Same DOM node swaps text to a different state -> text verification hides stale marker
+    quoteEl.innerText = "完全不同的另一阶段内容";
+    onMsg!({ data: { source: "dark-doc-editor-paseo", type: "set-markers", markers: [marker] } });
+    expect(createdChildren).toHaveLength(0);
+
+    // 6. Shared-header container swaps inner view across 3 states (Tree -> DAG -> 2D Table) while header stays identical:
+    // dual-end & multi-segment content check must keep marker strictly on the matching state only!
+    const sharedHeader = "搜索树 → 有向无环图 → 二维表格 同一份计算换一种排法 ";
+    const state1Body = "越往下层，重复出现的（剩余件数，剩余容量）越多 第 1 步（展开搜索树）：标绿的两个 (2, 4) 面临完全相同的剩余问题。";
+    const state2Body = "多条路径汇聚到同一状态节点，节点数大幅缩减、不再翻倍 第 2 步（合并同状态成图）：树坍缩为有向无环图。";
+    const state3Body = "剩余件数 剩余容量 j=0 j=1 j=2 第 3 步（对齐成二维表）：每格只看下一行两格。";
+    parentCard.innerText = sharedHeader + state1Body;
+    quoteEl.innerText = "其他无关子块";
+    // Box the whole parentCard on State 1
+    onMsg!({
+      data: {
+        source: "dark-doc-editor-paseo",
+        type: "inspect-region",
+        requestId: "swap1",
+        left: 438 / 880,
+        top: 258 / 900,
+        width: 384 / 880,
+        height: 404 / 900,
+      },
+    });
+    const swapReply = posted.find((m) => m.type === "region-info" && m.requestId === "swap1");
+    expect(swapReply?.anchorSelector).toBe("#cardR");
+    // Child semantic target [data-e="r12e"] inside #cardR must be retained in anchorTargets (not discarded!)
+    expect(swapReply?.anchorTargets).toContain('[data-e="r12e"]');
+    const swapMarker = {
+      id: "m-swap",
+      number: 8,
+      status: "open",
+      x: 0,
+      y: 0,
+      w: 1,
+      h: 1,
+      coordSpace: "element",
+      anchorSelector: "#cardR",
+      anchorTargets: swapReply?.anchorTargets,
+      anchorText: swapReply?.anchorText,
+      htmlHash: "#1-2",
+      body: "Check tree diagram",
+    };
+    // Visible on State 1
+    onMsg!({ data: { source: "dark-doc-editor-paseo", type: "set-markers", markers: [swapMarker] } });
+    expect(createdChildren.length).toBeGreaterThanOrEqual(2);
+    // Swaps to State 2 (same header, different body!) -> MUST HIDE
+    parentCard.innerText = sharedHeader + state2Body;
+    onMsg!({ data: { source: "dark-doc-editor-paseo", type: "set-markers", markers: [swapMarker] } });
+    expect(createdChildren).toHaveLength(0);
+    // Swaps to State 3 (same header, table body!) -> MUST HIDE
+    parentCard.innerText = sharedHeader + state3Body;
+    onMsg!({ data: { source: "dark-doc-editor-paseo", type: "set-markers", markers: [swapMarker] } });
+    expect(createdChildren).toHaveLength(0);
+    // Returns to State 1 -> APPEARS AGAIN!
+    parentCard.innerText = sharedHeader + state1Body;
+    onMsg!({ data: { source: "dark-doc-editor-paseo", type: "set-markers", markers: [swapMarker] } });
+    expect(createdChildren.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("23. PPTX OOXML extractor parses slideId, shape geometry with group transforms & layout/master placeholder inheritance, <p:timing> click steps, slide reordering, and prompt metadata", async () => {
+    const { extractPptxSlideElements } = await import("../server/pptx");
+    const { matchRegionToNativeElements, projectAnnotationOnPage, resolveAnnotationPage } = await import("../shared/types");
+    const { buildTargetedEditPrompt } = await import("../shared/prompts");
+
+    const zip = new JSZip();
+    zip.file(
+      "ppt/presentation.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+  <p:sldSz cx="10000000" cy="5000000"/>
+</p:presentation>`,
+    );
+    zip.file(
+      "ppt/_rels/presentation.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "ppt/slides/_rels/slide1.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdL1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdM1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "ppt/slideLayouts/slideLayout1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="101" name="Layout Title"/><p:nvPr><p:ph type="ctrTitle"/></p:nvPr></p:nvSpPr>
+      <p:spPr><a:xfrm><a:off x="1000000" y="250000"/><a:ext cx="8000000" cy="750000"/></a:xfrm></p:spPr>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sldLayout>`,
+    );
+    zip.file(
+      "ppt/slideMasters/slideMaster1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="201" name="Master Body"/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+      <p:spPr><a:xfrm><a:off x="1000000" y="1200000"/><a:ext cx="8000000" cy="800000"/></a:xfrm></p:spPr>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sldMaster>`,
+    );
+    zip.file(
+      "ppt/slides/slide1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:nvPr><p:ph type="ctrTitle"/></p:nvPr></p:nvSpPr>
+      <p:spPr/>
+      <p:txBody><a:bodyPr/><a:p><a:r><a:t>核心架构总览</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="9" name="Subtitle 1"/><p:nvPr><p:ph type="subTitle"/></p:nvPr></p:nvSpPr>
+      <p:spPr/>
+      <p:txBody><a:bodyPr/><a:p><a:r><a:t>母版继承副标题</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:grpSp>
+      <p:grpSpPr><a:xfrm><a:off x="5000000" y="2500000"/><a:ext cx="4000000" cy="1500000"/><a:chOff x="0" y="0"/><a:chExt cx="2000000" cy="1500000"/></a:xfrm></p:grpSpPr>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="4" name="Bellman Card"/><p:nvPr/></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2000000" cy="1500000"/></a:xfrm></p:spPr>
+        <p:txBody><a:bodyPr/><a:p><a:r><a:t>核心结论卡片</a:t></a:r></a:p></p:txBody>
+      </p:sp>
+    </p:grpSp>
+    <p:pic>
+      <p:nvPicPr><p:cNvPr id="7" name="Architecture Diagram"/><p:nvPr/></p:nvPicPr>
+      <p:spPr><a:xfrm><a:off x="500000" y="2250000"/><a:ext cx="4000000" cy="2000000"/></a:xfrm></p:spPr>
+    </p:pic>
+  </p:spTree></p:cSld>
+  <p:timing>
+    <p:tnLst><p:par><p:cTn id="1"><p:childTnLst><p:seq><p:cTn id="2" nodeType="mainSeq"><p:childTnLst>
+      <p:par><p:cTn id="3" nodeType="clickEffect" presetClass="entr"><p:childTnLst><p:set><p:cBhvr><p:tgtEl><p:spTgt spid="7"/></p:tgtEl></p:cBhvr></p:set></p:childTnLst></p:cTn></p:par>
+      <p:par><p:cTn id="4" nodeType="clickEffect" presetClass="entr"><p:childTnLst><p:set><p:cBhvr><p:tgtEl><p:spTgt spid="4"/></p:tgtEl></p:cBhvr></p:set></p:childTnLst></p:cTn></p:par>
+    </p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst>
+  </p:timing>
+</p:sld>`,
+    );
+
+    const pptxBuf = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+    const bySlide = await extractPptxSlideElements(pptxBuf);
+    const boxes = bySlide.get(1) ?? [];
+    expect(boxes).toHaveLength(4);
+
+    // Title inherits <a:xfrm> from slideLayout1.xml
+    const titleBox = boxes.find((b) => b.elementId === "sld:256/sp:2");
+    expect(titleBox).toMatchObject({ elementName: "Title 1", blockId: "s:1:sh:0:p:0", elementKind: "shape" });
+    expect(titleBox!.x).toBeCloseTo(0.1, 4);
+    expect(titleBox!.y).toBeCloseTo(0.05, 4);
+    expect(titleBox!.w).toBeCloseTo(0.8, 4);
+    expect(titleBox!.h).toBeCloseTo(0.15, 4);
+    expect(titleBox?.timingStep).toBeUndefined();
+
+    // Subtitle inherits <a:xfrm> from slideMaster1.xml body placeholder
+    const subBox = boxes.find((b) => b.elementId === "sld:256/sp:9");
+    expect(subBox).toMatchObject({ elementName: "Subtitle 1", blockId: "s:1:sh:1:p:0" });
+    expect(subBox!.y).toBeCloseTo(0.24, 4);
+    expect(subBox!.h).toBeCloseTo(0.16, 4);
+
+    const cardBox = boxes.find((b) => b.elementId === "sld:256/sp:4");
+    expect(cardBox).toMatchObject({
+      elementName: "Bellman Card",
+      blockId: "s:1:sh:2:p:0",
+      timingStep: 2,
+      timingEffect: "entrance",
+    });
+    expect(cardBox!.x).toBeCloseTo(0.5, 4);
+    expect(cardBox!.y).toBeCloseTo(0.5, 4);
+    expect(cardBox!.w).toBeCloseTo(0.4, 4);
+    expect(cardBox!.h).toBeCloseTo(0.3, 4);
+
+    const picBox = boxes.find((b) => b.elementId === "sld:256/sp:7");
+    expect(picBox).toMatchObject({
+      elementName: "Architecture Diagram",
+      elementKind: "picture",
+      blockId: null,
+      timingStep: 1,
+      timingEffect: "entrance",
+    });
+
+    // Tight marquee over grouped card -> binds directly as "element" with timingStep=2
+    const cardMatch = matchRegionToNativeElements(boxes, { x: 0.51, y: 0.51, w: 0.38, h: 0.28 });
+    expect(cardMatch).toMatchObject({
+      coordSpace: "element",
+      anchorSelector: "sld:256/sp:4",
+      timingStep: 2,
+      blockId: "s:1:sh:2:p:0",
+    });
+
+    // Sub-region marquee inside non-text picture -> binds as "element_box" with relative coords inside picture
+    const picMatch = matchRegionToNativeElements(boxes, { x: 0.15, y: 0.55, w: 0.2, h: 0.2 });
+    expect(picMatch.coordSpace).toBe("element_box");
+    expect(picMatch.anchorSelector).toBe("sld:256/sp:7");
+    expect(picMatch.timingStep).toBe(1);
+    expect(picMatch.normRect?.x).toBeCloseTo(0.25, 4);
+    expect(picMatch.normRect?.y).toBeCloseTo(0.25, 4);
+    expect(picMatch.normRect?.w).toBeCloseTo(0.5, 4);
+    expect(picMatch.normRect?.h).toBeCloseTo(0.5, 4);
+
+    // Dynamic projection follows the shape after it moves on the slide
+    const movedBoxes = boxes.map((b) => (b.elementId === "sld:256/sp:4" ? { ...b, x: 0.12, y: 0.22 } : b));
+    const projected = projectAnnotationOnPage(
+      { x: 0, y: 0, w: 1, h: 1, coordSpace: "element", anchorSelector: "sld:256/sp:4" },
+      movedBoxes,
+    );
+    expect(projected).not.toBeNull();
+    expect(projected!.x).toBeCloseTo(0.12, 4);
+    expect(projected!.y).toBeCloseTo(0.22, 4);
+    expect(projected!.w).toBeCloseTo(0.4, 4);
+    expect(projected!.h).toBeCloseTo(0.3, 4);
+
+    // If the bound shape is deleted from the slide, projection returns null (no full-slide ghost overlay!)
+    const withoutCard = boxes.filter((b) => b.elementId !== "sld:256/sp:4");
+    expect(
+      projectAnnotationOnPage(
+        { x: 0, y: 0, w: 1, h: 1, coordSpace: "element", anchorSelector: "sld:256/sp:4" },
+        withoutCard,
+      ),
+    ).toBeNull();
+
+    // Permanent slideId page tracking: inserting a new cover slide shifts sld:256 from page 1 -> page 2!
+    const reorderedPages = [
+      {
+        page: 1,
+        boxes: [{ x: 0.1, y: 0.1, w: 0.8, h: 0.2, text: "New Cover", blockId: null, elementId: "sld:999/sp:1" }],
+      },
+      { page: 2, boxes },
+    ];
+    expect(resolveAnnotationPage({ page: 1, anchorSelector: "sld:256/sp:4" }, reorderedPages)).toBe(2);
+    // If slide 256 itself is deleted, returns null instead of attaching to page 1
+    expect(resolveAnnotationPage({ page: 1, anchorSelector: "sld:256/sp:4" }, [reorderedPages[0]!])).toBeNull();
+
+    // Targeted AI prompt carries unique slide element ID + timing step
+    const zhPrompt = buildTargetedEditPrompt({
+      relPath: "slides/demo.pptx",
+      blockId: "s:1:sh:2:p:0",
+      page: 1,
+      x: 0,
+      y: 0,
+      w: 1,
+      h: 1,
+      anchorSelector: "sld:256/sp:4",
+      timingStep: 2,
+      paragraphText: "核心结论卡片",
+      instruction: "把结论字号调大",
+      locale: "zh-CN",
+    });
+    expect(zhPrompt).toContain("sld:256/sp:4");
+    expect(zhPrompt).toContain("动画第 2 步");
+  });
+
+  it("24. scopes agent listing to current workspace, tracks all annotation status transitions in document version, and decouples mobile/desktop auto-refresh from session reloads", async () => {
+    const { addAnnotation, updateAnnotation } = await import("../server/store");
+    const { getDocumentVersionInfo } = await import("../server/service");
+
+    const ws = await mkdtemp(path.join(os.tmpdir(), "dde-ver-poll-"));
+    try {
+      const htmlPath = path.join(ws, "deck.html");
+      await writeFile(htmlPath, "<html><body><h1>Deck</h1></body></html>", "utf8");
+      const v0 = await getDocumentVersionInfo(ws, "deck.html");
+      const ann = await addAnnotation(ws, "deck.html", {
+        page: 1,
+        x: 0.2,
+        y: 0.2,
+        blockId: null,
+        quote: "Deck",
+        body: "Fix title",
+      });
+      const vOpen = await getDocumentVersionInfo(ws, "deck.html");
+      expect(vOpen.version).not.toBe(v0.version);
+
+      // open -> sent transition MUST bump version even though openAnnotations count stays 1!
+      await updateAnnotation(ws, "deck.html", ann.id, { status: "sent" }, Date.now() + 10);
+      const vSent = await getDocumentVersionInfo(ws, "deck.html");
+      expect(vSent.version).not.toBe(vOpen.version);
+
+      // sent -> resolved transition MUST bump version!
+      await updateAnnotation(ws, "deck.html", ann.id, { status: "resolved", resolution: "Done" }, Date.now() + 20);
+      const vResolved = await getDocumentVersionInfo(ws, "deck.html");
+      expect(vResolved.version).not.toBe(vSent.version);
+      expect(vResolved.openAnnotations).toBe(0);
+    } finally {
+      await rm(ws, { recursive: true, force: true });
+    }
+
+    const agentsSrc = await readFile(path.join(process.cwd(), "client/agents.ts"), "utf8");
+    expect(agentsSrc).toContain("filter: { workspaceId, excludeSubagents: true }");
+    expect(agentsSrc).not.toContain("limit: 150");
+
+    const nativeSrc = await readFile(path.join(process.cwd(), "client/native-editor.tsx"), "utf8");
+    expect(nativeSrc).toContain("getDocumentVersionRpc");
+    expect(nativeSrc).toContain("refreshCurrentDoc");
+    expect(nativeSrc).toContain("fastPollUntilRef");
+    expect(nativeSrc).toContain("refreshCurrentDoc({ forceReloadHtml: true })");
+
+    const webSrc = await readFile(path.join(process.cwd(), "client/web.ts"), "utf8");
+    expect(webSrc).toContain("reloadAll(true, { refreshAgentsToo: false })");
+    expect(webSrc).toContain("pendingLiveHtmlRestore");
+  });
+
+  it("25. sorts unresolved annotations first, bumps version on body edit, avoids IME overlap on mobile sheets, caches unsent drafts, and enables annotation editing", async () => {
+    const { sortAnnotationsForDisplay } = await import("../shared/types");
+    const { addAnnotation, updateAnnotation } = await import("../server/store");
+    const { getDocumentVersionInfo } = await import("../server/service");
+
+    // 1. Unresolved-first sorting: open -> sent -> resolved (resolved newest-first), without mutating input
+    const raw = [
+      { id: "a7", number: 7, status: "resolved" as const },
+      { id: "a8", number: 8, status: "resolved" as const },
+      { id: "a9", number: 9, status: "sent" as const },
+      { id: "a10", number: 10, status: "open" as const },
+      { id: "a11", number: 11, status: "open" as const },
+      { id: "a6", number: 6, status: "resolved" as const },
+    ];
+    const sorted = sortAnnotationsForDisplay(raw);
+    expect(sorted.map((a) => a.number)).toEqual([10, 11, 9, 8, 7, 6]);
+    expect(raw.map((a) => a.number)).toEqual([7, 8, 9, 10, 11, 6]);
+
+    // 2. Editing an annotation body updates updatedAt and bumps document version for cross-device sync
+    const ws = await mkdtemp(path.join(os.tmpdir(), "dde-edit-ann-"));
+    try {
+      const htmlPath = path.join(ws, "deck.html");
+      await writeFile(htmlPath, "<html><body><p>Slide</p></body></html>", "utf8");
+      const ann = await addAnnotation(ws, "deck.html", {
+        page: 1,
+        x: 0.2,
+        y: 0.3,
+        blockId: null,
+        quote: "Slide",
+        body: "Initial note",
+      });
+      const v1 = await getDocumentVersionInfo(ws, "deck.html");
+      const updated = await updateAnnotation(
+        ws,
+        "deck.html",
+        ann.id,
+        { body: "Edited note with extra details" },
+        ann.createdAt + 50,
+      );
+      expect(updated.body).toBe("Edited note with extra details");
+      expect(updated.updatedAt).toBe(ann.createdAt + 50);
+      const v2 = await getDocumentVersionInfo(ws, "deck.html");
+      expect(v2.version).not.toBe(v1.version);
+    } finally {
+      await rm(ws, { recursive: true, force: true });
+    }
+
+    // 3. Mobile uses keyboard-safe in-panel overlays (not <Modal>) for pin/edit sheets, caches unsent drafts, sorts unresolved first, and allows editing existing notes
+    const nativeSrc = await readFile(path.join(process.cwd(), "client/native-editor.tsx"), "utf8");
+    expect(nativeSrc).toContain("sortAnnotationsForDisplay(previewNotes)");
+    expect(nativeSrc).toContain("previewNotes.find(a => a.id === editingNoteId)");
+    expect(nativeSrc).toContain("a.paragraphLocation !== null");
+    expect(nativeSrc).toContain("mobilePinDraftCache");
+    expect(nativeSrc).toContain("mobileAnnEditDraftCache");
+    expect(nativeSrc).toContain("mobileComposeDraftCache");
+    expect(nativeSrc).toContain("openEditAnnotation");
+    expect(nativeSrc).toContain("handleSaveEditAnnotation");
+    expect(nativeSrc).toContain('bottom: Platform.OS === "android" ? keyboardInset : 0');
+    expect(nativeSrc).toContain('keyboardShouldPersistTaps="handled"');
+
+    // 4. Desktop also sorts unresolved first and caches popover drafts
+    const webSrc = await readFile(path.join(process.cwd(), "client/web.ts"), "utf8");
+    expect(webSrc).toContain("sortAnnotationsForDisplay(previewNotes())");
+    expect(webSrc).toContain("popoverDraftCache");
+  });
+
+  it("26. supports PPT slideshow playback with portrait/landscape rotation, swipe math, prefetching, speaker notes, and live box-select on mobile & desktop", async () => {
+    const {
+      clampSlidePage,
+      classifySlideshowSwipe,
+      classifySlideshowTapZone,
+      collectSlideSpeakerNotes,
+      computePrefetchSlidePages,
+      computeSlideFitRect,
+    } = await import("../shared/slideshow");
+
+    // 1. Page clamping & prefetch window
+    expect(clampSlidePage(0, 10)).toBe(1);
+    expect(clampSlidePage(15, 10)).toBe(10);
+    expect(clampSlidePage(4, 10)).toBe(4);
+    expect(computePrefetchSlidePages(1, 5)).toEqual([1, 2, 3]);
+    expect(computePrefetchSlidePages(3, 5)).toEqual([3, 4, 2, 5]);
+    expect(computePrefetchSlidePages(5, 5)).toEqual([5, 4]);
+
+    // 2. Aspect-fit layout for both portrait phone (390x844) and rotated landscape (844x390)
+    const portraitFit = computeSlideFitRect(390, 844, 1920, 1080);
+    expect(portraitFit.width).toBe(390);
+    expect(portraitFit.height).toBe(219);
+    expect(portraitFit.offsetX).toBe(0);
+    expect(portraitFit.offsetY).toBeGreaterThan(250);
+
+    const landscapeFit = computeSlideFitRect(844, 390, 1920, 1080);
+    expect(landscapeFit.height).toBe(390);
+    expect(landscapeFit.width).toBe(693);
+    expect(landscapeFit.offsetY).toBe(0);
+    expect(landscapeFit.offsetX).toBeGreaterThan(60);
+
+    // 3. Swipe classification in both normal portrait and 90°-rotated landscape
+    expect(classifySlideshowSwipe(-80, 10, false)).toBe("next");
+    expect(classifySlideshowSwipe(80, -10, false)).toBe("prev");
+    expect(classifySlideshowSwipe(10, -80, false)).toBeNull();
+    // In 90° clockwise software landscape, physical dy maps to visual dx
+    expect(classifySlideshowSwipe(10, -80, true)).toBe("next");
+    expect(classifySlideshowSwipe(-10, 80, true)).toBe("prev");
+    expect(classifySlideshowSwipe(-80, 10, true)).toBeNull();
+
+    // 4. Tap zones & speaker notes extraction
+    expect(classifySlideshowTapZone(0.1)).toBe("prev");
+    expect(classifySlideshowTapZone(0.5)).toBe("toggle-hud");
+    expect(classifySlideshowTapZone(0.9)).toBe("next");
+    expect(
+      collectSlideSpeakerNotes(
+        [
+          { kind: "heading", slideNumber: 2, text: "Title" },
+          { kind: "slide_note", slideNumber: 1, text: "Intro note" },
+          { kind: "slide_note", slideNumber: 2, text: "Key takeaway A" },
+          { kind: "slide_note", slideNumber: 2, text: "   " },
+          { kind: "slide_note", slideNumber: 2, text: "Key takeaway B" },
+        ],
+        2,
+      ),
+    ).toEqual(["Key takeaway A", "Key takeaway B"]);
+
+    // 5. Mobile & Desktop both wire up slideshow playback + portrait/landscape orientation switch
+    const nativeSrc = await readFile(path.join(process.cwd(), "client/native-editor.tsx"), "utf8");
+    expect(nativeSrc).toContain("isSlideshowActive");
+    expect(nativeSrc).toContain("classifySlideshowSwipe");
+    expect(nativeSrc).toContain("computeSlideFitRect");
+    expect(nativeSrc).toContain('t("slide.rotateLandscape")');
+    expect(nativeSrc).toContain('t("slide.rotatePortrait")');
+
+    const webSrc = await readFile(path.join(process.cwd(), "client/web.ts"), "utf8");
+    expect(webSrc).toContain("function renderSlideshowStage(");
+    expect(webSrc).toContain("slideshowRotated");
+    expect(webSrc).toContain('t("slide.playBtn")');
+  });
+
+  it("27. unifies modeless right-drag, Alt element pick, and one-shot box-select auto-exit across HTML, PPT, and Images on desktop", async () => {
+    const { buildLiveHtmlBridgeScript } = await import("../server/html");
+    const bridgeScript = buildLiveHtmlBridgeScript({ sourceTag: "dark-doc-editor-oo", enableTextSelection: false });
+    expect(bridgeScript).toContain("quick-region-selected");
+    expect(bridgeScript).toContain("e.button===2");
+    expect(bridgeScript).toContain("pickHoverEl");
+    expect(bridgeScript).toContain("suppressCtxUntil");
+    expect(bridgeScript).toContain("clearTempSel");
+
+    const webSrc = await readFile(path.join(process.cwd(), "client/web.ts"), "utf8");
+    expect(webSrc).toContain('data.type === "quick-region-selected"');
+    expect(webSrc).toContain("isRightDrag = isVisual && btn === 2");
+    expect(webSrc).toContain("suppressVisualCtxUntil");
+    expect(webSrc).toContain("suppressSlideCtxUntil");
+    expect(webSrc).toContain("findVisualBoxAt");
+    expect(webSrc).toContain("findSlideBoxAt");
+    expect(webSrc).toContain('k === "b"');
   });
 });

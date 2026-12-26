@@ -1,3 +1,5 @@
+import { extractPptxSlideElements } from "./pptx";
+import { buildVisuals } from "./selection-visuals";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -6,6 +8,7 @@ import {
   formatBlockKindLabel,
   matchTextToBlock,
 } from "../shared/block-locate";
+import { isWordParagraphPin } from "../shared/word-pins";
 import {
   buildAgentFeedbackPrompt,
   buildTargetedAskPrompt,
@@ -21,15 +24,96 @@ import {
   type NativeComment,
   type TrackedChange,
   type UserEditRecord,
+  getConvertTargetExt,
   isAiNativeComment,
-  isAnnotationOpen,
+  isEditableBlocksExt,
+  isEditableOoxmlExt,
+  isHtmlExt,
+  isImageExt,
+  isOfficeExt,
 } from "../shared/types";
 import type { LocalBridgeServer } from "./bridge";
 import { checkOnlyofficeHealth } from "./bridge";
-import { computeBlockDiffs, parseDocxBuffer, patchDocxBuffer, type BlockPatch } from "./ooxml";
-import { attachPageUrls, convertLegacyDocToDocx, renderDocumentPages } from "./renderer";
+import {
+  computeBlockDiffs,
+  inspectOoxmlBadges,
+  type OoxmlBadgeSummary,
+  parseOoxmlBuffer,
+  patchOoxmlBuffer,
+  type BlockPatch,
+} from "./ooxml";
+import { attachPageUrls, convertLegacyDocument, renderDocumentPages } from "./renderer";
 import * as store from "./store";
 import { makeFileVersion, resolveDocPath, scanWorkspaceDocs } from "./workspace";
+
+const MAX_BADGE_CACHE_ENTRIES = 2000;
+const MAX_LIST_INSPECT_BYTES = 24 * 1024 * 1024;
+const COLD_LIST_BADGE_BUDGET_MS = 450;
+
+interface CachedBadgeEntry {
+  version: string;
+  summary: OoxmlBadgeSummary;
+}
+
+const ooxmlBadgeCache = new Map<string, CachedBadgeEntry>();
+const inFlightListQueries = new Map<string, Promise<{ documents: DocSummary[]; version: string }>>();
+
+function recordOoxmlBadgeCache(absPath: string, version: string, summary: OoxmlBadgeSummary): void {
+  if (ooxmlBadgeCache.has(absPath)) {
+    ooxmlBadgeCache.delete(absPath);
+  } else if (ooxmlBadgeCache.size >= MAX_BADGE_CACHE_ENTRIES) {
+    const oldestKey = ooxmlBadgeCache.keys().next().value;
+    if (oldestKey) ooxmlBadgeCache.delete(oldestKey);
+  }
+  ooxmlBadgeCache.set(absPath, { version, summary });
+}
+
+export function clearOoxmlBadgeCache(): void {
+  ooxmlBadgeCache.clear();
+}
+
+async function getCachedOrInspectBadges(
+  absPath: string,
+  ext: DocSummary["ext"],
+  version: string,
+  size: number,
+  allowDiskRead: boolean,
+): Promise<OoxmlBadgeSummary | null> {
+  if (!isEditableOoxmlExt(ext)) return null;
+  const cached = ooxmlBadgeCache.get(absPath);
+  if (cached && cached.version === version) {
+    return cached.summary;
+  }
+  if (!allowDiskRead || size > MAX_LIST_INSPECT_BYTES) return null;
+  try {
+    const buf = await readFile(absPath);
+    const summary = await inspectOoxmlBadges(ext, buf);
+    recordOoxmlBadgeCache(absPath, version, summary);
+    return summary;
+  } catch {
+    return null;
+  }
+}
+
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  await Promise.all(
+    Array.from({ length: limit }, async () => {
+      while (cursor < items.length) {
+        const idx = cursor++;
+        results[idx] = await worker(items[idx]!, idx);
+      }
+    }),
+  );
+  return results;
+}
 
 function mergeNativeCommentResolutions(
   comments: readonly NativeComment[],
@@ -49,28 +133,61 @@ function mergeNativeCommentResolutions(
   });
 }
 
-export async function listWorkspaceDocSummaries(root: string): Promise<{ documents: DocSummary[]; version: string }> {
-  const scanned = await scanWorkspaceDocs(root);
-  const documents: DocSummary[] = await Promise.all(
-    scanned.map(async (doc) => {
-      const state = await store.readDocState(root, doc.relPath);
-      const openAnnotations = state.annotations.filter(isAnnotationOpen).length;
-      const pendingUserEdits = state.userEdits.filter((e) => !e.acknowledged).length;
+function countPendingAiBadgeComments(
+  summary: OoxmlBadgeSummary | null,
+  resolutions: Record<string, store.NativeCommentResolution>,
+  sent?: Record<string,string>,
+): { nativeComments: number; trackedChanges: number } {
+  if (!summary) return { nativeComments: 0, trackedChanges: 0 };
+  let nativeComments = 0;
+  for (const c of summary.nativeComments) {
+    const resolved = c.resolved || Boolean(resolutions[c.id]?.resolved);
+    if (!resolved && sent?.[c.id] !== c.text && isAiNativeComment(c.text)) nativeComments += 1;
+  }
+  return { nativeComments, trackedChanges: summary.trackedChangesCount };
+}
 
-      let nativeComments = 0;
-      let trackedChanges = 0;
-      if (doc.ext === "docx" && doc.size <= 32 * 1024 * 1024) {
-        try {
-          const buf = await readFile(doc.absPath);
-          const parsed = await parseDocxBuffer(buf);
-          const merged = mergeNativeCommentResolutions(parsed.nativeComments, state.nativeCommentResolutions);
-          // Only @ai-prefixed comments count as pending Agent items in document badges; normal comments are for client review.
-          nativeComments = merged.filter((c) => !c.resolved && isAiNativeComment(c.text)).length;
-          trackedChanges = parsed.trackedChanges.length;
-        } catch {
-          // Ignore malformed docx in listing
-        }
-      }
+export interface ListSummariesOptions {
+  /** Skip uncached disk ZIP reads (ideal for multi-workspace Home screen to stay < 60ms). */
+  fastMode?: boolean;
+  /** Time budget in ms for cold-cache ZIP badge inspection within a single workspace. */
+  badgeBudgetMs?: number;
+}
+
+export async function listWorkspaceDocSummaries(
+  root: string,
+  opts?: ListSummariesOptions,
+): Promise<{ documents: DocSummary[]; version: string }> {
+  const fastMode = Boolean(opts?.fastMode);
+  const dedupKey = `${root}|${fastMode ? "fast" : "full"}`;
+  const existing = inFlightListQueries.get(dedupKey);
+  if (existing) return existing;
+
+  const task = (async () => {
+    const scanned = await scanWorkspaceDocs(root, {
+      maxFiles: fastMode ? 240 : 360,
+      maxImages: fastMode ? 40 : 120,
+    });
+    const deadline = Date.now() + (opts?.badgeBudgetMs ?? COLD_LIST_BADGE_BUDGET_MS);
+
+    const documents: DocSummary[] = await mapWithConcurrency(scanned, fastMode ? 8 : 4, async (doc) => {
+      const state = await store.readDocState(root, doc.relPath);
+      const openAnnotations = state.annotations.filter(a => a.status === "open").length;
+      const pendingUserEdits = state.userEdits.filter((e) => !e.acknowledged && !e.sentToAgent).length;
+
+      const allowDiskRead = !fastMode && Date.now() < deadline;
+      const badgeSummary = await getCachedOrInspectBadges(
+        doc.absPath,
+        doc.ext,
+        doc.version,
+        doc.size,
+        allowDiskRead,
+      );
+      const { nativeComments, trackedChanges } = countPendingAiBadgeComments(
+        badgeSummary,
+        state.nativeCommentResolutions,
+        state.sentComments,
+      );
 
       return {
         relPath: doc.relPath,
@@ -85,13 +202,20 @@ export async function listWorkspaceDocSummaries(root: string): Promise<{ documen
         trackedChanges,
         pendingUserEdits,
       };
-    }),
-  );
+    });
 
-  const version = documents
-    .map((d) => `${d.relPath}:${d.version}:${d.openAnnotations}:${d.pendingUserEdits}:${d.nativeComments}`)
-    .join("|");
-  return { documents, version };
+    const version = documents
+      .map((d) => `${d.relPath}:${d.version}:${d.openAnnotations}:${d.pendingUserEdits}:${d.nativeComments}`)
+      .join("|");
+    return { documents, version };
+  })();
+
+  inFlightListQueries.set(dedupKey, task);
+  try {
+    return await task;
+  } finally {
+    inFlightListQueries.delete(dedupKey);
+  }
 }
 
 export async function loadDocumentDetail(input: {
@@ -110,14 +234,24 @@ export async function loadDocumentDetail(input: {
   const version = makeFileVersion(st.size, st.mtimeMs);
   const state = await store.readDocState(input.root, relPath);
 
+  let slideBoxes: DocumentDetail["slideBoxes"];
   let blocks: DocBlock[] = [];
   let nativeComments: NativeComment[] = [];
   let trackedChanges: TrackedChange[] = [];
 
-  if (ext === "docx") {
+  if (isEditableBlocksExt(ext)) {
     const buf = await readFile(absPath);
-    const parsed = await parseDocxBuffer(buf);
+    const parsed = await parseOoxmlBuffer(ext, buf);
+    if (ext === "pptx" && input.renderPages === false) {
+      slideBoxes = await extractPptxSlideElements(buf).then(map => Object.fromEntries(map)).catch(() => undefined);
+    }
     blocks = parsed.blocks;
+    if (isEditableOoxmlExt(ext)) {
+      recordOoxmlBadgeCache(absPath, version, {
+        nativeComments: parsed.nativeComments.map((c) => ({ id: c.id, text: c.text, resolved: c.resolved })),
+        trackedChangesCount: parsed.trackedChanges.length,
+      });
+    }
 
     // Record/sync baseline blocks whenever the disk file version changed externally
     // (e.g., Agent Python script, local Word/WPS, or sync), while keeping initialNativeCommentIds sticky.
@@ -132,12 +266,17 @@ export async function loadDocumentDetail(input: {
       state.nativeCommentResolutions,
       initialIds,
     );
+    nativeComments = nativeComments.map(c => ({ ...c, sentToAgent: state.sentComments?.[c.id] === c.text }));
     trackedChanges = parsed.trackedChanges;
+    // Keep review-only text out of the on-disk baseline and agent-facing blocks.
+    const review = parsed.reviewTextByBlock;
+    if (review) blocks = blocks.map(b => review.has(b.id) ? { ...b, reviewText: review.get(b.id) } : b);
   }
 
   let pages: DocumentDetail["pages"] = [];
   let renderError: string | null = null;
-  if (input.renderPages !== false) {
+  const shouldRenderPages = isImageExt(ext) || input.renderPages !== false;
+  if (shouldRenderPages) {
     try {
       await input.bridge.ensureStarted();
       const rendered = await renderDocumentPages(absPath, version, input.settings.renderDpi, blocks);
@@ -150,8 +289,22 @@ export async function loadDocumentDetail(input: {
   let onlyofficeEditorUrl: string | null = null;
   let onlyofficeEditorPath: string | null = null;
   let onlyofficeSessionKey: string | null = null;
+  let htmlPreviewUrl: string | null = null;
+  let htmlPreviewPath: string | null = null;
   let bridgeCandidateOrigins: string[] = [];
-  if (input.includeOnlyoffice !== false) {
+
+  if (isHtmlExt(ext)) {
+    await input.bridge.ensureStarted();
+    const htmlSess = input.bridge.createHtmlPreviewSession({
+      workspaceRoot: input.root,
+      relPath,
+      absPath,
+      version,
+    });
+    htmlPreviewUrl = htmlSess.previewUrl;
+    htmlPreviewPath = htmlSess.previewPath;
+    bridgeCandidateOrigins = input.bridge.getCandidateOrigins();
+  } else if (isOfficeExt(ext) && input.includeOnlyoffice !== false) {
     const health = await checkOnlyofficeHealth(input.settings.onlyofficeUrl);
     if (health.available) {
       await input.bridge.ensureStarted();
@@ -179,17 +332,20 @@ export async function loadDocumentDetail(input: {
     size: st.size,
     mtimeMs: st.mtimeMs,
     version,
-    canDirectEditBlocks: ext === "docx",
+    canDirectEditBlocks: isEditableBlocksExt(ext),
     blocks,
     annotations: state.annotations,
     nativeComments,
     trackedChanges,
     userEdits: state.userEdits,
     pages,
+    slideBoxes,
     renderError,
     onlyofficeEditorUrl,
     onlyofficeEditorPath,
     onlyofficeSessionKey,
+    htmlPreviewUrl,
+    htmlPreviewPath,
     bridgeCandidateOrigins,
     bridgeId: input.bridge.getBridgeId(),
   };
@@ -203,22 +359,25 @@ export async function getDocumentVersionInfo(
   const { absPath, relPath, ext } = await resolveDocPath(root, relPathInput);
   const st = await stat(absPath);
   const state = await store.readDocState(root, relPath);
+  const fileVer = makeFileVersion(st.size, st.mtimeMs);
   let nativeComments = 0;
-  if (ext === "docx" && st.size <= 32 * 1024 * 1024) {
-    try {
-      const parsed = await parseDocxBuffer(await readFile(absPath));
-      nativeComments = mergeNativeCommentResolutions(parsed.nativeComments, state.nativeCommentResolutions).filter(
-        (c) => !c.resolved,
+  if (isEditableOoxmlExt(ext) && st.size <= 32 * 1024 * 1024) {
+    const badgeSummary = await getCachedOrInspectBadges(absPath, ext, fileVer, st.size, true);
+    if (badgeSummary) {
+      nativeComments = badgeSummary.nativeComments.filter(
+        (c) => !(c.resolved || Boolean(state.nativeCommentResolutions[c.id]?.resolved)),
       ).length;
-    } catch {
-      // ignore
     }
   }
-  const openAnnotations = state.annotations.filter(isAnnotationOpen).length;
-  const pendingUserEdits = state.userEdits.filter((e) => !e.acknowledged).length;
-  const fileVer = makeFileVersion(st.size, st.mtimeMs);
+  const openAnnotations = state.annotations.filter(a => a.status === "open").length;
+  const sentAnnotations = state.annotations.filter((a) => a.status === "sent").length;
+  const annStamp = state.annotations.reduce(
+    (mx, a) => Math.max(mx, a.updatedAt ?? 0, a.resolvedAt ?? 0, a.sentAt ?? 0, a.createdAt ?? 0),
+    0,
+  );
+  const pendingUserEdits = state.userEdits.filter((e) => !e.acknowledged && !e.sentToAgent).length;
   const conflictStamp = state.lastStaleConflict?.at ?? 0;
-  const stateVer = `${state.annotations.length}:${openAnnotations}:${pendingUserEdits}:${nativeComments}:${conflictStamp}`;
+  const stateVer = `${state.annotations.length}:${openAnnotations}:${sentAnnotations}:${pendingUserEdits}:${nativeComments}:${conflictStamp}:${annStamp}`;
   const lastAgentPatch =
     state.lastAgentPatch && state.lastAgentPatch.version === fileVer ? state.lastAgentPatch : null;
   const lastOoSave = bridge?.getLastOnlyOfficeSave(absPath);
@@ -250,18 +409,21 @@ export async function editDocumentBlocks(input: {
   applied: Array<{ blockId: string; before: string; after: string }>;
 }> {
   const { absPath, relPath, ext } = await resolveDocPath(input.root, input.relPath);
-  if (ext !== "docx") {
-    throw new Error(`仅 .docx 支持无损段内直接编辑，当前格式为 .${ext}（可先点击“转换为 .docx”）。`);
+  if (!isEditableBlocksExt(ext)) {
+    const targetExt = getConvertTargetExt(ext);
+    throw new Error(
+      `Only .docx, .pptx, and .html/.htm support lossless direct block editing (got .${ext}${isOfficeExt(ext) ? `; convert to .${targetExt} first` : ""}).`,
+    );
   }
   const stBefore = await stat(absPath);
   const curFileVer = makeFileVersion(stBefore.size, stBefore.mtimeMs);
   if (input.expectedVersion && !input.expectedVersion.startsWith(curFileVer)) {
-    throw new Error("文档在磁盘上已被外部修改，请先刷新后再保存。");
+    throw new Error("Document was modified externally on disk. Please refresh before saving.");
   }
 
   const originalBytes = await readFile(absPath);
-  const parsedBefore = await parseDocxBuffer(originalBytes);
-  const { buffer: nextBytes, applied } = await patchDocxBuffer(originalBytes, input.patches);
+  const parsedBefore = await parseOoxmlBuffer(ext, originalBytes);
+  const { buffer: nextBytes, applied } = await patchOoxmlBuffer(ext, originalBytes, input.patches);
 
   if (applied.length === 0) {
     return { version: curFileVer, edits: [], appliedCount: 0, applied: [] };
@@ -273,7 +435,13 @@ export async function editDocumentBlocks(input: {
   await store.atomicWriteFile(absPath, nextBytes);
   const stAfter = await stat(absPath);
   const nextVersion = makeFileVersion(stAfter.size, stAfter.mtimeMs);
-  const parsedAfter = await parseDocxBuffer(nextBytes);
+  const parsedAfter = await parseOoxmlBuffer(ext, nextBytes);
+  if (isEditableOoxmlExt(ext)) {
+    recordOoxmlBadgeCache(absPath, nextVersion, {
+      nativeComments: parsedAfter.nativeComments.map((c) => ({ id: c.id, text: c.text, resolved: c.resolved })),
+      trackedChangesCount: parsedAfter.trackedChanges.length,
+    });
+  }
 
   if (input.source === "canvas") {
     const diffs = computeBlockDiffs(parsedBefore.blocks, parsedAfter.blocks, "canvas", Date.now());
@@ -312,13 +480,15 @@ export async function editDocumentBlocks(input: {
 
 export async function convertDocumentToDocx(root: string, relPathInput: string): Promise<string> {
   const { absPath, ext } = await resolveDocPath(root, relPathInput);
-  if (ext === "docx") return relPathInput;
-  const convertedAbs = await convertLegacyDocToDocx(absPath);
+  if (isEditableOoxmlExt(ext)) return relPathInput;
+  const convertedAbs = await convertLegacyDocument(absPath, getConvertTargetExt(ext));
   return path.relative(root, convertedAbs).split(path.sep).join("/");
 }
 
 export async function prepareAgentFeedback(input: {
   root: string;
+  expectedVersion?: string;
+  renderDpi?: number;
   relPath: string;
   annotationIds?: readonly string[];
   nativeCommentIds?: readonly string[];
@@ -327,7 +497,6 @@ export async function prepareAgentFeedback(input: {
   includeTrackedChanges?: boolean;
   includeUserEdits?: boolean;
   extraInstruction?: string;
-  markSent?: boolean;
   locale?: string;
 }) {
   const { absPath, relPath, ext } = await resolveDocPath(input.root, input.relPath);
@@ -335,8 +504,8 @@ export async function prepareAgentFeedback(input: {
 
   let nativeComments: NativeComment[] = [];
   let trackedChanges: TrackedChange[] = [];
-  if (ext === "docx") {
-    const parsed = await parseDocxBuffer(await readFile(absPath));
+  if (isEditableOoxmlExt(ext)) {
+    const parsed = await parseOoxmlBuffer(ext, await readFile(absPath));
     nativeComments = mergeNativeCommentResolutions(
       parsed.nativeComments,
       state.nativeCommentResolutions,
@@ -347,7 +516,7 @@ export async function prepareAgentFeedback(input: {
 
   const wantedAnnIds = input.annotationIds ? new Set(input.annotationIds) : null;
   const annotations = state.annotations.filter(
-    (a) => isAnnotationOpen(a) && (wantedAnnIds === null || wantedAnnIds.has(a.id)),
+    (a) => a.status === "open" && (wantedAnnIds === null || wantedAnnIds.has(a.id)),
   );
   const wantedNativeIds = input.nativeCommentIds ? new Set(input.nativeCommentIds) : null;
   const chosenNative =
@@ -365,6 +534,10 @@ export async function prepareAgentFeedback(input: {
         ? state.userEdits.filter((e) => !e.acknowledged)
         : [];
 
+  const targets = annotations.flatMap(a => (a.regions ?? []).map((area,i) => ({area,index:i+1,note:a.number})).filter(t => t.area.visual));
+  const visuals = input.expectedVersion
+    ? await buildVisuals(absPath, ext, input.expectedVersion, input.renderDpi ?? 150, targets)
+    : undefined;
   const prompt = buildAgentFeedbackPrompt({
     relPath,
     annotations,
@@ -375,17 +548,14 @@ export async function prepareAgentFeedback(input: {
     locale: input.locale,
   });
 
-  if (input.markSent) {
-    await store.markFeedbackSent(
-      input.root,
-      relPath,
-      annotations.map((a) => a.id),
-      chosenEdits.map((e) => e.id),
-    );
-  }
-
   return {
     prompt,
+    visuals,
+    delivery: {
+      notes: annotations.map(a => ({ id: a.id, revision: a.updatedAt ?? a.createdAt })),
+      edits: chosenEdits.map(e => ({ id: e.id, revision: e.at })),
+      comments: chosenNative.map(c => ({ id: c.id, text: c.text })),
+    },
     counts: {
       annotations: annotations.length,
       nativeComments: chosenNative.length,
@@ -397,6 +567,8 @@ export async function prepareAgentFeedback(input: {
 
 export async function prepareTargetedBlockDispatch(input: {
   root: string;
+  expectedVersion?: string;
+  renderDpi?: number;
   relPath: string;
   blockId: string | null;
   page?: number;
@@ -404,6 +576,16 @@ export async function prepareTargetedBlockDispatch(input: {
   y?: number;
   w?: number;
   h?: number;
+  htmlHash?: string;
+  htmlPageSig?: string;
+  coordSpace?: "viewport" | "stage" | "element" | "element_box";
+  anchorSelector?: string;
+  regions?: import("../shared/types").Region[];
+  anchorTargets?: string[];
+  anchorText?: string;
+  timingStep?: number;
+  scrollRatio?: number;
+  selectorHint?: string;
   selectedText?: string;
   paragraphText?: string;
   prevText?: string;
@@ -418,9 +600,17 @@ export async function prepareTargetedBlockDispatch(input: {
   const { absPath, relPath, ext } = await resolveDocPath(input.root, input.relPath);
   let blocks: DocBlock[] = [];
   let trackedBlockIds = new Set<string>();
-  if (ext === "docx") {
+  const visualRegions = (input.regions ?? []).filter(r => r.visual);
+  if (input.expectedVersion && visualRegions.some(r => r.version && r.version !== input.expectedVersion)) {
+    throw new Error("文件已更新，请重新框选 / Document changed. Select again.");
+  }
+  const visuals = input.expectedVersion && visualRegions.length
+    ? await buildVisuals(absPath, ext, input.expectedVersion, input.renderDpi ?? 150,
+      visualRegions.map((area,i) => ({area,index:i+1}))) : undefined;
+  // Region dispatch already carries the selected text and native anchors.
+  if (!visuals && isEditableBlocksExt(ext)) {
     try {
-      const parsed = await parseDocxBuffer(await readFile(absPath));
+      const parsed = await parseOoxmlBuffer(ext, await readFile(absPath));
       blocks = parsed.blocks;
       trackedBlockIds = new Set(
         parsed.trackedChanges.map((tc) => tc.blockId).filter((id): id is string => Boolean(id)),
@@ -434,7 +624,7 @@ export async function prepareTargetedBlockDispatch(input: {
   if (input.blockId && blocks.length > 0) {
     matchedBlock = blocks.find((b) => b.id === input.blockId) ?? null;
   }
-  if (!matchedBlock && blocks.length > 0 && (input.paragraphText || input.selectedText)) {
+  if (!matchedBlock && !input.regions?.length && !input.anchorSelector && blocks.length > 0 && (input.paragraphText || input.selectedText)) {
     const matched = matchTextToBlock(blocks, {
       selectedText: input.selectedText,
       paragraphText: input.paragraphText,
@@ -456,21 +646,39 @@ export async function prepareTargetedBlockDispatch(input: {
   let annotation = null;
   if (shouldRecord) {
     const quoteSource = (input.selectedText?.trim() || paragraphText).slice(0, 900);
-    annotation = await store.addAnnotation(input.root, relPath, {
+    // A manual retry after a transport error reuses the same pending mark.
+    const prior = (await store.readDocState(input.root, relPath)).annotations.find(a =>
+      a.status === "open" && a.targetAgentId === input.targetAgentId && a.body === input.instruction.trim()
+      && a.page === (input.page ?? 1) && a.blockId === resolvedBlockId && a.quote === quoteSource
+      && a.anchorSelector === input.anchorSelector && a.htmlHash === input.htmlHash
+      && a.x === (input.x ?? 0.5) && a.y === (input.y ?? 0.5) && a.w === input.w && a.h === input.h
+      && JSON.stringify(a.regions) === JSON.stringify(input.regions)
+      && JSON.stringify(a.anchorTargets) === JSON.stringify(input.anchorTargets));
+    annotation = prior ?? await store.addAnnotation(input.root, relPath, {
       page: input.page ?? 1,
       x: input.x ?? 0.5,
       y: input.y ?? 0.5,
       w: input.w,
       h: input.h,
+      htmlHash: input.htmlHash,
+      htmlPageSig: input.htmlPageSig,
+      coordSpace: input.coordSpace,
+      anchorSelector: input.anchorSelector,
+      regions: input.regions,
+      anchorTargets: input.anchorTargets,
+      anchorText: input.anchorText,
+      timingStep: input.timingStep,
+      scrollRatio: input.scrollRatio,
       blockId: resolvedBlockId,
       quote: quoteSource,
       body: input.instruction.trim(),
-      status: "sent",
+      status: "open",
       targetAgentId: input.targetAgentId,
       targetAgentTitle: input.targetAgentTitle,
     });
   }
 
+  const paragraphOnly = isWordParagraphPin(ext, { ...input, blockId: resolvedBlockId });
   const promptInput = {
     relPath,
     absPath,
@@ -478,7 +686,19 @@ export async function prepareTargetedBlockDispatch(input: {
     blockId: resolvedBlockId,
     blockKindLabel: matchedBlock ? formatBlockKindLabel(matchedBlock, input.locale ?? "zh-CN") : null,
     sectionHeading,
-    page: input.page ?? null,
+    page: paragraphOnly ? null : input.page ?? null,
+    x: paragraphOnly ? null : input.x ?? null,
+    y: paragraphOnly ? null : input.y ?? null,
+    w: input.w ?? null,
+    h: input.h ?? null,
+    selectorHint: input.selectorHint ?? null,
+    coordSpace: input.coordSpace,
+    anchorSelector: input.anchorSelector ?? null,
+    regions: input.regions,
+    anchorTargets: input.anchorTargets ?? null,
+    anchorText: input.anchorText ?? null,
+    htmlHash: input.htmlHash ?? null,
+    timingStep: input.timingStep ?? null,
     selectedText: input.selectedText ?? null,
     paragraphText,
     prevText: neighbors.prevText ?? input.prevText ?? null,
@@ -493,6 +713,7 @@ export async function prepareTargetedBlockDispatch(input: {
 
   return {
     prompt,
+    visuals,
     resolvedBlockId,
     annotation,
   };

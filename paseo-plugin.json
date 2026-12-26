@@ -1,12 +1,13 @@
 {
   "id": "dark-doc-editor",
   "name": "Dark Doc Editor",
-  "description": "Dual-mode Word and WPS document editor (ONLYOFFICE WYSIWYG + Canvas lossless review) with native AgentChat collaboration and agent editing tools.",
+  "description": "Review Word, WPS, PowerPoint, HTML and images in Paseo, then send selected text or regions to an agent for questions or edits.",
   "translations": {
     "zh-CN": {
       "name": "Dark Doc Editor 文档编辑器",
-      "description": "双模式 Word/WPS 文档编辑器（ONLYOFFICE 所见即所得 + 零 Docker 依赖的高保真分页批注与无损改字），原生融合 Paseo 会话与 Agent 协同改稿工具。",
+      "description": "在 Paseo 中审阅 Word、WPS、PPT、HTML 和图片，选中文字或框选多处内容，直接交给会话提问、标记或修改。",
       "media": [
+        "assets/slide-review.zh-CN.png",
         "assets/screenshot-desktop-workspace.jpg",
         "assets/screenshot-desktop-targeted-edit.jpg",
         "assets/screenshot-mobile-doc.jpg",
@@ -16,18 +17,19 @@
     },
     "zh-TW": {
       "name": "Dark Doc Editor 文件編輯器",
-      "description": "雙模式 Word/WPS 文件編輯器（ONLYOFFICE 所見即所得 + 免 Docker 高保真分頁註解與無損改字），原生整合 Paseo 對話與 Agent 協同修訂工具。"
+      "description": "在 Paseo 中審閱 Word、WPS、PowerPoint、HTML 和圖片，選取文字或框選多個區域，交給助理回答問題或修改。"
     },
     "ja": {
       "name": "Dark Doc Editor ドキュメント編集",
-      "description": "デュアルモード Word/WPS ドキュメントエディタ（ONLYOFFICE WYSIWYG + Docker 不要の Canvas ロスレス編集）とネイティブ AgentChat 連携。"
+      "description": "Paseo で Word、WPS、PowerPoint、HTML、画像を確認し、選択したテキストや複数の範囲をエージェントに送って質問や修正を依頼できます。"
     },
     "ko": {
       "name": "Dark Doc Editor 문서 편집기",
-      "description": "듀얼 모드 Word/WPS 문서 편집기(ONLYOFFICE WYSIWYG + Docker 없는 Canvas 무손실 편집) 및 네이티브 AgentChat 협업 도구."
+      "description": "Paseo에서 Word, WPS, PowerPoint, HTML 및 이미지를 검토하고 텍스트나 여러 영역을 선택해 에이전트에게 질문하거나 수정을 요청하세요."
     }
   },
   "media": [
+    "assets/slide-review.png",
     "assets/screenshot-en-desktop-editor.jpg",
     "assets/screenshot-en-mobile-doc.jpg",
     "assets/screenshot-en-mobile-notes.jpg"

@@ -2,6 +2,9 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import {
   annotationSchema,
+  deliverySchema,
+  regionsSchema,
+  visualBundleSchema,
   annotationStatusSchema,
   docSummarySchema,
   documentDetailSchema,
@@ -59,8 +62,19 @@ export const getPageImageRpc = defineRpc({
     page: z.number().int(),
     width: z.number(),
     height: z.number(),
-    mimeType: z.literal("image/png"),
+    mimeType: z.string().min(1),
     base64: z.string(),
+  }),
+});
+
+export const getHtmlSourceRpc = defineRpc({
+  name: "doc_editor.get_html_source",
+  input: docInput,
+  output: z.object({
+    html: z.string(),
+    version: z.string(),
+    resourceDomains: z.array(z.string()),
+    connectDomains: z.array(z.string()),
   }),
 });
 
@@ -108,6 +122,15 @@ export const addAnnotationRpc = defineRpc({
     y: z.number().min(0).max(1),
     w: z.number().min(0).max(1).optional(),
     h: z.number().min(0).max(1).optional(),
+    htmlHash: z.string().max(240).optional(),
+    htmlPageSig: z.string().max(260).optional(),
+    coordSpace: z.enum(["viewport", "stage", "element", "element_box"]).optional(),
+    anchorSelector: z.string().max(400).optional(),
+    regions: regionsSchema.optional(),
+    anchorTargets: z.array(z.string().max(400)).max(8).optional(),
+    anchorText: z.string().max(200).optional(),
+    timingStep: z.number().int().min(0).optional(),
+    scrollRatio: z.number().min(0).max(1).optional(),
     blockId: z.string().nullable(),
     quote: z.string().max(1000),
     body: z.string().trim().min(1).max(4000),
@@ -159,9 +182,27 @@ export const convertToDocxRpc = defineRpc({
   }),
 });
 
+export const captureReviewRpc = defineRpc({
+  name: "doc_editor.capture_review",
+  input: docInput.extend({expectedVersion: z.string().min(1)}),
+  output: z.object({snapshotId: z.string().nullable()}),
+});
+export const restoreReviewRpc = defineRpc({
+  name: "doc_editor.restore_review",
+  input: docInput.extend({expectedVersion: z.string().min(1), snapshotId: z.string().uuid()}),
+  output: z.object({}),
+});
+
+export const confirmDeliveryRpc = defineRpc({
+  name: "doc_editor.confirm_delivery",
+  input: docInput.extend({ delivery: deliverySchema }),
+  output: z.object({}),
+});
+
 export const prepareFeedbackRpc = defineRpc({
   name: "doc_editor.prepare_feedback",
   input: docInput.extend({
+    expectedVersion: z.string().optional(),
     annotationIds: z.array(z.string()).optional(),
     nativeCommentIds: z.array(z.string()).optional(),
     userEditIds: z.array(z.string()).optional(),
@@ -169,11 +210,13 @@ export const prepareFeedbackRpc = defineRpc({
     includeTrackedChanges: z.boolean().optional(),
     includeUserEdits: z.boolean().optional(),
     extraInstruction: z.string().max(4000).optional(),
-    markSent: z.boolean().optional(),
+
     locale: z.string().optional(),
   }),
   output: z.object({
     prompt: z.string(),
+    visuals: visualBundleSchema.optional(),
+    delivery: deliverySchema,
     counts: z.object({
       annotations: z.number().int(),
       nativeComments: z.number().int(),
@@ -186,16 +229,27 @@ export const prepareFeedbackRpc = defineRpc({
 export const dispatchBlockEditRpc = defineRpc({
   name: "doc_editor.dispatch_block_edit",
   input: docInput.extend({
+    expectedVersion: z.string().optional(),
     blockId: z.string().nullable(),
     page: z.number().int().min(1).optional(),
     x: z.number().min(0).max(1).optional(),
     y: z.number().min(0).max(1).optional(),
     w: z.number().min(0).max(1).optional(),
     h: z.number().min(0).max(1).optional(),
+    htmlHash: z.string().max(240).optional(),
+    htmlPageSig: z.string().max(260).optional(),
+    coordSpace: z.enum(["viewport", "stage", "element", "element_box"]).optional(),
+    anchorSelector: z.string().max(400).optional(),
+    regions: regionsSchema.optional(),
+    anchorTargets: z.array(z.string().max(400)).max(8).optional(),
+    anchorText: z.string().max(200).optional(),
+    timingStep: z.number().int().min(0).optional(),
+    scrollRatio: z.number().min(0).max(1).optional(),
     selectedText: z.string().max(4000).optional(),
     paragraphText: z.string().max(12000).optional(),
     prevText: z.string().max(1000).optional(),
     nextText: z.string().max(1000).optional(),
+    selectorHint: z.string().max(1000).optional(),
     instruction: z.string().trim().min(1).max(4000),
     targetAgentId: z.string().min(1).optional(),
     targetAgentTitle: z.string().max(200).optional(),
@@ -205,6 +259,7 @@ export const dispatchBlockEditRpc = defineRpc({
   }),
   output: z.object({
     prompt: z.string(),
+    visuals: visualBundleSchema.optional(),
     resolvedBlockId: z.string().nullable(),
     annotation: annotationSchema.nullable(),
   }),
@@ -296,4 +351,38 @@ export const syncFontsRpc = defineRpc({
     command: z.string(),
     message: z.string(),
   }),
+});
+
+export const docReadingPositionSchema = z.object({
+  page: z.number().int().min(1).optional(),
+  scrollRatio: z.number().min(0).max(1).optional(),
+  scrollTop: z.number().min(0).optional(),
+  zoom: z.number().min(0.5).max(5).optional(),
+  htmlHash: z.string().max(240).optional(),
+  blockId: z.string().max(120).optional(),
+  updatedAt: z.number(),
+});
+
+export const workspaceSessionStateSchema = z.object({
+  lastRelPath: z.string().nullable(),
+  lastAgentId: z.string().nullable().optional(),
+  docs: z.record(z.string(), docReadingPositionSchema),
+  updatedAt: z.number(),
+});
+
+export const getWorkspaceSessionRpc = defineRpc({
+  name: "doc_editor.get_workspace_session",
+  input: workspaceInput,
+  output: workspaceSessionStateSchema,
+});
+
+export const saveWorkspaceSessionRpc = defineRpc({
+  name: "doc_editor.save_workspace_session",
+  input: workspaceInput.extend({
+    lastRelPath: z.string().nullable().optional(),
+    lastAgentId: z.string().nullable().optional(),
+    docPath: z.string().optional(),
+    docPos: docReadingPositionSchema.omit({ updatedAt: true }).optional(),
+  }),
+  output: workspaceSessionStateSchema,
 });

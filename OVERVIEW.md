@@ -1,38 +1,25 @@
-Dark Doc Editor brings dual-mode Word and WPS document editing, review, and agent collaboration into Paseo.
+Dark Doc Editor opens Word and WPS documents, PowerPoint slides, HTML pages and images beside a Paseo conversation. Highlight text or select several areas, then ask a question, request a revision or save notes for later.
 
-## What it does
+## Working with a selection
 
-- Opens and edits Word and WPS documents (`.docx`, `.doc`, `.wps`, `.rtf`, `.odt`) beside your Paseo agents in a dark-friendly workspace shell on desktop, web, iOS, and Android.
-- Provides two complementary editing modes backed by one unified annotation, diff, and agent workflow:
-  - **ONLYOFFICE mode**: embeds a local ONLYOFFICE Document Server (Community Edition) for full Word and WPS layout fidelity, direct WYSIWYG editing, native comments, track changes, and in-place partial paragraph updates when agents revise text.
-  - **Canvas review and lossless edit mode**: renders paginated pages locally using LibreOffice and Poppler with no Docker required, supporting text selection, box highlights, numbered pin annotations, and lossless `.docx` paragraph and table-cell patching.
-- Integrates Paseo's native `AgentChat` panel beside the document (supporting text, images, and file attachments), with separate edit and ask workflows (`[DarkDocFastEdit]` / `[DarkDoc快改]` for single-paragraph edits and `[DarkDocAsk]` / `[DarkDoc提问]` for read-only Q&A).
-- Localized in five languages (`English`, `简体中文`, `繁體中文`, `日本語`, and `한국어`) across desktop, web, mobile, and the embedded ONLYOFFICE toolbar, automatically following Paseo's language setting with an optional per-host override.
-- Separates reviewer-facing native Word comments from AI-targeted comments (prefixing a native comment with `@ai` queues it for agent dispatch while leaving normal comments untouched) and keeps manual direct edits opt-in when dispatching feedback.
-- Exposes five built-in agent tools (`doc_editor_list`, `doc_editor_read_feedback`, `doc_editor_read_structure`, `doc_editor_patch_paragraphs`, and `doc_editor_resolve_notes`) so agents can inspect feedback, apply lossless `.docx` updates while preserving styles, borders, images, and OMML math equations, and mark items resolved.
+On desktop and web, right-drag around a visual detail. Hold Ctrl or ⌘ to add another region. For example, select a chart and its conclusion, then ask the agent to check the figures. In a compatible ONLYOFFICE presentation editor, you can also select an individual picture, shape or text. Review and Present show the rectangle while you draw.
 
-## How it works
+On a phone, hold still for one second and drag on an image, slide or non-interactive page area. Tap Add to keep the existing boxes and draw another. To avoid horizontal swipes, set one corner with a hold and tap the opposite corner. For slides, enter Select first for the two-corner gesture.
 
-- The server entry starts a local HTTP bridge on the daemon host (default preferred port `18791`, falling back to an ephemeral port if busy) protected by random per-session tokens.
-- Clients discover the fastest reachable bridge origin across localhost, Tailscale, and LAN candidates using a first-wins parallel probe with immediate abort of slow addresses and cached preferred-host head-start.
-- Before saving ONLYOFFICE callbacks, the bridge validates session versions to prevent delayed stale callbacks from overwriting newer disk edits, quarantining any unsaved comments into a conflict snapshot inside the workspace.
-- In Canvas mode, `.docx` files are parsed and patched directly at the OOXML level with `jszip`, keeping paragraph styles, run formatting, table borders, embedded images, and OMML math intact.
+Use Ask for a question or Revise for a file change. Confirm the recipient and preview before sending. Clear the selection to send pending notes as a batch. Saved notes are separate from native document comments. Unsent Word comments beginning with `@ai` are preselected for review.
 
 ## Setup
 
-- **Requirements**: Paseo `>=0.21.6` on the daemon host and client app. Supported daemon operating systems include Linux, macOS, and Windows.
-- **Canvas mode (optional, no Docker)**: requires LibreOffice (`soffice`) and Poppler (`pdftoppm`, `pdftotext`) installed on the daemon host `PATH`.
-- **ONLYOFFICE mode (optional, desktop/web)**: requires a reachable ONLYOFFICE Document Server configured in **Settings > Plugins > Dark Doc Editor** (default `http://127.0.0.1:8088`). Helper scripts in `scripts/` assist with launching ONLYOFFICE via Docker and syncing host or CJK fonts on Linux.
-- **Plugin settings** (stored per host in **Settings > Plugins > Dark Doc Editor**):
-  - Interface language (`auto`, `en`, `zh-CN`, `zh-TW`, `ja`, or `ko`)
-  - Preferred mode (`auto`, `onlyoffice`, or `canvas`)
-  - ONLYOFFICE Document Server URL and optional JWT secret
-  - ONLYOFFICE reviewer display name (defaults to `Reviewer`)
-  - Optional host address override for Docker container callbacks
-  - Dark paper rendering toggle, automatic pre-write backups (enabled by default), and Canvas render DPI (`96`–`220`, default `150`)
+The plugin requires Paseo 0.21.6 or later and npm on the daemon host. It provides a sidebar entry, file and agent panels, and the `/docedit` command. It supports desktop, web, iOS and Android. Host settings include language, preferred mode, reviewer name, preview resolution and backups.
 
-## Capabilities, data handling, and limits
+- Images open directly. Office page previews use LibreOffice and Poppler. For paginated HTML, Chrome or Chromium is preferred.
+- Desktop and web Office editing requires a reachable ONLYOFFICE Document Server. Configure its address, optional JWT secret and callback host in plugin settings. Optional Linux scripts can set up Docker and refresh fonts. Inspect the scripts before granting privileges.
+- Direct text changes support DOCX paragraphs and tables, PPTX shapes, tables and speaker notes, and HTML text blocks. Convert legacy Office files first. Slide playback uses rendered images. If the editor cannot report slide geometry, use Review.
 
-- **Contributions**: registers full-page document home and editor screens, a sidebar header item, an agent panel (`Doc Editor`), a file panel for `.docx`, `.doc`, `.wps`, `.rtf`, and `.odt` files, a `/docedit` slash command, Command Center entries, a composer pill, a plugin settings screen, and an `agent.open.before` hook that attaches the five document tools and fast-edit/Q&A system rules to interactive agents.
-- **Data read and where it is sent**: document contents, automatic backups, conflict snapshots, and sidecar review state are stored locally inside the active workspace (`.paseo-doc-editor/`). When you send selected text, pin annotations, native comments, edit diffs, or chat attachments to an agent—or when an agent reads or patches a document through `doc_editor_*` tools—that content is transmitted to the AI model provider configured for that Paseo agent. Local bridge traffic stays between the Paseo app, the daemon host, and your local ONLYOFFICE server when enabled.
-- **Permissions and limits**: runs as an unsandboxed trusted Paseo plugin on the daemon host. Lossless XML patching edits `.docx` files directly; legacy formats (`.doc`, `.wps`, `.rtf`, `.odt`) can be previewed in Canvas mode or edited through ONLYOFFICE. Mobile clients (iOS and Android) use the Canvas paginated view and native `AgentChat` rather than embedding ONLYOFFICE. Optional font-sync automation scripts in `scripts/` require explicit host administrator action and are never executed automatically without user consent.
+## Data and access
+
+The plugin runs with the daemon user's permissions. It reads and edits workspace files, saves review state and backups under `.paseo-doc-editor/`, caches rendered previews on the host and invokes local rendering tools. A host HTTP bridge listens on network interfaces and uses session URLs for documents. Restrict access to trusted networks. The configured ONLYOFFICE server receives documents opened there. Live HTML runs page scripts and can load external resources. Open trusted files only.
+
+Interactive agents receive document tools and instructions for edits and questions. Sending requests and using tools can share paths, quotes, notes, nearby content, selected images, attachments and tool results with the agent's model provider. Live captures are temporary. If unavailable, a request can carry location information alone. Image understanding and editing depend on the chosen agent.
+
+[User guide](https://github.com/fiyen/paseo-dark-doc-editor/blob/main/GUIDE.md)

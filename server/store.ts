@@ -22,6 +22,7 @@ export interface StaleConflictNotice {
 export interface DocSidecarState {
   relPath: string;
   nextNumber: number;
+  sentComments?: Record<string, string>;
   annotations: Annotation[];
   nativeCommentResolutions: Record<string, NativeCommentResolution>;
   initialNativeCommentIds?: string[];
@@ -73,6 +74,7 @@ export async function readDocState(root: string, relPath: string): Promise<DocSi
     return {
       relPath,
       nextNumber: typeof parsed.nextNumber === "number" && parsed.nextNumber >= 1 ? parsed.nextNumber : 1,
+      sentComments: parsed.sentComments ?? {},
       annotations: Array.isArray(parsed.annotations) ? parsed.annotations : [],
       nativeCommentResolutions: parsed.nativeCommentResolutions ?? {},
       ...(Array.isArray(parsed.initialNativeCommentIds)
@@ -148,6 +150,15 @@ export async function addAnnotation(
     y: number;
     w?: number;
     h?: number;
+    htmlHash?: string;
+    htmlPageSig?: string;
+    coordSpace?: "viewport" | "stage" | "element" | "element_box";
+    anchorSelector?: string;
+    regions?: import("../shared/types").Region[];
+    anchorTargets?: string[];
+    anchorText?: string;
+    timingStep?: number;
+    scrollRatio?: number;
     blockId: string | null;
     quote: string;
     body: string;
@@ -159,6 +170,9 @@ export async function addAnnotation(
 ): Promise<Annotation> {
   const state = await readDocState(root, relPath);
   const status: AnnotationStatus = input.status ?? "open";
+  const cleanTargets = Array.isArray(input.anchorTargets)
+    ? input.anchorTargets.map((s) => s.trim().slice(0, 400)).filter(Boolean).slice(0, 8)
+    : [];
   const annotation: Annotation = {
     id: randomUUID(),
     number: state.nextNumber,
@@ -168,6 +182,19 @@ export async function addAnnotation(
     y: input.y,
     ...(input.w !== undefined ? { w: input.w } : {}),
     ...(input.h !== undefined ? { h: input.h } : {}),
+    ...(input.htmlHash ? { htmlHash: input.htmlHash.startsWith("#") ? input.htmlHash : `#${input.htmlHash}` } : {}),
+    ...(input.htmlPageSig ? { htmlPageSig: input.htmlPageSig.slice(0, 260) } : {}),
+    ...(input.coordSpace ? { coordSpace: input.coordSpace } : {}),
+    ...(input.anchorSelector ? { anchorSelector: input.anchorSelector.slice(0, 400) } : {}),
+    ...(input.regions?.length ? { regions: input.regions } : {}),
+    ...(cleanTargets.length > 0 ? { anchorTargets: cleanTargets } : {}),
+    ...(input.anchorText ? { anchorText: input.anchorText.slice(0, 200) } : {}),
+    ...(typeof input.timingStep === "number" && Number.isFinite(input.timingStep) && input.timingStep >= 0
+      ? { timingStep: Math.round(input.timingStep) }
+      : {}),
+    ...(typeof input.scrollRatio === "number" && Number.isFinite(input.scrollRatio)
+      ? { scrollRatio: Math.max(0, Math.min(1, input.scrollRatio)) }
+      : {}),
     blockId: input.blockId,
     quote: input.quote,
     body: input.body.trim(),
@@ -192,7 +219,10 @@ export async function updateAnnotation(
   const state = await readDocState(root, relPath);
   const target = state.annotations.find((a) => a.id === id);
   if (!target) throw new Error(`Annotation not found: ${id}`);
-  if (patch.body !== undefined) target.body = patch.body.trim();
+  if (patch.body !== undefined) {
+    if (target.body !== patch.body.trim() && target.status === "sent" && !patch.status) target.status = "open";
+    target.body = patch.body.trim();
+  }
   if (patch.status !== undefined) {
     target.status = patch.status;
     if (patch.status === "resolved") target.resolvedAt = now;
@@ -203,6 +233,9 @@ export async function updateAnnotation(
     }
   }
   if (patch.resolution !== undefined) target.resolution = patch.resolution;
+  if (patch.body !== undefined || patch.status !== undefined || patch.resolution !== undefined) {
+    target.updatedAt = now;
+  }
   await writeDocState(root, relPath, state);
   return target;
 }
@@ -285,27 +318,26 @@ export async function setNativeCommentsResolved(
   return ids.length;
 }
 
-export async function markFeedbackSent(
+// Only mark the exact, still-pending revisions that were acknowledged by the host.
+export async function confirmDelivery(
   root: string,
   relPath: string,
-  annotationIds: readonly string[],
-  editIds: readonly string[],
+  delivery: import("../shared/types").Delivery,
   now: number = Date.now(),
 ): Promise<void> {
   const state = await readDocState(root, relPath);
-  const annSet = new Set(annotationIds);
-  const editSet = new Set(editIds);
-  for (const ann of state.annotations) {
-    if (annSet.has(ann.id) && ann.status === "open") {
-      ann.status = "sent";
-      ann.sentAt = now;
+  const notes = new Map(delivery.notes.map(n => [n.id, n.revision]));
+  const edits = new Map(delivery.edits.map(e => [e.id, e.revision]));
+  for (const a of state.annotations) {
+    if (a.status === "open" && notes.get(a.id) === (a.updatedAt ?? a.createdAt)) {
+      a.status = "sent";
+      a.sentAt = now;
     }
   }
-  for (const ed of state.userEdits) {
-    if (editSet.has(ed.id)) {
-      ed.sentToAgent = true;
-    }
+  for (const e of state.userEdits) {
+    if (edits.get(e.id) === e.at) e.sentToAgent = true;
   }
+  state.sentComments = { ...state.sentComments, ...Object.fromEntries(delivery.comments.map(c => [c.id, c.text])) };
   await writeDocState(root, relPath, state);
 }
 
@@ -386,4 +418,123 @@ export async function clearResolvedAnnotations(root: string, relPath: string): P
   const removed = before - state.annotations.length;
   await writeDocState(root, relPath, state);
   return removed;
+}
+
+export interface DocReadingPosition {
+  page?: number;
+  scrollRatio?: number;
+  scrollTop?: number;
+  zoom?: number;
+  htmlHash?: string;
+  blockId?: string;
+  updatedAt: number;
+}
+
+export interface WorkspaceSessionState {
+  lastRelPath: string | null;
+  lastAgentId?: string | null;
+  docs: Record<string, DocReadingPosition>;
+  updatedAt: number;
+}
+
+const MAX_SAVED_DOC_POSITIONS = 60;
+
+function workspaceSessionPath(root: string): string {
+  return path.join(root, STATE_DIR_NAME, "workspace-session.json");
+}
+
+function sanitizeDocPos(raw: unknown): DocReadingPosition | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const pos: DocReadingPosition = {
+    updatedAt: typeof r.updatedAt === "number" && Number.isFinite(r.updatedAt) ? r.updatedAt : Date.now(),
+  };
+  if (typeof r.page === "number" && Number.isFinite(r.page) && r.page >= 1) {
+    pos.page = Math.floor(r.page);
+  }
+  if (typeof r.scrollRatio === "number" && Number.isFinite(r.scrollRatio)) {
+    pos.scrollRatio = Math.max(0, Math.min(1, r.scrollRatio));
+  }
+  if (typeof r.scrollTop === "number" && Number.isFinite(r.scrollTop) && r.scrollTop >= 0) {
+    pos.scrollTop = Math.round(r.scrollTop);
+  }
+  if (typeof r.zoom === "number" && Number.isFinite(r.zoom) && r.zoom >= 0.5 && r.zoom <= 5) {
+    pos.zoom = Math.round(r.zoom * 100) / 100;
+  }
+  if (typeof r.htmlHash === "string" && r.htmlHash.length > 0 && r.htmlHash.length <= 240) {
+    pos.htmlHash = r.htmlHash.startsWith("#") ? r.htmlHash : `#${r.htmlHash}`;
+  }
+  if (typeof r.blockId === "string" && r.blockId.length > 0 && r.blockId.length <= 120) {
+    pos.blockId = r.blockId;
+  }
+  return pos;
+}
+
+export async function readWorkspaceSession(root: string): Promise<WorkspaceSessionState> {
+  const file = workspaceSessionPath(root);
+  try {
+    const raw = await readFile(file, "utf8");
+    const parsed = JSON.parse(raw) as Partial<WorkspaceSessionState>;
+    const docs: Record<string, DocReadingPosition> = {};
+    if (parsed.docs && typeof parsed.docs === "object") {
+      for (const [k, v] of Object.entries(parsed.docs)) {
+        if (typeof k !== "string" || !k) continue;
+        const clean = sanitizeDocPos(v);
+        if (clean) docs[k] = clean;
+      }
+    }
+    return {
+      lastRelPath: typeof parsed.lastRelPath === "string" && parsed.lastRelPath ? parsed.lastRelPath : null,
+      lastAgentId: typeof parsed.lastAgentId === "string" && parsed.lastAgentId ? parsed.lastAgentId : null,
+      docs,
+      updatedAt: typeof parsed.updatedAt === "number" && Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : 0,
+    };
+  } catch {
+    return { lastRelPath: null, lastAgentId: null, docs: {}, updatedAt: 0 };
+  }
+}
+
+export async function saveWorkspaceSession(
+  root: string,
+  patch: {
+    lastRelPath?: string | null;
+    lastAgentId?: string | null;
+    docPath?: string;
+    docPos?: Partial<Omit<DocReadingPosition, "updatedAt">>;
+  },
+  now: number = Date.now(),
+): Promise<WorkspaceSessionState> {
+  const state = await readWorkspaceSession(root);
+  if (patch.lastRelPath !== undefined) {
+    state.lastRelPath = patch.lastRelPath && patch.lastRelPath.trim() ? patch.lastRelPath.trim() : null;
+  }
+  if (patch.lastAgentId !== undefined) {
+    state.lastAgentId = patch.lastAgentId && patch.lastAgentId.trim() ? patch.lastAgentId.trim() : null;
+  }
+  if (patch.docPath && patch.docPath.trim() && patch.docPos) {
+    const key = patch.docPath.trim();
+    const prev = state.docs[key] ?? { updatedAt: now };
+    const merged = sanitizeDocPos({
+      ...prev,
+      ...patch.docPos,
+      updatedAt: now,
+    });
+    if (merged) state.docs[key] = merged;
+    const entries = Object.entries(state.docs);
+    if (entries.length > MAX_SAVED_DOC_POSITIONS) {
+      entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+      const nextDocs: Record<string, DocReadingPosition> = {};
+      for (const [k, v] of entries.slice(0, MAX_SAVED_DOC_POSITIONS)) {
+        nextDocs[k] = v;
+      }
+      state.docs = nextDocs;
+    }
+  }
+  state.updatedAt = now;
+  await ensureStateDir(root);
+  const file = workspaceSessionPath(root);
+  const tmp = `${file}.${process.pid}.${now}.tmp`;
+  await writeFile(tmp, JSON.stringify(state, null, 2), "utf8");
+  await rename(tmp, file);
+  return state;
 }

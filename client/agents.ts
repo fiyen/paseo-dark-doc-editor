@@ -21,37 +21,61 @@ export async function listWorkspaceAgents(
   currentAgentId?: string | null,
   locale: UiLocale | string = "en",
 ): Promise<AgentOption[]> {
-  const { entries } = await paseo.agents.list({
-    sort: [{ key: "updated_at", direction: "desc" }],
-    page: { limit: 150 },
-  });
-
-  const all: AgentOption[] = entries
-    .map((e) => e.agent)
-    .filter((a) => Boolean(a.workspaceId) && !a.archivedAt && !a.internal)
-    .map((a) => {
-      const shortId = a.id.slice(0, 8);
-      const updated = Date.parse(a.updatedAt);
-      return {
-        id: a.id,
-        shortId,
-        title: a.title?.trim() || tr(locale, "common.unnamedSession", { shortId }),
-        workspaceId: a.workspaceId!,
-        status: a.status,
-        updatedAt: Number.isFinite(updated) ? updated : 0,
-        isCurrentWorkspace: a.workspaceId === workspaceId,
-        isCurrentAgent: Boolean(currentAgentId && a.id === currentAgentId),
-      };
+  type Entry = Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"][number];
+  let entries: Entry[] = [];
+  // Fetch ONLY current-workspace primary sessions (exclude subagents) so refresh never pulls hundreds of global sessions.
+  try {
+    const res = await paseo.agents.list({
+      filter: { workspaceId, excludeSubagents: true },
+      sort: [{ key: "updated_at", direction: "desc" }],
+      page: { limit: 40 },
     });
+    entries = res.entries;
+  } catch {
+    // Graceful fallback for older hosts without filter support
+    const res = await paseo.agents.list({
+      sort: [{ key: "updated_at", direction: "desc" }],
+      page: { limit: 40 },
+    });
+    entries = res.entries;
+  }
 
-  // Current workspace agents first (current agent at top), then recent agents from other workspaces
-  all.sort((a, b) => {
+  const mapEntries = (raw: Entry[]): AgentOption[] =>
+    raw
+      .map((e) => e.agent)
+      .filter(
+        (a) =>
+          Boolean(a.workspaceId) &&
+          !a.archivedAt &&
+          !a.internal &&
+          !a.background &&
+          !a.labels?.parent_agent_id &&
+          !a.labels?.parentAgentId,
+      )
+      .map((a) => {
+        const shortId = a.id.slice(0, 8);
+        const updated = Date.parse(a.updatedAt);
+        return {
+          id: a.id,
+          shortId,
+          title: a.title?.trim() || tr(locale, "common.unnamedSession", { shortId }),
+          workspaceId: a.workspaceId!,
+          status: a.status,
+          updatedAt: Number.isFinite(updated) ? updated : 0,
+          isCurrentWorkspace: a.workspaceId === workspaceId,
+          isCurrentAgent: Boolean(currentAgentId && a.id === currentAgentId),
+        };
+      });
+
+  const scoped = mapEntries(entries).filter((a) => a.isCurrentWorkspace);
+
+  scoped.sort((a, b) => {
     if (a.isCurrentAgent !== b.isCurrentAgent) return a.isCurrentAgent ? -1 : 1;
     if (a.isCurrentWorkspace !== b.isCurrentWorkspace) return a.isCurrentWorkspace ? -1 : 1;
     return b.updatedAt - a.updatedAt;
   });
 
-  return all;
+  return scoped;
 }
 
 export async function sendMessageToAgent(
@@ -61,20 +85,10 @@ export async function sendMessageToAgent(
   media?: ChatMediaPayload,
 ): Promise<void> {
   const ref = paseo.agents.ref(agentId);
-  const mediaOpts: Record<string, unknown> = {};
-  if (media?.images && media.images.length > 0) {
-    mediaOpts.images = media.images;
-  }
-  if (media?.attachments && media.attachments.length > 0) {
-    mediaOpts.attachments = media.attachments;
-  }
-  try {
-    await ref.send(text, { activeTurnBehavior: "queue", ...mediaOpts } as never);
-  } catch {
-    if (Object.keys(mediaOpts).length > 0) {
-      await ref.send(text, mediaOpts as never);
-    } else {
-      await ref.send(text);
-    }
-  }
+  // A timeout can occur after acceptance. Never retry by interrupting an active turn.
+  await ref.send(text, {
+    activeTurnBehavior: "queue",
+    ...(media?.images?.length ? { images: media.images } : {}),
+    ...(media?.attachments?.length ? { attachments: media.attachments } : {}),
+  });
 }

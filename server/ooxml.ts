@@ -1,11 +1,19 @@
 import { randomUUID } from "node:crypto";
 import JSZip from "jszip";
-import type { DocBlock, NativeComment, TrackedChange, UserEditRecord } from "../shared/types";
+import { type DocBlock, type DocExt, type NativeComment, type TrackedChange, type UserEditRecord, isHtmlExt } from "../shared/types";
+import { parseHtmlBuffer, patchHtmlBuffer } from "./html";
+import { inspectPptxBadges, parsePptxBuffer, patchPptxBuffer } from "./pptx";
 
 export interface ParsedDocx {
+  reviewTextByBlock?: Map<string, string>;
   blocks: DocBlock[];
   nativeComments: NativeComment[];
   trackedChanges: TrackedChange[];
+}
+
+export interface OoxmlBadgeSummary {
+  nativeComments: Array<{ id: string; text: string; resolved: boolean }>;
+  trackedChangesCount: number;
 }
 
 interface ParagraphSpan {
@@ -52,7 +60,7 @@ export function encodeXml(text: string): string {
     .replace(/'/g, "&apos;");
 }
 
-function getAttr(tag: string, name: string): string {
+export function getAttr(tag: string, name: string): string {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const re = new RegExp(`\\b${escaped}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`);
   const m = re.exec(tag);
@@ -60,7 +68,7 @@ function getAttr(tag: string, name: string): string {
 }
 
 /** Find balanced direct children with a given tag name inside an XML slice. */
-function findTopLevelElements(
+export function findTopLevelElements(
   xml: string,
   baseStart: number,
   baseEnd: number,
@@ -166,7 +174,7 @@ function findTopLevelElements(
   return results;
 }
 
-function innerBounds(xml: string, start: number, end: number): [number, number] {
+export function innerBounds(xml: string, start: number, end: number): [number, number] {
   const openGt = xml.indexOf(">", start);
   const closeLt = xml.lastIndexOf("<", end - 1);
   if (openGt < 0 || closeLt <= openGt) return [end, end];
@@ -401,9 +409,18 @@ export async function parseDocxBuffer(buffer: Buffer): Promise<ParsedDocx> {
   const spans = collectParagraphSpans(documentXml);
   const blocks: DocBlock[] = [];
   const trackedChanges: TrackedChange[] = [];
+  const reviewTextByBlock = new Map<string, string>();
 
   for (const span of spans) {
     const text = extractParagraphText(span.xml);
+    // In markup view ONLYOFFICE exposes deleted and inserted runs in XML order.
+    // The separate tracked-change list is grouped by kind, so cannot reconstruct that order.
+    if (/<w:delText\b/.test(span.xml)) {
+      const review = extractParagraphText(span.xml
+        .replace(/<\/?w:del\b[^>]*>/g, "")
+        .replace(/<(\/?)w:delText\b/g, "<$1w:t"));
+      if (review !== text) reviewTextByBlock.set(span.id, review);
+    }
     const hasMath = /<m:oMath\b|<m:oMathPara\b/.test(span.xml);
     const hasImage = /<w:drawing\b|<w:pict\b|<v:imagedata\b/.test(span.xml);
     const { styleName } = detectParagraphKind(span.xml);
@@ -428,7 +445,7 @@ export async function parseDocxBuffer(buffer: Buffer): Promise<ParsedDocx> {
   const anchors = extractCommentAnchors(documentXml, spans);
   const nativeComments = parseCommentsXml(commentsXml, commentsExtXml, anchors);
 
-  return { blocks, nativeComments, trackedChanges };
+  return { blocks, nativeComments, trackedChanges, ...(reviewTextByBlock.size ? { reviewTextByBlock } : {}) };
 }
 
 function buildTextRunsXml(newText: string, rPrXml: string): string {
@@ -558,6 +575,61 @@ export async function patchDocxBuffer(
   zip.file("word/document.xml", updatedXml);
   const out = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
   return { buffer: out, applied };
+}
+
+/**
+ * Fast lightweight OOXML badge inspection for directory listing & version polls:
+ * extracts comment summaries and tracked-change counts without building full paragraph/slide trees.
+ */
+export async function inspectOoxmlBadges(ext: DocExt, buffer: Buffer): Promise<OoxmlBadgeSummary> {
+  if (ext === "pptx") {
+    return inspectPptxBadges(buffer);
+  }
+  const zip = await JSZip.loadAsync(buffer);
+  const commentsFile = zip.file("word/comments.xml");
+  let nativeComments: Array<{ id: string; text: string; resolved: boolean }> = [];
+  if (commentsFile) {
+    const commentsXml = await commentsFile.async("string");
+    const commentsExtXml = (await zip.file("word/commentsExtended.xml")?.async("string")) ?? null;
+    nativeComments = parseCommentsXml(commentsXml, commentsExtXml, new Map()).map((c) => ({
+      id: c.id,
+      text: c.text,
+      resolved: c.resolved,
+    }));
+  }
+
+  let trackedChangesCount = 0;
+  const docFile = zip.file("word/document.xml");
+  if (docFile) {
+    const documentXml = await docFile.async("string");
+    const tcRe = /<w:(?:ins|del)\b[^>]*>([\s\S]*?)<\/w:(?:ins|del)>/g;
+    let m: RegExpExecArray | null;
+    while ((m = tcRe.exec(documentXml)) !== null) {
+      if (/<w:(?:t|delText)\b/.test(m[1] ?? "")) {
+        trackedChangesCount += 1;
+      }
+    }
+  }
+
+  return { nativeComments, trackedChangesCount };
+}
+
+/** Unified editable document parser supporting .docx, .pptx, and .html/.htm losslessly. */
+export async function parseOoxmlBuffer(ext: DocExt, buffer: Buffer): Promise<ParsedDocx> {
+  if (ext === "pptx") return parsePptxBuffer(buffer);
+  if (isHtmlExt(ext)) return parseHtmlBuffer(buffer);
+  return parseDocxBuffer(buffer);
+}
+
+/** Unified lossless patcher supporting .docx, .pptx, and .html/.htm. */
+export async function patchOoxmlBuffer(
+  ext: DocExt,
+  buffer: Buffer,
+  patches: readonly BlockPatch[],
+): Promise<{ buffer: Buffer; applied: Array<{ blockId: string; before: string; after: string }> }> {
+  if (ext === "pptx") return patchPptxBuffer(buffer, patches);
+  if (isHtmlExt(ext)) return patchHtmlBuffer(buffer, patches);
+  return patchDocxBuffer(buffer, patches);
 }
 
 /**

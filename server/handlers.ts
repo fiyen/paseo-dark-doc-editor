@@ -1,3 +1,5 @@
+import { setVisualRoot } from "./selection-visuals";
+import { captureReview, restoreReview } from "./review-snapshot";
 import { randomBytes } from "node:crypto";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -15,17 +17,29 @@ import {
   getDocumentVersionRpc,
   getEngineStatusRpc,
   getFontSyncStatusRpc,
+  getHtmlSourceRpc,
   getPageImageRpc,
+  getWorkspaceSessionRpc,
   listDocumentsRpc,
   listHomeRpc,
   prepareFeedbackRpc,
+  confirmDeliveryRpc,
+  captureReviewRpc,
+  restoreReviewRpc,
+  saveWorkspaceSessionRpc,
   setNativeCommentsResolvedRpc,
   syncFontsRpc,
   updateAnnotationRpc,
   uploadChatAttachmentRpc,
   uploadFontFileRpc,
 } from "../shared/rpc";
-import { sanitizeUploadFileName } from "../shared/types";
+import {
+  getImageMimeType,
+  isEditableBlocksExt,
+  isHtmlExt,
+  isImageExt,
+  sanitizeUploadFileName,
+} from "../shared/types";
 import type { EditorSettings } from "../shared/settings";
 import {
   checkOnlyofficeHealth,
@@ -33,7 +47,9 @@ import {
   type LocalBridgeServer,
 } from "./bridge";
 import { inspectFontSyncStatus, runFontSync, saveUploadedFontFile } from "./fonts";
-import { parseDocxBuffer } from "./ooxml";
+import { prepareLiveHtmlForFrame } from "./html";
+import { readImageDimensions } from "./image-meta";
+import { parseOoxmlBuffer } from "./ooxml";
 import { detectLibreOffice, renderDocumentPages } from "./renderer";
 import {
   convertDocumentToDocx,
@@ -41,6 +57,7 @@ import {
   getDocumentVersionInfo,
   listWorkspaceDocSummaries,
   loadDocumentDetail,
+  mapWithConcurrency,
   prepareAgentFeedback,
   prepareTargetedBlockDispatch,
 } from "./service";
@@ -53,6 +70,7 @@ export function registerHandlers(
   getSettings: () => Promise<EditorSettings>,
   pluginRootDir: string,
 ): void {
+  setVisualRoot(pluginRootDir);
   server.handle(getEngineStatusRpc, async () => {
     const settings = await getSettings();
     await bridge.ensureStarted();
@@ -91,27 +109,46 @@ export function registerHandlers(
 
   server.handle(listHomeRpc, async (_input, { paseo }) => {
     const workspaces = await listWorkspaces(paseo);
-    const items = await Promise.all(
-      workspaces.map(async (ws) => {
-        const { documents } = await listWorkspaceDocSummaries(ws.directory).catch(() => ({ documents: [] }));
-        return {
-          workspaceId: ws.id,
-          project: ws.project,
-          workspace: ws.name,
-          directory: ws.directory,
-          documents,
-        };
-      }),
-    );
+    const items = await mapWithConcurrency(workspaces, 6, async (ws) => {
+      // Use fastMode on multi-workspace Home scan so hundreds of MB of cold DOCX/PPTX files never stall RPCs.
+      const { documents } = await listWorkspaceDocSummaries(ws.directory, { fastMode: true }).catch(() => ({
+        documents: [],
+      }));
+      return {
+        workspaceId: ws.id,
+        project: ws.project,
+        workspace: ws.name,
+        directory: ws.directory,
+        documents,
+      };
+    });
+    items.sort((a, b) => {
+      const aLatest = a.documents[0]?.mtimeMs ?? 0;
+      const bLatest = b.documents[0]?.mtimeMs ?? 0;
+      return bLatest - aLatest;
+    });
     return { workspaces: items };
   });
 
   server.handle(getPageImageRpc, async ({ workspaceId, relPath, page }, { paseo }) => {
     const [root, settings] = await Promise.all([workspaceRoot(paseo, workspaceId), getSettings()]);
     const { absPath, ext } = await resolveDocPath(root, relPath);
+    if (isImageExt(ext)) {
+      if (page !== 1) {
+        throw new Error(`Page ${page} not found (total 1)`);
+      }
+      const [dims, bytes] = await Promise.all([readImageDimensions(absPath, ext), readFile(absPath)]);
+      return {
+        page: 1,
+        width: dims.width,
+        height: dims.height,
+        mimeType: getImageMimeType(ext),
+        base64: bytes.toString("base64"),
+      };
+    }
     const st = await stat(absPath);
     const version = makeFileVersion(st.size, st.mtimeMs);
-    const blocks = ext === "docx" ? (await parseDocxBuffer(await readFile(absPath))).blocks : [];
+    const blocks = async () => isEditableBlocksExt(ext) ? (await parseOoxmlBuffer(ext, await readFile(absPath))).blocks : [];
     const rendered = await renderDocumentPages(absPath, version, settings.renderDpi, blocks);
     const target = rendered.pages.find((p) => p.page === page);
     if (!target) {
@@ -122,9 +159,39 @@ export function registerHandlers(
       page: target.page,
       width: target.width,
       height: target.height,
-      mimeType: "image/png" as const,
+      mimeType: "image/png",
       base64: bytes.toString("base64"),
     };
+  });
+
+  server.handle(getHtmlSourceRpc, async ({ workspaceId, relPath }, { paseo }) => {
+    const root = await workspaceRoot(paseo, workspaceId);
+    const { absPath, ext } = await resolveDocPath(root, relPath);
+    if (!isHtmlExt(ext)) {
+      throw new Error(`Not an HTML document: ${relPath}`);
+    }
+    const [st, bundled] = await Promise.all([stat(absPath), prepareLiveHtmlForFrame(absPath, root)]);
+    return {
+      html: bundled.html,
+      version: makeFileVersion(st.size, st.mtimeMs),
+      resourceDomains: bundled.resourceDomains,
+      connectDomains: bundled.connectDomains,
+    };
+  });
+
+  server.handle(getWorkspaceSessionRpc, async ({ workspaceId }, { paseo }) => {
+    const root = await workspaceRoot(paseo, workspaceId);
+    return store.readWorkspaceSession(root);
+  });
+
+  server.handle(saveWorkspaceSessionRpc, async ({ workspaceId, lastRelPath, lastAgentId, docPath, docPos }, { paseo }) => {
+    const root = await workspaceRoot(paseo, workspaceId);
+    return store.saveWorkspaceSession(root, {
+      ...(lastRelPath !== undefined ? { lastRelPath } : {}),
+      ...(lastAgentId !== undefined ? { lastAgentId } : {}),
+      ...(docPath ? { docPath } : {}),
+      ...(docPos ? { docPos } : {}),
+    });
   });
 
   server.handle(getDocumentRpc, async (input, { paseo }) => {
@@ -156,6 +223,15 @@ export function registerHandlers(
       y: input.y,
       w: input.w,
       h: input.h,
+      htmlHash: input.htmlHash,
+      htmlPageSig: input.htmlPageSig,
+      coordSpace: input.coordSpace,
+      anchorSelector: input.anchorSelector,
+      regions: input.regions,
+      anchorTargets: input.anchorTargets,
+      anchorText: input.anchorText,
+      timingStep: input.timingStep,
+      scrollRatio: input.scrollRatio,
       blockId: input.blockId,
       quote: input.quote,
       body: input.body,
@@ -203,10 +279,24 @@ export function registerHandlers(
     return { newRelPath };
   });
 
+  server.handle(captureReviewRpc, async (input, {paseo}) =>
+    captureReview(await workspaceRoot(paseo, input.workspaceId), input.relPath, input.expectedVersion));
+  server.handle(restoreReviewRpc, async (input, {paseo}) =>
+    restoreReview(await workspaceRoot(paseo, input.workspaceId), input.relPath, input.expectedVersion, input.snapshotId));
+
+  server.handle(confirmDeliveryRpc, async ({ workspaceId, relPath, delivery }, { paseo }) => {
+    const root = await workspaceRoot(paseo, workspaceId);
+    const doc = await resolveDocPath(root, relPath);
+    await store.confirmDelivery(root, doc.relPath, delivery);
+    return {};
+  });
+
   server.handle(prepareFeedbackRpc, async (input, { paseo }) => {
     const root = await workspaceRoot(paseo, input.workspaceId);
     return prepareAgentFeedback({
       root,
+      expectedVersion: input.expectedVersion,
+      renderDpi: input.expectedVersion ? (await getSettings()).renderDpi : undefined,
       relPath: input.relPath,
       annotationIds: input.annotationIds,
       nativeCommentIds: input.nativeCommentIds,
@@ -215,7 +305,7 @@ export function registerHandlers(
       includeTrackedChanges: input.includeTrackedChanges,
       includeUserEdits: input.includeUserEdits,
       extraInstruction: input.extraInstruction,
-      markSent: input.markSent,
+
       locale: input.locale,
     });
   });
@@ -224,6 +314,8 @@ export function registerHandlers(
     const root = await workspaceRoot(paseo, input.workspaceId);
     return prepareTargetedBlockDispatch({
       root,
+      expectedVersion: input.expectedVersion,
+      renderDpi: input.expectedVersion ? (await getSettings()).renderDpi : undefined,
       relPath: input.relPath,
       blockId: input.blockId,
       page: input.page,
@@ -231,6 +323,16 @@ export function registerHandlers(
       y: input.y,
       w: input.w,
       h: input.h,
+      htmlHash: input.htmlHash,
+      htmlPageSig: input.htmlPageSig,
+      coordSpace: input.coordSpace,
+      anchorSelector: input.anchorSelector,
+      regions: input.regions,
+      anchorTargets: input.anchorTargets,
+      anchorText: input.anchorText,
+      timingStep: input.timingStep,
+      scrollRatio: input.scrollRatio,
+      selectorHint: input.selectorHint,
       selectedText: input.selectedText,
       paragraphText: input.paragraphText,
       prevText: input.prevText,

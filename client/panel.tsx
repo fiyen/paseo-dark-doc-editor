@@ -25,8 +25,13 @@ import {
   getEngineStatusRpc,
   getFontSyncStatusRpc,
   getPageImageRpc,
+  getWorkspaceSessionRpc,
   listDocumentsRpc,
   prepareFeedbackRpc,
+  confirmDeliveryRpc,
+  captureReviewRpc,
+  restoreReviewRpc,
+  saveWorkspaceSessionRpc,
   setNativeCommentsResolvedRpc,
   syncFontsRpc,
   updateAnnotationRpc,
@@ -59,11 +64,16 @@ export function useDocEditorApi(
     getDocument: useRpc(getDocumentRpc),
     getDocumentVersion: useRpc(getDocumentVersionRpc),
     getPageImage: useRpc(getPageImageRpc),
+    getWorkspaceSession: useRpc(getWorkspaceSessionRpc),
+    saveWorkspaceSession: useRpc(saveWorkspaceSessionRpc),
     addAnnotation: useRpc(addAnnotationRpc),
     updateAnnotation: useRpc(updateAnnotationRpc),
     deleteAnnotation: useRpc(deleteAnnotationRpc),
     editBlockText: useRpc(editBlockTextRpc),
     convertToDocx: useRpc(convertToDocxRpc),
+    captureReview: useRpc(captureReviewRpc),
+    restoreReview: useRpc(restoreReviewRpc),
+    confirmDelivery: useRpc(confirmDeliveryRpc),
     prepareFeedback: useRpc(prepareFeedbackRpc),
     dispatchBlockEdit: useRpc(dispatchBlockEditRpc),
     setNativeCommentsResolved: useRpc(setNativeCommentsResolvedRpc),
@@ -92,6 +102,9 @@ export function useDocEditorApi(
         }),
       getDocumentVersion: (relPath) => latest.current.calls.getDocumentVersion({ workspaceId, relPath }),
       getPageImage: (relPath, page) => latest.current.calls.getPageImage({ workspaceId, relPath, page }),
+      getWorkspaceSession: () => latest.current.calls.getWorkspaceSession({ workspaceId }),
+      saveWorkspaceSession: (patch) =>
+        latest.current.calls.saveWorkspaceSession({ workspaceId, ...patch }).then(() => undefined),
       addAnnotation: async (relPath, input) =>
         (await latest.current.calls.addAnnotation({ workspaceId, relPath, ...input })).annotation,
       updateAnnotation: async (relPath, id, patch) =>
@@ -102,6 +115,10 @@ export function useDocEditorApi(
       editBlockText: (relPath, blockId, newText, expectedVersion) =>
         latest.current.calls.editBlockText({ workspaceId, relPath, blockId, newText, expectedVersion }),
       convertToDocx: (relPath) => latest.current.calls.convertToDocx({ workspaceId, relPath }),
+      captureReview: (relPath, expectedVersion) => latest.current.calls.captureReview({workspaceId, relPath, expectedVersion}),
+      restoreReview: (relPath, expectedVersion, snapshotId) =>
+        latest.current.calls.restoreReview({workspaceId, relPath, expectedVersion, snapshotId}).then(() => undefined),
+      confirmDelivery: (relPath, delivery) => latest.current.calls.confirmDelivery({ workspaceId, relPath, delivery }).then(() => undefined),
       prepareFeedback: (relPath, opts) =>
         latest.current.calls.prepareFeedback({ workspaceId, relPath, locale: latest.current.locale, ...opts }),
       dispatchBlockEdit: (relPath, opts) =>
@@ -131,16 +148,7 @@ export function useDocEditorApi(
           latest.current.locale,
         ),
       sendToAgent: async (text, targetAgentId, media) => {
-        let recipient = targetAgentId ?? latest.current.defaultAgentId ?? null;
-        if (!recipient) {
-          const available = await listWorkspaceAgents(
-            latest.current.paseo,
-            workspaceId,
-            null,
-            latest.current.locale,
-          );
-          recipient = available[0]?.id ?? null;
-        }
+        const recipient = targetAgentId;
         if (!recipient) {
           throw new Error(tr(latest.current.locale, "common.noActiveAgentError"));
         }

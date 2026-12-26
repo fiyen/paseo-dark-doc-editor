@@ -28,35 +28,65 @@ export function normalizeForLocate(text: string): string {
 }
 
 export function formatBlockKindLabel(
-  block: Pick<DocBlock, "kind" | "level" | "tableIndex" | "rowIndex" | "colIndex">,
+  block: Pick<DocBlock, "kind" | "level" | "slideNumber" | "tableIndex" | "rowIndex" | "colIndex">,
   locale: UiLocale | string = "zh-CN",
 ): string {
+  const prefix =
+    block.slideNumber !== undefined ? tr(locale, "block.slidePrefix", { slide: block.slideNumber }) : "";
+  if (block.kind === "slide_note") {
+    return `${prefix}${tr(locale, "block.slideNote")}`;
+  }
   if (block.kind === "heading") {
-    return tr(locale, "block.heading", { level: block.level ?? 1 });
+    return `${prefix}${tr(locale, "block.heading", { level: block.level ?? 1 })}`;
   }
   if (block.kind === "table_cell") {
-    return tr(locale, "block.tableCell", {
+    return `${prefix}${tr(locale, "block.tableCell", {
       table: (block.tableIndex ?? 0) + 1,
       row: (block.rowIndex ?? 0) + 1,
       col: (block.colIndex ?? 0) + 1,
-    });
+    })}`;
   }
-  return tr(locale, "block.paragraph");
+  return `${prefix}${tr(locale, "block.paragraph")}`;
 }
 
 export function formatBlockShortTag(
-  block: Pick<DocBlock, "kind" | "level" | "tableIndex" | "rowIndex" | "colIndex">,
+  block: Pick<DocBlock, "kind" | "level" | "slideNumber" | "tableIndex" | "rowIndex" | "colIndex">,
   locale: UiLocale | string = "zh-CN",
 ): string {
-  if (block.kind === "heading") return `H${block.level ?? 1}`;
+  const sPrefix = block.slideNumber !== undefined ? `S${block.slideNumber}·` : "";
+  if (block.kind === "slide_note") return `${sPrefix}${tr(locale, "block.slideNoteShort")}`;
+  if (block.kind === "heading") return `${sPrefix}H${block.level ?? 1}`;
   if (block.kind === "table_cell") {
-    return tr(locale, "block.tableCellShort", {
+    return `${sPrefix}${tr(locale, "block.tableCellShort", {
       table: (block.tableIndex ?? 0) + 1,
       row: (block.rowIndex ?? 0) + 1,
       col: (block.colIndex ?? 0) + 1,
-    });
+    })}`;
   }
-  return tr(locale, "block.paragraphShort");
+  return `${sPrefix}${tr(locale, "block.paragraphShort")}`;
+}
+
+export function blockLocationFromBoxes(page: number, boxes: PageBox[]): BlockLocationInfo {
+  let minX = 1;
+  let minY = 1;
+  let maxX = 0;
+  let maxY = 0;
+  for (const b of boxes) {
+    if (b.x < minX) minX = b.x;
+    if (b.y < minY) minY = b.y;
+    if (b.x + b.w > maxX) maxX = b.x + b.w;
+    if (b.y + b.h > maxY) maxY = b.y + b.h;
+  }
+  const x = Math.max(0, Math.min(1, minX));
+  const y = Math.max(0, Math.min(1, minY));
+  const w = Math.max(0.01, Math.min(1 - x, maxX - minX));
+  const h = Math.max(0.008, Math.min(1 - y, maxY - minY));
+  return {
+    page, boxes,
+    centerX: Math.max(0.02, Math.min(0.98, x + w / 2)),
+    centerY: Math.max(0.02, Math.min(0.98, y + h / 2)),
+    rect: { x, y, w, h },
+  };
 }
 
 export function buildBlockPageIndex(pages: readonly RenderedPage[]): Map<string, BlockLocationInfo> {
@@ -76,27 +106,7 @@ export function buildBlockPageIndex(pages: readonly RenderedPage[]): Map<string,
 
   const out = new Map<string, BlockLocationInfo>();
   for (const [blockId, entry] of byBlock) {
-    let minX = 1;
-    let minY = 1;
-    let maxX = 0;
-    let maxY = 0;
-    for (const b of entry.boxes) {
-      if (b.x < minX) minX = b.x;
-      if (b.y < minY) minY = b.y;
-      if (b.x + b.w > maxX) maxX = b.x + b.w;
-      if (b.y + b.h > maxY) maxY = b.y + b.h;
-    }
-    const x = Math.max(0, Math.min(1, minX));
-    const y = Math.max(0, Math.min(1, minY));
-    const w = Math.max(0.01, Math.min(1 - x, maxX - minX));
-    const h = Math.max(0.008, Math.min(1 - y, maxY - minY));
-    out.set(blockId, {
-      page: entry.page,
-      boxes: entry.boxes,
-      centerX: Math.max(0.02, Math.min(0.98, x + w / 2)),
-      centerY: Math.max(0.02, Math.min(0.98, y + h / 2)),
-      rect: { x, y, w, h },
-    });
+    out.set(blockId, blockLocationFromBoxes(entry.page, entry.boxes));
   }
 
   return out;
@@ -179,6 +189,7 @@ export function matchTextToBlock(
     block,
     index,
     norm: normalizeForLocate(block.text),
+    review: block.reviewText ? normalizeForLocate(block.reviewText) : "",
   }));
 
   const neighborBonus = (idx: number): number => {
@@ -209,14 +220,14 @@ export function matchTextToBlock(
   let best: { block: DocBlock; score: number; confidence: "exact" | "substring" | "fuzzy" } | null = null;
 
   for (const item of nonEmptyBlocks) {
-    if (!item.norm) continue;
+    if (!item.norm && !item.review) continue;
     let score = 0;
     let confidence: "exact" | "substring" | "fuzzy" = "fuzzy";
 
-    if (normPara.length >= 2 && item.norm === normPara) {
+    if (normPara.length >= 2 && (item.norm === normPara || item.review === normPara)) {
       score = 2.0;
       confidence = "exact";
-    } else if (normSel.length >= 2 && item.norm === normSel) {
+    } else if (normSel.length >= 2 && (item.norm === normSel || item.review === normSel)) {
       score = 1.9;
       confidence = "exact";
     } else if (normPara.length >= 4 && item.norm.includes(normPara)) {
@@ -251,6 +262,29 @@ export function matchTextToBlock(
   }
 
   return best ? { block: best.block, confidence: best.confidence } : null;
+}
+
+/** Match live paragraphs by content. Word may add empty cells and header
+ * paragraphs so its paragraph indices are not our OOXML block indices. */
+export function wordLocateTarget(blocks: readonly DocBlock[], blockId: string | null, quote = "") {
+  const index = blocks.findIndex(b => b.id === blockId);
+  const forms = (block?: DocBlock) => [...new Set(
+    [block?.text, block?.reviewText].map(s => s?.trim() ?? "").filter(Boolean),
+  )];
+  const neighbor = (step: number) => {
+    if (index >= 0) {
+      for (let i = index + step; i >= 0 && i < blocks.length; i += step) {
+        const texts = forms(blocks[i]);
+        if (texts.length) return texts;
+      }
+    }
+    return [];
+  };
+  const texts = forms(blocks[index]);
+  const quoted = quote.trim();
+  if (!texts.length && quoted) texts.push(quoted);
+  const snippets = [...new Set([...texts, quoted].flatMap(extractSearchSnippets))];
+  return { texts, prev: neighbor(-1), next: neighbor(1), quote: quoted, snippets };
 }
 
 export function extractSearchSnippets(text: string): string[] {

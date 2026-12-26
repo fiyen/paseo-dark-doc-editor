@@ -46,6 +46,27 @@ export async function extractDocxFontNames(absPath: string): Promise<string[]> {
   return [...fonts].sort((a, b) => a.localeCompare(b, "zh-CN"));
 }
 
+export async function extractPptxFontNames(absPath: string): Promise<string[]> {
+  const bytes = await readFile(absPath);
+  const zip = await JSZip.loadAsync(bytes);
+  const fonts = new Set<string>();
+
+  for (const [name, entry] of Object.entries(zip.files)) {
+    if (entry.dir || !name.startsWith("ppt/") || !name.endsWith(".xml")) continue;
+    const xml = await entry.async("string");
+    const fontRe = /<a:(?:latin|ea|cs|font)\b[^>]*\btypeface\s*=\s*(?:"([^"]+)"|'([^']+)')/g;
+    let m: RegExpExecArray | null;
+    while ((m = fontRe.exec(xml)) !== null) {
+      const val = (m[1] ?? m[2] ?? "").trim();
+      if (val && !val.startsWith("+")) {
+        fonts.add(val);
+      }
+    }
+  }
+
+  return [...fonts].sort((a, b) => a.localeCompare(b, "zh-CN"));
+}
+
 let cachedOoFonts: { url: string; at: number; names: Set<string>; normNames: Set<string> } | null = null;
 let syncInflight: Promise<FontSyncResult> | null = null;
 
@@ -181,7 +202,9 @@ export async function inspectFontSyncStatus(input: {
     canAutoSyncOnlyoffice(),
     input.absPath && input.ext === "docx"
       ? extractDocxFontNames(input.absPath).catch(() => [] as string[])
-      : Promise.resolve([] as string[]),
+      : input.absPath && input.ext === "pptx"
+        ? extractPptxFontNames(input.absPath).catch(() => [] as string[])
+        : Promise.resolve([] as string[]),
   ]);
 
   const docFonts: DocFontStatus[] = docFontNames.map((name) => {

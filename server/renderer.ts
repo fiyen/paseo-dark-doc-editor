@@ -3,12 +3,16 @@ import { createHash } from "node:crypto";
 import { access, mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import type { DocBlock, PageBox, RenderedPage } from "../shared/types";
+import { type DocBlock, type PageBox, type RenderedPage, isHtmlExt, isImageExt } from "../shared/types";
+import { readImageDimensions } from "./image-meta";
 import { decodeXml } from "./ooxml";
+import { extractPptxSlideElements } from "./pptx";
 
 const execFileAsync = promisify(execFile);
 
+const RENDER_CACHE_SCHEMA = "v2-native-el";
 const CACHE_BASE = path.join(os.homedir(), ".cache", "dark-doc-editor");
 const inflight = new Map<string, Promise<RenderedCacheResult>>();
 
@@ -48,6 +52,23 @@ async function findBinary(candidates: readonly string[]): Promise<string | null>
 }
 
 let cachedLibreOfficeInfo: { available: boolean; path: string | null; version: string | null } | null = null;
+let cachedChromePath: string | null | undefined;
+
+export async function detectChrome(): Promise<string | null> {
+  if (cachedChromePath !== undefined) return cachedChromePath;
+  cachedChromePath = await findBinary([
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+  ]);
+  return cachedChromePath;
+}
 
 export async function detectLibreOffice(): Promise<{ available: boolean; path: string | null; version: string | null }> {
   if (cachedLibreOfficeInfo?.available) return cachedLibreOfficeInfo;
@@ -67,14 +88,22 @@ function normalizeMatchText(s: string): string {
   return s.replace(/\s+/g, "").toLowerCase();
 }
 
-function matchBlockForLine(lineText: string, blocks: readonly DocBlock[]): string | null {
+function matchBlockForLine(lineText: string, blocks: readonly DocBlock[], pageNumber?: number): string | null {
   const normLine = normalizeMatchText(lineText);
   if (normLine.length < 2) return null;
+
+  // For slide presentations (.pptx), prefer matching only blocks belonging to the current slide
+  // (excluding speaker notes which are not rendered on the slide page).
+  const hasSlides = blocks.some((b) => b.slideNumber !== undefined);
+  const candidates =
+    hasSlides && pageNumber !== undefined
+      ? blocks.filter((b) => b.slideNumber === pageNumber && b.kind !== "slide_note")
+      : blocks;
 
   let bestId: string | null = null;
   let bestScore = 0;
 
-  for (const block of blocks) {
+  for (const block of candidates) {
     const normBlock = normalizeMatchText(block.text);
     if (!normBlock) continue;
     if (normBlock === normLine) return block.id;
@@ -100,8 +129,10 @@ function parseBboxXml(xml: string, blocks: readonly DocBlock[]): Array<{ width: 
   const pages: Array<{ width: number; height: number; boxes: PageBox[] }> = [];
   const pageRe = /<page\b([^>]*)>([\s\S]*?)<\/page>/g;
   let pm: RegExpExecArray | null;
+  let pageIdx = 0;
 
   while ((pm = pageRe.exec(xml)) !== null) {
+    pageIdx += 1;
     const attrs = pm[1] ?? "";
     const inner = pm[2] ?? "";
     const widthMatch = /width="([\d.]+)"/.exec(attrs);
@@ -140,7 +171,7 @@ function parseBboxXml(xml: string, blocks: readonly DocBlock[]): Array<{ width: 
         w,
         h,
         text,
-        blockId: matchBlockForLine(text, blocks),
+        blockId: matchBlockForLine(text, blocks, pageIdx),
       });
     }
 
@@ -150,17 +181,48 @@ function parseBboxXml(xml: string, blocks: readonly DocBlock[]): Array<{ width: 
   return pages;
 }
 
+/** Read only a previously rendered revision. Selection sends never start a document conversion. */
+export async function cachedSelectionPages(absPath: string, version: string, dpi: number): Promise<RenderedPageMeta[]> {
+  const dir = path.join(CACHE_BASE, renderKey(absPath, version, dpi));
+  const meta = JSON.parse(await readFile(path.join(dir, "meta.json"), "utf8")) as RenderedCacheResult;
+  return meta.pages.filter(p => path.dirname(path.resolve(p.pngPath)) === dir && p.pngPath.endsWith(".png"));
+}
+
+function renderKey(absPath: string, version: string, dpi: number): string {
+  return createHash("sha1")
+    .update(`${RENDER_CACHE_SCHEMA}|${absPath}|${version}|${dpi}`)
+    .digest("hex").slice(0, 20);
+}
+
 export async function renderDocumentPages(
   absPath: string,
   version: string,
   dpi: number,
-  blocks: readonly DocBlock[],
+  blocks: readonly DocBlock[] | (() => Promise<readonly DocBlock[]>),
 ): Promise<RenderedCacheResult> {
-  const key = createHash("sha1").update(`${absPath}|${version}|${dpi}`).digest("hex").slice(0, 20);
+  const ext = path.extname(absPath).toLowerCase().replace(/^\./, "");
+  // Native images: zero-latency direct serving without LibreOffice/Chrome conversion
+  if (isImageExt(ext)) {
+    const dims = await readImageDimensions(absPath, ext);
+    return {
+      pages: [
+        {
+          page: 1,
+          width: dims.width,
+          height: dims.height,
+          pngPath: absPath,
+          boxes: [],
+        },
+      ],
+      pdfPath: "",
+    };
+  }
+
+  const key = renderKey(absPath, version, dpi);
   const existing = inflight.get(key);
   if (existing) return existing;
 
-  const task = doRender(absPath, key, dpi, blocks).finally(() => {
+  const task = doRender(absPath, ext, key, dpi, blocks).finally(() => {
     inflight.delete(key);
   });
   inflight.set(key, task);
@@ -169,9 +231,10 @@ export async function renderDocumentPages(
 
 async function doRender(
   absPath: string,
+  ext: string,
   cacheKey: string,
   dpi: number,
-  blocks: readonly DocBlock[],
+  blocks: readonly DocBlock[] | (() => Promise<readonly DocBlock[]>),
 ): Promise<RenderedCacheResult> {
   const outDir = path.join(CACHE_BASE, cacheKey);
   const metaPath = path.join(outDir, "meta.json");
@@ -188,10 +251,6 @@ async function doRender(
     // Render fresh
   }
 
-  const lo = await detectLibreOffice();
-  if (!lo.available || !lo.path) {
-    throw new Error("未检测到 LibreOffice (soffice)，无法进行本地分页渲染。请安装 LibreOffice 或启用 ONLYOFFICE 模式。");
-  }
   const pdftoppm = await findBinary(["/usr/bin/pdftoppm", "pdftoppm"]);
   if (!pdftoppm) {
     throw new Error("未检测到 pdftoppm (poppler-utils)，无法生成页面预览图。");
@@ -199,35 +258,79 @@ async function doRender(
   const pdftotext = await findBinary(["/usr/bin/pdftotext", "pdftotext"]);
 
   await mkdir(outDir, { recursive: true });
-  const loProfile = path.join(outDir, "lo-profile");
-  await mkdir(loProfile, { recursive: true });
+  let pdfPath = "";
 
-  await execFileAsync(
-    lo.path,
-    [
-      "--headless",
-      "--nologo",
-      "--nodefault",
-      "--nofirststartwizard",
-      `-env:UserInstallation=file://${loProfile}`,
-      "--convert-to",
-      "pdf",
-      "--outdir",
-      outDir,
-      absPath,
-    ],
-    {
-      timeout: 90_000,
-      env: { ...process.env, HOME: os.homedir() },
-    },
-  );
-
-  const files = await readdir(outDir);
-  const pdfFile = files.find((f) => f.toLowerCase().endsWith(".pdf"));
-  if (!pdfFile) {
-    throw new Error("LibreOffice 转换 PDF 失败，未生成输出文件。");
+  // Prefer Headless Chrome for HTML so modern CSS Grid/Flexbox/SVG/Canvas/JS charts render faithfully
+  if (isHtmlExt(ext)) {
+    const chrome = await detectChrome();
+    if (chrome) {
+      const targetPdf = path.join(outDir, "page-source.pdf");
+      try {
+        await execFileAsync(
+          chrome,
+          [
+            "--headless=new",
+            "--disable-gpu",
+            "--disable-dev-shm-usage",
+            // Keep Chrome's sandbox and local file access policy enabled.
+            "--no-first-run",
+            "--disable-background-networking",
+            "--window-size=1400,900",
+            "--virtual-time-budget=3000",
+            "--no-pdf-header-footer",
+            "--print-to-pdf-no-header",
+            `--print-to-pdf=${targetPdf}`,
+            pathToFileURL(absPath).href,
+          ],
+          { timeout: 60_000, env: { ...process.env, HOME: os.homedir() } },
+        );
+        const stPdf = await stat(targetPdf);
+        if (stPdf.size > 200) pdfPath = targetPdf;
+      } catch {
+        // Fall through to LibreOffice if Chrome PDF print fails
+      }
+    }
   }
-  const pdfPath = path.join(outDir, pdfFile);
+
+  if (!pdfPath) {
+    const lo = await detectLibreOffice();
+    if (!lo.available || !lo.path) {
+      throw new Error(
+        isHtmlExt(ext)
+          ? "未检测到 Chrome 或 LibreOffice，无法进行 HTML 分页渲染。"
+          : "未检测到 LibreOffice (soffice)，无法进行本地分页渲染。请安装 LibreOffice 或启用 ONLYOFFICE 模式。",
+      );
+    }
+    const loProfile = path.join(outDir, "lo-profile");
+    await mkdir(loProfile, { recursive: true });
+
+    await execFileAsync(
+      lo.path,
+      [
+        "--headless",
+        "--nologo",
+        "--nodefault",
+        "--nofirststartwizard",
+        `-env:UserInstallation=file://${loProfile}`,
+        "--convert-to",
+        "pdf",
+        "--outdir",
+        outDir,
+        absPath,
+      ],
+      {
+        timeout: 90_000,
+        env: { ...process.env, HOME: os.homedir() },
+      },
+    );
+
+    const files = await readdir(outDir);
+    const pdfFile = files.find((f) => f.toLowerCase().endsWith(".pdf"));
+    if (!pdfFile) {
+      throw new Error("LibreOffice 转换 PDF 失败，未生成输出文件。");
+    }
+    pdfPath = path.join(outDir, pdfFile);
+  }
 
   const prefix = path.join(outDir, "page");
   await execFileAsync(pdftoppm, ["-png", "-r", String(dpi), pdfPath, prefix], { timeout: 90_000 });
@@ -239,7 +342,7 @@ async function doRender(
         timeout: 30_000,
         maxBuffer: 25 * 1024 * 1024,
       });
-      parsedPages = parseBboxXml(stdout, blocks);
+      parsedPages = parseBboxXml(stdout, typeof blocks === "function" ? await blocks() : blocks);
     } catch {
       // Fall back to empty boxes if pdftotext fails
     }
@@ -253,14 +356,57 @@ async function doRender(
       return na - nb;
     });
 
+  let pptxElementsBySlide: Map<number, PageBox[]> | null = null;
+  if (ext === "pptx") {
+    try {
+      pptxElementsBySlide = await extractPptxSlideElements(await readFile(absPath));
+    } catch {
+      pptxElementsBySlide = null;
+    }
+  }
+
   const pages: RenderedPageMeta[] = outFiles.map((file, idx) => {
+    const pageNum = idx + 1;
     const info = parsedPages[idx];
+    const pdfBoxes = info?.boxes ?? [];
+    const nativeBoxes = pptxElementsBySlide?.get(pageNum) ?? [];
+    let mergedBoxes: PageBox[] = pdfBoxes;
+    if (nativeBoxes.length > 0) {
+      // Enrich PDF text boxes with their enclosing OOXML shape identity & animation timing,
+      // and append all native shapes/pictures/tables/charts so non-text visuals are also element-addressable.
+      const enriched = pdfBoxes.map((pb) => {
+        const cx = pb.x + pb.w / 2;
+        const cy = pb.y + pb.h / 2;
+        let container: PageBox | null = null;
+        let containerArea = Number.POSITIVE_INFINITY;
+        for (const nb of nativeBoxes) {
+          if (cx >= nb.x - 0.01 && cx <= nb.x + nb.w + 0.01 && cy >= nb.y - 0.01 && cy <= nb.y + nb.h + 0.01) {
+            const area = nb.w * nb.h;
+            if (area < containerArea) {
+              containerArea = area;
+              container = nb;
+            }
+          }
+        }
+        if (!container) return pb;
+        return {
+          ...pb,
+          blockId: pb.blockId ?? container.blockId,
+          elementId: container.elementId,
+          ...(container.elementName ? { elementName: container.elementName } : {}),
+          ...(container.elementKind ? { elementKind: container.elementKind } : {}),
+          ...(container.timingStep !== undefined ? { timingStep: container.timingStep } : {}),
+          ...(container.timingEffect ? { timingEffect: container.timingEffect } : {}),
+        };
+      });
+      mergedBoxes = [...enriched, ...nativeBoxes];
+    }
     return {
-      page: idx + 1,
+      page: pageNum,
       width: info?.width ?? 595,
       height: info?.height ?? 842,
       pngPath: path.join(outDir, file),
-      boxes: info?.boxes ?? [],
+      boxes: mergedBoxes,
     };
   });
 
@@ -269,7 +415,10 @@ async function doRender(
   return result;
 }
 
-export async function convertLegacyDocToDocx(absPath: string): Promise<string> {
+export async function convertLegacyDocument(
+  absPath: string,
+  targetExt: "docx" | "pptx" = "docx",
+): Promise<string> {
   const lo = await detectLibreOffice();
   if (!lo.available || !lo.path) {
     throw new Error("未检测到 LibreOffice (soffice)，无法转换旧版文档。");
@@ -286,7 +435,7 @@ export async function convertLegacyDocToDocx(absPath: string): Promise<string> {
       "--nofirststartwizard",
       `-env:UserInstallation=file://${loProfile}`,
       "--convert-to",
-      "docx",
+      targetExt,
       "--outdir",
       dir,
       absPath,
@@ -294,7 +443,11 @@ export async function convertLegacyDocToDocx(absPath: string): Promise<string> {
     { timeout: 90_000, env: { ...process.env, HOME: os.homedir() } },
   );
   const baseName = path.basename(absPath, path.extname(absPath));
-  return path.join(dir, `${baseName}.docx`);
+  return path.join(dir, `${baseName}.${targetExt}`);
+}
+
+export async function convertLegacyDocToDocx(absPath: string): Promise<string> {
+  return convertLegacyDocument(absPath, "docx");
 }
 
 export function attachPageUrls(
