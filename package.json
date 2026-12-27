@@ -1,6 +1,6 @@
 {
   "name": "paseo-dark-doc-editor",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Review Word, WPS, PowerPoint, HTML and images in Paseo, then send selected text or regions to an agent for questions or edits.",
   "license": "PolyForm-Noncommercial-1.0.0",
   "author": "fiyen & Gemini Neon",

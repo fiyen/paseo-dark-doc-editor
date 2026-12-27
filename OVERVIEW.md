@@ -8,13 +8,15 @@ On a phone, hold still for one second and drag on an image, slide or non-interac
 
 Use Ask for a question or Revise for a file change. Confirm the recipient and preview before sending. Clear the selection to send pending notes as a batch. Saved notes are separate from native document comments. Unsent Word comments beginning with `@ai` are preselected for review.
 
+The screenshots use sample data. The landscape example simulates the mobile reader and selection controls.
+
 ## Setup
 
 The plugin requires Paseo 0.21.6 or later and npm on the daemon host. It provides a sidebar entry, file and agent panels, and the `/docedit` command. It supports desktop, web, iOS and Android. Host settings include language, preferred mode, reviewer name, preview resolution and backups.
 
 - Images open directly. Office page previews use LibreOffice and Poppler. For paginated HTML, Chrome or Chromium is preferred.
 - Desktop and web Office editing requires a reachable ONLYOFFICE Document Server. Configure its address, optional JWT secret and callback host in plugin settings. Optional Linux scripts can set up Docker and refresh fonts. Inspect the scripts before granting privileges.
-- Direct text changes support DOCX paragraphs and tables, PPTX shapes, tables and speaker notes, and HTML text blocks. Convert legacy Office files first. Slide playback uses rendered images. If the editor cannot report slide geometry, use Review.
+- Direct text changes support DOCX paragraphs and tables, PPTX shapes, tables and speaker notes, and HTML text blocks. For paragraph edits in .wps or .doc files, keep the original, save a DOCX copy and check the layout. Convert older presentations to PPTX first. Slide playback uses rendered images. If the editor cannot report slide geometry, use Review.
 
 ## Data and access
 

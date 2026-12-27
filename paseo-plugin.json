@@ -1,6 +1,7 @@
 {
   "id": "dark-doc-editor",
   "name": "Dark Doc Editor",
+  "icon": "assets/icon.png",
   "description": "Review Word, WPS, PowerPoint, HTML and images in Paseo, then send selected text or regions to an agent for questions or edits.",
   "translations": {
     "zh-CN": {
@@ -8,11 +9,12 @@
       "description": "在 Paseo 中审阅 Word、WPS、PPT、HTML 和图片，选中文字或框选多处内容，直接交给会话提问、标记或修改。",
       "media": [
         "assets/slide-review.zh-CN.png",
-        "assets/screenshot-desktop-workspace.jpg",
-        "assets/screenshot-desktop-targeted-edit.jpg",
-        "assets/screenshot-mobile-doc.jpg",
-        "assets/screenshot-mobile-chat.jpg",
-        "assets/screenshot-mobile-notes.jpg"
+        "assets/quick-start.zh-CN.png",
+        "assets/web-question.zh-CN.png",
+        "assets/image-region.zh-CN.png",
+        "assets/paragraph-revision.zh-CN.png",
+        "assets/onlyoffice-edit.zh-CN.png",
+        "assets/mobile-selection.zh-CN.png"
       ]
     },
     "zh-TW": {
@@ -30,9 +32,12 @@
   },
   "media": [
     "assets/slide-review.png",
-    "assets/screenshot-en-desktop-editor.jpg",
-    "assets/screenshot-en-mobile-doc.jpg",
-    "assets/screenshot-en-mobile-notes.jpg"
+    "assets/quick-start.png",
+    "assets/web-question.png",
+    "assets/image-region.png",
+    "assets/paragraph-revision.png",
+    "assets/onlyoffice-edit.png",
+    "assets/mobile-selection.png"
   ],
   "build": [
     ["npm", "ci", "--omit=dev", "--ignore-scripts"]

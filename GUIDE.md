@@ -14,6 +14,12 @@ Choose **Doc Editor** in the Paseo sidebar, filter by file type or search by nam
 
 Substitute your own filename. The files and rendering tools live on the Paseo daemon host. Check the file, selection preview and recipient above the input before sending.
 
+## Ask about an HTML chart
+
+Open a trusted HTML file in Live HTML. Right-drag to include both the dates and the values. Choose **Ask**, check the selected content and the receiving chat, then send. The blue box includes Thursday and Friday. The two orange notes stay separate.
+
+![Open a report, select two days and ask about the difference](assets/quick-start.png)
+
 ## Example — check a slide and revise just the conclusion
 
 ![Two selected regions link the Riverside bars to a change of 11 percentage points. Two saved notes remain pending.](assets/slide-review.png)
@@ -22,11 +28,15 @@ Substitute your own filename. The files and rendering tools live on the Paseo da
 2. Hold Ctrl or ⌘ and right-drag around the number on the right. Check that the selection card says **2 regions**. Expand **Details** to inspect the associated objects.
 3. Choose **Ask** and enter “Coverage rose from 18% to 29%. Should this say 11 percent or 11 percentage points?” Ask directs the agent to answer without editing.
 4. Check the blue selections, choose **Revise** and enter “Use the chart as evidence. Change only the callout to ‘Up 11 percentage points in four years’. Keep the chart, type size and colors.” Click **Revise selection**.
-5. Wait for the updated file. Use **Compare** when available to check the figures and line breaks. The two orange notes are still available for a separate batch.
+5. Wait for the updated file. Use **Compare** when available to check the figures and line breaks. The two numbered notes are still available for a separate batch.
 
 **Check the scope.** An active selection takes priority over pending notes. Clear the selection card with × to return to the batch. Check the pending count before sending. Clearing the selection keeps saved notes.
 
 ## Desktop and web
+
+In Edit, select text in ONLYOFFICE. Check the quote and destination in the side panel before requesting a change. For paragraph edits in a .wps file, first save a DOCX copy and check its layout.
+
+![Selecting the bird count instructions in ONLYOFFICE and preparing a revision](assets/onlyoffice-edit.png)
 
 | Task | Action | Expected result |
 | --- | --- | --- |
@@ -83,7 +93,7 @@ Pending, sent and resolved are separate states. After the agent finishes and res
 
 ## Requirements and limits
 
-- Direct text-block edits support DOCX, PPTX and HTML/HTM. Convert older Office formats to DOCX or PPTX and verify formatting. Image changes require an agent with suitable tools.
+- Direct text-block edits support DOCX, PPTX and HTML/HTM. For .wps or .doc paragraph edits, keep the original, save a DOCX copy and check the layout. Convert older presentations to PPTX first. Image changes require an agent with suitable tools.
 - Install LibreOffice and Poppler on the daemon host for paginated Office review. Paginated HTML prefers Chrome or Chromium. Direct image viewing needs no Office converter.
 - Desktop and web Office editing requires a configured ONLYOFFICE Document Server. If the embedded presentation editor cannot report the slide bounds, switch to Review.
 - Open only trusted HTML. Scripts and remote resources can make network requests. Image understanding and file access depend on the selected agent's model and permissions. See [data handling](README.md#privacy).

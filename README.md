@@ -1,4 +1,4 @@
-# Dark Doc Editor 2.0 for Paseo
+# <img src="assets/icon.png" width="44" height="44" alt=""> Dark Doc Editor 2.0 for Paseo
 
 [English guide](GUIDE.md) · [中文使用指南](GUIDE.zh-CN.md) · [Release notes / 更新说明](CHANGELOG.md) · [Install / 安装](#install)
 
@@ -19,38 +19,30 @@ See the [complete walkthrough](GUIDE.md) or [中文图解](GUIDE.zh-CN.md) for s
 
 ## Screenshots / 界面预览
 
-### Desktop / Web — English UI (ONLYOFFICE Edit + Native `AgentChat` & Targeted Revision)
-![Desktop English ONLYOFFICE & AgentChat workspace](assets/screenshot-en-desktop-editor.jpg)
+Desktop screenshots show Paseo 0.22.4 with sample files, a demo conversation and sample notes. The mobile view simulates landscape selection with the plugin’s reader and selection controls. The campsite image is AI-generated.
 
-### Mobile (Android / iOS) — English UI (Document Pages & Review Notes)
-<table>
-  <tr>
-    <td align="center" width="50%"><img src="assets/screenshot-en-mobile-doc.jpg" alt="Mobile document page viewer (English UI)" /><br/><sub>Paginated Document View & Selection Bar</sub></td>
-    <td align="center" width="50%"><img src="assets/screenshot-en-mobile-notes.jpg" alt="Mobile page notes and resolution (English UI)" /><br/><sub>Page Notes & Agent Resolution</sub></td>
-  </tr>
-</table>
+| Ask about a live HTML chart | Select a region of an image |
+| --- | --- |
+| [![Thursday and Friday selected in a weekly energy report](assets/web-question.png)](assets/web-question.png) | [![A backpack selected separately from the saved tent and lake notes](assets/image-region.png)](assets/image-region.png) |
+| **Revise one Word paragraph** | **Add a second selection on mobile · simulation** |
+| [![Select the goal of a bird count for revision](assets/paragraph-revision.png)](assets/paragraph-revision.png) | [![The first area remains visible while adjusting the second](assets/mobile-selection.png)](assets/mobile-selection.png) |
+
+[Edit in ONLYOFFICE](assets/onlyoffice-edit.png) · [查看中文版编辑界面](assets/onlyoffice-edit.zh-CN.png)
+
+[Three steps to ask about a chart](assets/quick-start.png) · [三步学会框选提问](assets/quick-start.zh-CN.png)
 
 <details>
-<summary>简体中文界面截图 / Simplified Chinese UI Screenshots</summary>
+<summary>展开查看中文版操作图</summary>
 
-#### 多处框选与待发标记
+桌面截图来自 Paseo 0.22.4，使用演示文件、示例会话和标记。横屏图用插件的移动阅读器和选区工具栏模拟，营地图片由 AI 生成。
 
-![框住两期数据和结论，单独修改选区](assets/slide-review.zh-CN.png)
+![在 PPT 中同时框选滨河区数据和增幅结论](assets/slide-review.zh-CN.png)
 
-#### 桌面端 — ONLYOFFICE 编辑与原生 `AgentChat` 同屏协同
-![Desktop Chinese ONLYOFFICE & AgentChat workspace](assets/screenshot-desktop-workspace.jpg)
-
-#### 桌面端 — 定向选中段落与原地改文 / 只读问答
-![Targeted paragraph edit and Q&A](assets/screenshot-desktop-targeted-edit.jpg)
-
-#### 移动端（Android / iOS）— 文档 / 会话 / 标记三栏视图
-<table>
-  <tr>
-    <td align="center" width="33%"><img src="assets/screenshot-mobile-doc.jpg" alt="Mobile document page viewer (zh-CN)" /><br/><sub>分页文档阅读</sub></td>
-    <td align="center" width="33%"><img src="assets/screenshot-mobile-chat.jpg" alt="Mobile native AgentChat (zh-CN)" /><br/><sub>原生会话协同</sub></td>
-    <td align="center" width="33%"><img src="assets/screenshot-mobile-notes.jpg" alt="Mobile pin annotations (zh-CN)" /><br/><sub>标记与自动结单</sub></td>
-  </tr>
-</table>
+| 在 HTML 实时预览中框选数据并提问 | 框选图片中需要修改的背包 |
+| --- | --- |
+| [![对比周四和周五的用电量](assets/web-question.zh-CN.png)](assets/web-question.zh-CN.png) | [![蓝框选中背包，带编号的框是独立标记](assets/image-region.zh-CN.png)](assets/image-region.zh-CN.png) |
+| **点选 Word 段落定向改写** | **手机横屏加选演示（模拟）** |
+| [![单独改写观察目标](assets/paragraph-revision.zh-CN.png)](assets/paragraph-revision.zh-CN.png) | [![调整第二个选框时仍能看到第一个选框](assets/mobile-selection.zh-CN.png)](assets/mobile-selection.zh-CN.png) |
 
 </details>
 
@@ -84,7 +76,7 @@ paseo plugin ls
 paseo plugin update dark-doc-editor
 ```
 
-商店安装只获取已经审核的版本。若商店尚未通过 2.0 审核，更新命令仍会显示上一版。通过本地目录安装的用户请更新自己的源码和依赖，再重载插件。请勿直接修改 Paseo 托管目录。
+商店安装只获取已经审核的版本。新版审核期间，更新命令会获取当前已获批的版本。通过本地目录安装的用户请更新自己的源码和依赖，再重载插件。请勿直接修改 Paseo 托管目录。
 
 **New registry installation / 从商店首次安装**
 
@@ -92,10 +84,10 @@ paseo plugin update dark-doc-editor
 paseo plugin add fiyen/dark-doc-editor
 ```
 
-**New installation pinned to 2.0.0 / 按 Git 标签首次安装**
+**New installation pinned to 2.0.1 / 按 Git 标签首次安装**
 
 ```bash
-paseo plugin install git:fiyen/paseo-dark-doc-editor --ref v2.0.0
+paseo plugin install git:fiyen/paseo-dark-doc-editor --ref v2.0.1
 ```
 
 Verify with `paseo plugin ls` and reopen the file tab. Direct Git installs and registry installs have different update paths. [Paseo publishing and update rules](https://paseo.sh/docs/plugins/publishing#plugin-registry)

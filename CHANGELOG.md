@@ -1,4 +1,14 @@
-# Dark Doc Editor 2.0.0
+# Dark Doc Editor release notes / 更新说明
+
+## Dark Doc Editor 2.0.1 · 2026-12-27
+
+This release adds a plugin icon and separate English and Simplified Chinese galleries. Each shows PowerPoint selection, a three-step [HTML walkthrough](https://github.com/fiyen/paseo-dark-doc-editor/blob/v2.0.1/assets/quick-start.png), a live chart, a selected image region, Word review, ONLYOFFICE editing and a simulated mobile view. The desktop images show Paseo 0.22.4 with sample content. The guides explain how to prepare WPS files for paragraph edits. Runtime code, permissions and dependencies are unchanged.
+
+本次更新增加插件图标和中英文配图，展示 PPT 多处框选、[网页提问三步图解](https://github.com/fiyen/paseo-dark-doc-editor/blob/v2.0.1/assets/quick-start.zh-CN.png)、实时报表、图片局部修改、Word 段落审阅、ONLYOFFICE 编辑及手机横屏加选。桌面截图来自 Paseo 0.22.4，使用演示材料，手机画面为模拟效果。按段落修改 .wps 文件前，请先另存为 DOCX 并检查版式。本次未更改运行代码、权限或依赖。
+
+[English guide](https://github.com/fiyen/paseo-dark-doc-editor/blob/v2.0.1/GUIDE.md) · [中文使用指南](https://github.com/fiyen/paseo-dark-doc-editor/blob/v2.0.1/GUIDE.zh-CN.md)
+
+## Dark Doc Editor 2.0.0
 
 Released 2026-12-26 · [中文使用指南](https://github.com/fiyen/paseo-dark-doc-editor/blob/v2.0.0/GUIDE.zh-CN.md) · [English guide](https://github.com/fiyen/paseo-dark-doc-editor/blob/v2.0.0/GUIDE.md)
 
