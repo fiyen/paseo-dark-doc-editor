@@ -16,6 +16,7 @@ import { isChineseLocale, toOnlyOfficeLang } from "../shared/i18n";
 import type { EditorSettings } from "../shared/settings";
 import {
   type DocBlock,
+  type LastAgentPatch,
   type DocExt,
   getImageMimeType,
   getOnlyOfficeDocumentType,
@@ -24,8 +25,9 @@ import {
 import { onlyOfficeSlideScript } from "./onlyoffice-slides";
 import { onlyOfficeLocateScript } from "./onlyoffice-locate";
 import { buildLiveHtmlBridgeScript, buildLiveHtmlStorageShim } from "./html";
-import { computeBlockDiffs, parseOoxmlBuffer } from "./ooxml";
+import { computeBlockDiffs, parseOoxmlBuffer, type ParsedDocx } from "./ooxml";
 import * as store from "./store";
+import { withFileLock, validatePatch, mergeOfficeText, sameDocument, type SaveResult } from "./office-sync";
 import { makeFileVersion } from "./workspace";
 
 interface PageTokenEntry {
@@ -115,6 +117,8 @@ interface OnlyOfficeSession {
   /** Snapshot of blocks/comments when served to ONLYOFFICE (or after last clean save), used to detect unsaved user work on stale callbacks. */
   servedBlocks?: DocBlock[];
   servedCommentKeys?: Set<string>;
+  patchGuard?: LastAgentPatch;
+  unconfirmed?: boolean;
   createdAt: number;
 }
 
@@ -241,9 +245,10 @@ export async function triggerOnlyofficeForceSave(
   onlyofficeUrl: string,
   jwtSecret: string,
   sessionKey: string,
-): Promise<{ ok: boolean; message: string }> {
+  userdata?: string,
+): Promise<SaveResult & { unchanged?: boolean }> {
   const base = onlyofficeUrl.trim().replace(/\/+$/, "");
-  const payload: Record<string, unknown> = { c: "forcesave", key: sessionKey };
+  const payload: Record<string, unknown> = { c: "forcesave", key: sessionKey, userdata };
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (jwtSecret.trim()) {
     const token = signJwtHs256({ payload }, jwtSecret.trim());
@@ -262,7 +267,7 @@ export async function triggerOnlyofficeForceSave(
     clearTimeout(timer);
     const data = (await res.json().catch(() => ({}))) as { error?: number };
     if (data.error === 0) return { ok: true, message: "Force-save triggered" };
-    if (data.error === 4) return { ok: true, message: "No unsaved changes in document" };
+    if (data.error === 4) return { ok: true, unchanged: true, message: "No unsaved changes in document" };
     return { ok: false, message: `CommandService error ${data.error ?? res.status}` };
   } catch (err) {
     return { ok: false, message: err instanceof Error ? err.message : String(err) };
@@ -280,7 +285,6 @@ export class LocalBridgeServer {
   private ooEventStreams = new Map<string, Set<ServerResponse>>();
   private latestSessionKeyByPath = new Map<string, string>();
   private lastSavedByPath = new Map<string, { version: string; sessionKey: string; at: number }>();
-  private fileSaveLocks = new Map<string, Promise<void>>();
   private getSettings: () => Promise<EditorSettings>;
   private preferredPort: number;
   private cachedSettings: { at: number; value: EditorSettings } | null = null;
@@ -310,22 +314,81 @@ export class LocalBridgeServer {
     return this.lastSavedByPath.get(absPath) ?? null;
   }
 
-  private async withFileLock<T>(absPath: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.fileSaveLocks.get(absPath) ?? Promise.resolve();
-    let release!: () => void;
-    const next = new Promise<void>((resolve) => {
-      release = resolve;
+  private pendingSaves = new Map<string, { key: string; finish: (result: SaveResult) => void }>();
+  private pendingByKey = new Map<string, Promise<SaveResult>>();
+
+  private activeSession(absPath: string, key: string) {
+    if (this.latestSessionKeyByPath.get(absPath) !== key) return undefined;
+    return [...this.ooSessions.values()].find(s => !s.superseded && s.absPath === absPath && s.sessionKey === key);
+  }
+
+  private updateSession(session: OnlyOfficeSession, version: string, parsed: ParsedDocx | null,
+    guard?: LastAgentPatch) {
+    for (const s of this.ooSessions.values()) {
+      if (s.superseded || s.absPath !== session.absPath || s.sessionKey !== session.sessionKey) continue;
+      s.diskVersion = version;
+      s.servedBlocks = parsed?.blocks;
+      s.servedCommentKeys = parsed ? new Set(parsed.nativeComments.map(c => c.author + "|" + c.text.trim())) : undefined;
+      s.patchGuard = guard;
+    }
+  }
+
+  async acknowledgeOfficePatch(absPath: string, key: string, version: string): Promise<boolean> {
+    return withFileLock(absPath, async () => {
+      const session = this.activeSession(absPath, key);
+      if (!session || session.ext !== "docx") return false;
+      const { lastAgentPatch } = await store.readDocState(session.workspaceRoot, session.relPath);
+      const disk = await parseOoxmlBuffer("docx", await readFile(absPath));
+      const st = await stat(absPath);
+      if (version !== makeFileVersion(st.size, st.mtimeMs) || session.superseded) return false;
+      if (session.diskVersion === version) return true;
+      if (!validatePatch(session.servedBlocks, session.diskVersion, disk, version, lastAgentPatch)) return false;
+      this.updateSession(session, version, disk, lastAgentPatch);
+      return true;
     });
-    const chained = prev.catch(() => {}).then(() => next);
-    this.fileSaveLocks.set(absPath, chained);
-    await prev.catch(() => {});
+  }
+
+  async forceSave(absPath: string, key: string): Promise<SaveResult> {
+    const session = this.activeSession(absPath, key);
+    if (!session) return { ok: false, message: "Editor session expired. Keep your edits and reopen the latest version." };
+    // A later press must flush edits typed while a previous request was in flight.
+    const prior = this.pendingByKey.get(key);
+    if (prior) {
+      const result = await prior;
+      if (!result.ok || result.reload) return result;
+      return this.forceSave(absPath, key);
+    }
+    const request = this.requestSave(session);
+    this.pendingByKey.set(key, request);
+    try { return await request; }
+    finally { if (this.pendingByKey.get(key) === request) this.pendingByKey.delete(key); }
+  }
+
+  private async requestSave(session: OnlyOfficeSession): Promise<SaveResult> {
+    const settings = await this.getSettings();
+    const key = session.sessionKey;
+    const id = randomBytes(16).toString("hex");
+    let finish!: (result: SaveResult) => void;
+    const done = new Promise<SaveResult>(resolve => { finish = resolve; });
+    this.pendingSaves.set(id, { key, finish });
+    const timer = setTimeout(() => finish({ ok: false, message: "Save not confirmed. Keep this tab open and retry." }), 16000);
     try {
-      return await fn();
-    } finally {
-      release();
-      if (this.fileSaveLocks.get(absPath) === chained) {
-        this.fileSaveLocks.delete(absPath);
+      const trigger = await triggerOnlyofficeForceSave(settings.onlyofficeUrl, settings.onlyofficeJwtSecret, key, id);
+      if (!trigger.ok) return trigger;
+      if (trigger.unchanged) {
+        const st = await stat(session.absPath);
+        if (session.superseded || session.diskVersion !== makeFileVersion(st.size, st.mtimeMs) || session.unconfirmed) {
+          return { ok: false, message: "Disk version could not be confirmed. Keep this tab open." };
+        }
+        return trigger;
       }
+      session.unconfirmed = true;
+      const result = await done;
+      session.unconfirmed = !result.ok;
+      return result;
+    } finally {
+      clearTimeout(timer);
+      this.pendingSaves.delete(id);
     }
   }
 
@@ -513,6 +576,7 @@ export class LocalBridgeServer {
   }
 
   async close(): Promise<void> {
+    for (const save of this.pendingSaves.values()) save.finish({ ok: false, message: "Editor stopped before disk confirmation." });
     if (!this.server) return;
     for (const set of this.ooEventStreams.values()) {
       for (const stream of set) {
@@ -635,19 +699,22 @@ export class LocalBridgeServer {
           res.end("Session not found");
           return;
         }
-        const [st, bytes] = await Promise.all([stat(session.absPath), readFile(session.absPath)]);
-        const servedVer = makeFileVersion(st.size, st.mtimeMs);
-        session.diskVersion = servedVer;
-        if (isEditableOoxmlExt(session.ext)) {
-          try {
-            const parsed = await parseOoxmlBuffer(session.ext as DocExt, bytes);
-            session.servedBlocks = parsed.blocks;
-            session.servedCommentKeys = new Set(
-              parsed.nativeComments.map((c) => `${c.author}|${c.text.trim()}`),
-            );
-          } catch {
-            // Non-fatal
-          }
+        const bytes = await withFileLock(session.absPath, async () => {
+          const st = await stat(session.absPath);
+          const servedVer = makeFileVersion(st.size, st.mtimeMs);
+          // A repeat download from a cached editor must not silently rebase an
+          // existing session simply because another writer changed the file.
+          if (session.superseded || (session.servedBlocks && session.diskVersion !== servedVer)) return null;
+          const data = await readFile(session.absPath);
+          const parsed = isEditableOoxmlExt(session.ext)
+            ? await parseOoxmlBuffer(session.ext as DocExt, data).catch(() => null) : null;
+          if (!session.superseded) this.updateSession(session, servedVer, parsed, session.patchGuard);
+          return data;
+        });
+        if (!bytes) {
+          res.writeHead(409);
+          res.end("Editor version changed");
+          return;
         }
         console.log(`[dark-doc-editor] Serving file to ONLYOFFICE: ${session.fileName} (${bytes.length} bytes)`);
         res.writeHead(200, {
@@ -668,7 +735,7 @@ export class LocalBridgeServer {
           return;
         }
         const rawBody = await readRequestBody(req);
-        let body: { status?: number; url?: string } = {};
+        let body: { status?: number; url?: string; userdata?: string } = {};
         try {
           body = JSON.parse(rawBody) as { status?: number; url?: string };
         } catch {
@@ -677,8 +744,20 @@ export class LocalBridgeServer {
           return;
         }
         console.log(`[dark-doc-editor] ONLYOFFICE callback: ${session.fileName} status=${body.status}`);
+        const pending = body.userdata ? this.pendingSaves.get(body.userdata) : undefined;
+        const matching = pending?.key === session.sessionKey && (body.status === 6 || body.status === 7);
         if ((body.status === 2 || body.status === 6) && typeof body.url === "string" && body.url) {
-          await this.persistOnlyOfficeSave(session, body.url, body.status);
+          try {
+            const result = await this.persistOnlyOfficeSave(session, body.url, body.status, matching);
+            session.unconfirmed = !result.ok;
+            if (matching) pending.finish(result);
+          } catch (error) {
+            session.unconfirmed = true;
+            if (matching) pending.finish({ ok: false, message: "Failed to persist the editor file." });
+            throw error;
+          }
+        } else if (matching) {
+          pending.finish({ ok: false, message: "ONLYOFFICE did not provide a saved document." });
         }
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: 0 }));
@@ -897,7 +976,8 @@ export class LocalBridgeServer {
     session: OnlyOfficeSession,
     downloadUrl: string,
     status: number = 2,
-  ): Promise<void> {
+    confirmedRequest = false,
+  ): Promise<SaveResult> {
     const settings = await this.getSettings();
     // ONLYOFFICE may report a downloadUrl pointing to the proxy host (e.g. 100.64.0.10:<port>/cache/...);
     // rewrite back to direct local upstream if it points to our own bridge port to avoid hairpin issues.
@@ -915,151 +995,108 @@ export class LocalBridgeServer {
       // keep original
     }
 
-    const res = await fetch(fetchUrl);
+    // Files can finish downloading out of order. Never let a slow earlier
+    // callback overwrite a subsequent save or inherit a later patch acknowledgement.
+    const requestedVersion = session.diskVersion;
+    const res = await fetch(fetchUrl, { signal: AbortSignal.timeout(15000) as never });
     if (!res.ok) {
       throw new Error(`Failed to fetch saved document from ONLYOFFICE: HTTP ${res.status}`);
     }
-    const nextBytes = Buffer.from(await res.arrayBuffer());
-    if (nextBytes.length === 0) return;
-
-    await this.withFileLock(session.absPath, async () => {
-      const stNow = await stat(session.absPath);
-      const currentDiskVersion = makeFileVersion(stNow.size, stNow.mtimeMs);
-      const latestKey = this.latestSessionKeyByPath.get(session.absPath);
-      const isStaleDisk = currentDiskVersion !== session.diskVersion;
-      const isSupersededKey =
-        session.superseded || (latestKey !== undefined && latestKey !== session.sessionKey);
-
-      // HARD GUARD: If the disk file was modified after this ONLYOFFICE session opened/saved
-      // (or a newer sessionKey replaced it), NEVER overwrite the newer file on disk!
-      // Instead, inspect whether this stale session had real unsaved user comments/edits and
-      // preserve a conflict snapshot so neither the Agent's nor the user's work is ever lost.
-      if (isStaleDisk || isSupersededKey) {
-        let droppedComments: string[] = [];
-        let hadTextChanges = false;
-        if (isEditableOoxmlExt(session.ext)) {
-          try {
-            const [diskBytes, staleParsed] = await Promise.all([
-              readFile(session.absPath),
-              parseOoxmlBuffer(session.ext as DocExt, nextBytes),
-            ]);
-            const diskParsed = await parseOoxmlBuffer(session.ext as DocExt, diskBytes);
-            const diskCommentKeys = new Set(
-              diskParsed.nativeComments.map((c) => `${c.author}|${c.text.trim()}`),
-            );
-            droppedComments = staleParsed.nativeComments
-              .filter((c) => {
-                const key = `${c.author}|${c.text.trim()}`;
-                if (!c.text.trim() || diskCommentKeys.has(key)) return false;
-                return !session.servedCommentKeys || !session.servedCommentKeys.has(key);
-              })
-              .map((c) => c.text.trim());
-            if (session.servedBlocks) {
-              hadTextChanges =
-                computeBlockDiffs(session.servedBlocks, staleParsed.blocks, "onlyoffice", Date.now()).length > 0;
-            }
-          } catch {
-            // Fall through to safe snapshot if inspection fails
-            hadTextChanges = true;
-          }
-        } else {
-          hadTextChanges = true;
-        }
-
-        if (droppedComments.length > 0 || hadTextChanges) {
-          const snapshotPath = await store
-            .saveConflictSnapshot(session.workspaceRoot, session.absPath, session.relPath, nextBytes)
-            .catch(() => "");
-          await store
-            .recordStaleConflict(session.workspaceRoot, session.relPath, {
-              at: Date.now(),
-              status,
-              snapshotPath,
-              droppedComments,
-              hadTextChanges,
-            })
-            .catch(() => {});
-          console.log(
-            `[dark-doc-editor] Blocked stale ONLYOFFICE save (status=${status}) for ${session.relPath}: disk=${currentDiskVersion} !== session=${session.diskVersion}; preserved unsaved user work (comments=${droppedComments.length}, textChanged=${hadTextChanges}) at ${snapshotPath}`,
-          );
-        } else {
-          console.log(
-            `[dark-doc-editor] Blocked stale ONLYOFFICE save (status=${status}) for ${session.relPath}: disk=${currentDiskVersion} !== session=${session.diskVersion} (no unsaved user edits)`,
-          );
-        }
-        return;
-      }
-
-      const prevState = await store.readDocState(session.workspaceRoot, session.relPath);
-      let beforeBlocks = prevState.baselineBlocks;
-      let diskCommentsSig: string | null = null;
-      let parsedNext: Awaited<ReturnType<typeof parseOoxmlBuffer>> | null = null;
-      if (isEditableOoxmlExt(session.ext)) {
-        try {
-          const oldBytes = await readFile(session.absPath);
-          const diskParsed = await parseOoxmlBuffer(session.ext as DocExt, oldBytes);
-          // ALWAYS diff against the file currently on disk right before this ONLYOFFICE save —
-          // never against an older stale baselineBlocks, or external/Agent disk edits get falsely
-          // attributed to ONLYOFFICE as pending user edits!
-          beforeBlocks = diskParsed.blocks;
-          diskCommentsSig = diskParsed.nativeComments
-            .map((c) => `${c.id}:${c.resolved ? 1 : 0}:${c.text}`)
-            .sort()
-            .join("|");
-          parsedNext = await parseOoxmlBuffer(session.ext as DocExt, nextBytes);
-          const nextCommentsSig = parsedNext.nativeComments
-            .map((c) => `${c.id}:${c.resolved ? 1 : 0}:${c.text}`)
-            .sort()
-            .join("|");
-          const diskDiffs = computeBlockDiffs(diskParsed.blocks, parsedNext.blocks, "onlyoffice", Date.now());
-          if (diskDiffs.length === 0 && diskCommentsSig === nextCommentsSig) {
-            console.log(`[dark-doc-editor] Skipped no-op ONLYOFFICE save for ${session.relPath} (matches disk)`);
-            return;
-          }
-        } catch {
-          // Proceed with normal save if inspection fails
-        }
-      }
-
-      if (settings.autoBackup) {
-        await store.backupDocument(session.workspaceRoot, session.absPath, session.relPath).catch(() => {});
-      }
-
-      await store.atomicWriteFile(session.absPath, nextBytes);
+    const bytes = Buffer.from(await res.arrayBuffer());
+    if (!bytes.length) throw new Error("Empty ONLYOFFICE save");
+    return withFileLock(session.absPath, async () => {
       const st = await stat(session.absPath);
-      const newVersion = makeFileVersion(st.size, st.mtimeMs);
-
-      // Advance diskVersion for this session (and any sibling tab sharing the exact same sessionKey)
-      // and record that this disk write came from ONLYOFFICE so the frontend won't self-reload.
-      const nextCommentKeys = parsedNext
-        ? new Set(parsedNext.nativeComments.map((c) => `${c.author}|${c.text.trim()}`))
-        : undefined;
-      for (const s of this.ooSessions.values()) {
-        if (!s.superseded && s.absPath === session.absPath && s.sessionKey === session.sessionKey) {
-          s.diskVersion = newVersion;
-          if (parsedNext) s.servedBlocks = parsedNext.blocks;
-          if (nextCommentKeys) s.servedCommentKeys = nextCommentKeys;
-        }
-      }
-      this.lastSavedByPath.set(session.absPath, {
-        version: newVersion,
-        sessionKey: session.sessionKey,
-        at: Date.now(),
-      });
+      const version = makeFileVersion(st.size, st.mtimeMs);
+      const current = () => !!this.activeSession(session.absPath, session.sessionKey) && !session.superseded;
+      const stale = version !== session.diskVersion || !current();
+      const advanced = session.diskVersion !== requestedVersion;
+      const state = await store.readDocState(session.workspaceRoot, session.relPath);
+      const diskBytes = await readFile(session.absPath);
+      let disk: ParsedDocx | null = null, next: ParsedDocx | null = null;
+      let nextBytes: Buffer = bytes;
+      let reload = false;
+      const preserve = async (): Promise<SaveResult> => {
+        const keys = new Set(disk?.nativeComments.map(c => c.author + "|" + c.text.trim()));
+        const droppedComments = (next?.nativeComments ?? []).filter(c => {
+          const k = c.author + "|" + c.text.trim();
+          return c.text.trim() && !keys.has(k) && !session.servedCommentKeys?.has(k);
+        }).map(c => c.text.trim());
+        // A conflict copy is the only durable copy of the editor's changes. Never
+        // claim success, nor acknowledge storage to the caller, if this write fails.
+        const snapshotPath = await store.saveConflictSnapshot(session.workspaceRoot, session.absPath, session.relPath, bytes);
+        const hadTextChanges = !next || !session.servedBlocks ||
+          computeBlockDiffs(session.servedBlocks, next.blocks, "onlyoffice", Date.now()).length > 0;
+        await store.recordStaleConflict(session.workspaceRoot, session.relPath, {
+          at: Date.now(), status, snapshotPath, droppedComments, hadTextChanges,
+        });
+        console.log(`[dark-doc-editor] Blocked stale ONLYOFFICE save (status=${status}) for ${session.relPath}; preserved ${snapshotPath}`);
+        return { ok: false, snapshotPath, message: "Edits saved separately: " + snapshotPath };
+      };
 
       if (isEditableOoxmlExt(session.ext)) {
         try {
-          const parsed = parsedNext ?? (await parseOoxmlBuffer(session.ext as DocExt, nextBytes));
-          const diffs = computeBlockDiffs(beforeBlocks, parsed.blocks, "onlyoffice", Date.now());
-          if (diffs.length > 0) {
-            await store.appendUserEdits(session.workspaceRoot, session.relPath, diffs, newVersion, parsed.blocks);
-          } else {
-            await store.updateBaseline(session.workspaceRoot, session.relPath, newVersion, parsed.blocks, undefined, null);
-          }
+          disk = await parseOoxmlBuffer(session.ext as DocExt, diskBytes);
+          next = await parseOoxmlBuffer(session.ext as DocExt, bytes);
         } catch {
-          // Non-fatal
+          return preserve();
         }
       }
+
+      const patch = state.lastAgentPatch;
+      const verified = session.ext === "docx" && current() && disk &&
+        validatePatch(session.servedBlocks, session.diskVersion, disk, version, patch);
+      const alreadySaved = diskBytes.equals(bytes) || (disk && next && sameDocument(disk, next));
+      if (alreadySaved && (advanced || stale || diskBytes.equals(bytes) || session.patchGuard)) {
+        // Don't warn about the AI edits themselves. Do not give a superseded
+        // session permission to write to the new document in the future.
+        if (verified && patch) this.updateSession(session, version, disk, patch);
+        return { ok: true, message: "Document matches disk." };
+      }
+      if (advanced) return preserve();
+      if (stale) {
+        const merged = verified && patch && disk && next && session.servedBlocks
+          ? await mergeOfficeText(session.servedBlocks, disk, next, bytes, patch).catch(() => null)
+          : null;
+        if (!merged) return preserve();
+        next = merged.parsed;
+        nextBytes = merged.bytes;
+        reload = merged.reload;
+      } else if (!confirmedRequest && session.patchGuard && next) {
+        // A close/auto-save may have been queued BEFORE the patch acknowledgement.
+        const text = new Map(next.blocks.map(b => [b.id, b.text]));
+        if (session.patchGuard.patches.some(p => p.before !== p.after && text.get(p.blockId) === p.before)) {
+          return preserve();
+        }
+      }
+
+      if (settings.autoBackup || stale) {
+        await store.backupDocument(session.workspaceRoot, session.absPath, session.relPath);
+      }
+      const latest = await stat(session.absPath);
+      if (!current() || makeFileVersion(latest.size, latest.mtimeMs) !== version) return preserve();
+      await store.atomicWriteFile(session.absPath, nextBytes);
+      const saved = await stat(session.absPath);
+      const newVersion = makeFileVersion(saved.size, saved.mtimeMs);
+      if (reload) {
+        // Disk now contains both sets of edits. The old page does not contain
+        // the replayed patch and must never overwrite it with a later close.
+        for (const s of this.ooSessions.values()) {
+          if (s.absPath === session.absPath && s.sessionKey === session.sessionKey) s.superseded = true;
+        }
+      } else {
+        this.updateSession(session, newVersion, next);
+        this.lastSavedByPath.set(session.absPath, { version: newVersion, sessionKey: session.sessionKey, at: Date.now() });
+      }
+      if (disk && next) {
+        // Diff only against current disk, never against an old editor baseline.
+        const diffs = computeBlockDiffs(disk.blocks, next.blocks, "onlyoffice", Date.now());
+        if (diffs.length) {
+          await store.appendUserEdits(session.workspaceRoot, session.relPath, diffs, newVersion, next.blocks);
+        } else {
+          await store.updateBaseline(session.workspaceRoot, session.relPath, newVersion, next.blocks, undefined, null);
+        }
+      }
+      return { ok: true, message: "Document saved.", reload };
     });
   }
 
@@ -1390,6 +1427,12 @@ ${onlyOfficeLocateScript}
             step.para.RemoveAllElements();
             step.para.AddElement(nr);
           }
+          for (var check = 0; check < plan.length; check++) {
+            var item = plan[check];
+            if (norm(item.para.GetText()) !== norm(item.after)) {
+              return { ok: false, version: ver, reason: "verification" };
+            }
+          }
           return { ok: true, version: ver, appliedCount: plan.length };
         } catch (err) {
           return { ok: false, version: ver, reason: String(err && err.message ? err.message : err) };
@@ -1648,7 +1691,22 @@ ${onlyOfficeLocateScript}
 
       window.__ddeDispatchCommand = function(data) {
         if (!data || typeof data !== "object") return;
-        ${slides ? `if (data.type === "slide-marks") {
+        ${slides ? `if (data.type === "slide-focus") {
+          if (playSlides) playSlides(data);
+          return;
+        }
+        if (data.type === "slide-play" || data.type === "slide-stop") {
+          try {
+            if (playSlides) { playSlides(data); return; }
+          } catch (_) {}
+          slideEvent("slide-play-failed");
+          return;
+        }
+        if (data.type === "slide-capture") {
+          if (captureSlideArea) captureSlideArea(data);
+          return;
+        }
+        if (data.type === "slide-marks") {
           if (setSlideSelection) setSlideSelection(data.areas, data.jump);
           return;
         }

@@ -83,3 +83,16 @@ describe("Word preview pins", () => {
     }
   });
 });
+
+it("realigns only old mobile text dispatches whose size matches the cited paragraph", () => {
+  const p = page(2, "one", "two");
+  p.boxes[1]!.blockId = block.id;
+  const old = { ...note, page: 2, x: 0.45, y: 0.25, w: 0.64, h: 0.05, quote: "onetwo", targetAgentId: "agent" };
+  const manual = { ...old, coordSpace: "viewport" as const };
+  const wrong = { ...old, quote: "unrelated" };
+  const short = { ...old, h: 0.02 };
+  const repaired = previewAnnotations({ ...example, pages: [p], annotations: [old, manual, wrong, short] });
+  expect(repaired[0]).toMatchObject({ x: 0.2, y: 0.23, page: 2 });
+  expect(repaired.slice(1)).toEqual([manual, wrong, short]);
+  expect(old.x).toBe(0.45);
+});

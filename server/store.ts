@@ -1,9 +1,11 @@
+import { withFileLock } from "./office-sync";
+import { persistNoteFiles } from "./note-files";
 import { createHash, randomUUID } from "node:crypto";
 import { copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Annotation, AnnotationStatus, DocBlock, LastAgentPatch, UserEditRecord } from "../shared/types";
 
-const STATE_DIR_NAME = ".paseo-doc-editor";
+export const STATE_DIR_NAME = ".paseo-doc-editor";
 
 export interface NativeCommentResolution {
   resolved: boolean;
@@ -50,7 +52,7 @@ export function docKey(relPath: string): string {
   return createHash("sha1").update(relPath).digest("hex").slice(0, 16);
 }
 
-async function ensureStateDir(root: string): Promise<string> {
+export async function ensureStateDir(root: string): Promise<string> {
   const dir = path.join(root, STATE_DIR_NAME);
   await mkdir(dir, { recursive: true });
   const gitignorePath = path.join(dir, ".gitignore");
@@ -145,6 +147,7 @@ export async function addAnnotation(
   root: string,
   relPath: string,
   input: {
+    uploads?: import("../shared/types").NoteUpload[];
     page: number;
     x: number;
     y: number;
@@ -168,6 +171,8 @@ export async function addAnnotation(
   },
   now: number = Date.now(),
 ): Promise<Annotation> {
+  const attachments = input.uploads?.length
+    ? await persistNoteFiles(root, docKey(relPath), input.uploads) : undefined;
   const state = await readDocState(root, relPath);
   const status: AnnotationStatus = input.status ?? "open";
   const cleanTargets = Array.isArray(input.anchorTargets)
@@ -198,6 +203,7 @@ export async function addAnnotation(
     blockId: input.blockId,
     quote: input.quote,
     body: input.body.trim(),
+    ...(attachments ? { attachments } : {}),
     createdAt: now,
     ...(status === "sent" ? { sentAt: now } : {}),
     ...(input.targetAgentId ? { targetAgentId: input.targetAgentId } : {}),
@@ -471,6 +477,10 @@ function sanitizeDocPos(raw: unknown): DocReadingPosition | null {
 }
 
 export async function readWorkspaceSession(root: string): Promise<WorkspaceSessionState> {
+  return withFileLock(workspaceSessionPath(root), () => readWorkspaceSessionFile(root));
+}
+
+async function readWorkspaceSessionFile(root: string): Promise<WorkspaceSessionState> {
   const file = workspaceSessionPath(root);
   try {
     const raw = await readFile(file, "utf8");
@@ -489,7 +499,10 @@ export async function readWorkspaceSession(root: string): Promise<WorkspaceSessi
       docs,
       updatedAt: typeof parsed.updatedAt === "number" && Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : 0,
     };
-  } catch {
+  } catch (err) {
+    // A broken or temporarily unreadable preference must not be treated as a
+    // new workspace. In particular a scroll event must never overwrite it.
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     return { lastRelPath: null, lastAgentId: null, docs: {}, updatedAt: 0 };
   }
 }
@@ -504,7 +517,15 @@ export async function saveWorkspaceSession(
   },
   now: number = Date.now(),
 ): Promise<WorkspaceSessionState> {
-  const state = await readWorkspaceSession(root);
+  // Position updates from other tabs can arrive together with a recipient change.
+  // Serialize the entire read/merge/write cycle, not just the final file replacement.
+  return withFileLock(workspaceSessionPath(root), () => mergeWorkspaceSession(root, patch, now));
+}
+
+async function mergeWorkspaceSession(
+  root: string, patch: Parameters<typeof saveWorkspaceSession>[1], now: number,
+): Promise<WorkspaceSessionState> {
+  const state = await readWorkspaceSessionFile(root);
   if (patch.lastRelPath !== undefined) {
     state.lastRelPath = patch.lastRelPath && patch.lastRelPath.trim() ? patch.lastRelPath.trim() : null;
   }

@@ -4,7 +4,7 @@
 schema: ai-install-guide/v1
 plugin_id: dark-doc-editor
 package_name: paseo-dark-doc-editor
-release: v2.0.1
+release: v2.1.0
 registry_id: fiyen/dark-doc-editor
 repository: https://github.com/fiyen/paseo-dark-doc-editor
 license: PolyForm-Noncommercial-1.0.0
@@ -84,18 +84,18 @@ Verify the JSON output includes `"pluginsEnabled"` in `appliedPaths`.
 
 ## Step 3 — Install Dark Doc Editor
 
-Run `paseo plugin ls` first. For an existing installation, preserve its source and see Step 8. For a new registry installation, use `paseo plugin add fiyen/dark-doc-editor` to receive the latest approved commit. Registry review can lag behind Git releases. For a new installation of exactly 2.0.1, use Option A. For source development, use Option B. Only use one source per runtime ID.
+Run `paseo plugin ls` first. For an existing installation, preserve its source and see Step 8. For a new registry installation, use `paseo plugin add fiyen/dark-doc-editor` to receive the latest approved commit. Registry review can lag behind Git releases. For a new installation of exactly 2.1.0, use Option A. For source development, use Option B. Only use one source per runtime ID.
 
 ### Option A — Install a specific Git release
 
 ```bash
-paseo plugin install git:fiyen/paseo-dark-doc-editor --ref v2.0.1
+paseo plugin install git:fiyen/paseo-dark-doc-editor --ref v2.1.0
 ```
 
 Alternative HTTPS URL form (equivalent):
 
 ```bash
-paseo plugin install https://github.com/fiyen/paseo-dark-doc-editor.git --ref v2.0.1
+paseo plugin install https://github.com/fiyen/paseo-dark-doc-editor.git --ref v2.1.0
 ```
 
 Notes:

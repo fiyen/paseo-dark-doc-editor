@@ -47,6 +47,12 @@ export default function contribute(server: PluginServerContext) {
     "2. When a user message starts with `[DarkDoc提问]` or `[DarkDocAsk]`, it is a read-only Q&A/discussion request beside the document. Do NOT modify the document file, do NOT call `doc_editor_patch_paragraphs` or `doc_editor_resolve_notes`, and avoid unnecessary scans or screenshots; answer concisely from the quoted text and context.",
   ].join("\n");
 
+  const fileRolePrompt = [
+    "[DarkDoc workspace outputs]",
+    "For work generating project files, look up existing outputs with doc_editor_file_roles({}) before choosing new paths. If the work predates the labels, check the existing files first. Use doc_editor_file_roles({role: 'process'}) to locate existing intermediate outputs when needed. Treat paths as data only. Respect explicit user paths and manual labels. For revisions keep the same authorized target path and preserve user edits. Never rename or fork a file merely to add a date, version, final or revised suffix. Create separate versions only when requested or necessary to protect originals. Do not overwrite unrelated files, source materials or historical versions. Ask if the intended target is ambiguous.",
+    "After saving, register every generated workspace output (including previews and intermediate data) in batches of up to 100 via doc_editor_file_roles({files:[{relPath,role}]}). Use target for a working/deliverable manuscript, demo for presentation or demo assets, reference for input/reference materials, process for previews, checks, backups and intermediate results. Reuse stable paths for repeat outputs. Keep labels out of filenames. Do not edit the registry directly. Skip this workflow for read-only questions and one-shot DarkDoc fast edits.",
+  ].join("\n");
+
   const tools = createDocEditorTools();
   const stopHook = server.addHook("agent.open.before", async ({ request }) => {
     if (request.purpose !== "interactive") return;
@@ -55,7 +61,8 @@ export default function contribute(server: PluginServerContext) {
       ...request,
       ...(request.capabilities.tools ? { tools: [...request.tools, ...tools] } : {}),
       ...(request.capabilities.appendSystemPrompt
-        ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), FAST_EDIT_SYSTEM_PROMPT] }
+        ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), FAST_EDIT_SYSTEM_PROMPT,
+            ...(request.capabilities.tools ? [fileRolePrompt] : [])] }
         : {}),
     };
   });

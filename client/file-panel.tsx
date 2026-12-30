@@ -22,7 +22,6 @@ export function createDocFilePanel(client: PluginClientContext): ComponentType<P
 
     const api = useDocEditorApi(
       workspaceId,
-      null,
       () => {
         void client.openSettings?.(SETTINGS_ID);
       },
@@ -33,6 +32,7 @@ export function createDocFilePanel(client: PluginClientContext): ComponentType<P
     if (Platform.OS !== "web") {
       return (
         <NativeDocEditor
+          onOpenAgent={navigation?.openAgent ? id => navigation.openAgent({ agentId: id }) : undefined}
           theme={theme}
           layout={layout}
           workspaceId={workspaceId}

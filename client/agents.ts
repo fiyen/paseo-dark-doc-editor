@@ -40,12 +40,21 @@ export async function listWorkspaceAgents(
     entries = res.entries;
   }
 
-  const mapEntries = (raw: Entry[]): AgentOption[] =>
-    raw
-      .map((e) => e.agent)
+  const candidates = entries.map(e => e.agent);
+  // A saved recipient can be older than the first page. Fetch just that agent
+  // and apply the same workspace, archive and subagent checks as the list.
+  if (currentAgentId && !candidates.some(a => a.id === currentAgentId)) {
+    try {
+      const extra = await paseo.agents.ref(currentAgentId).refresh();
+      if (extra?.agent.id === currentAgentId) candidates.push(extra.agent);
+    } catch {
+      // Offline or archived. The UI must not silently select another chat.
+    }
+  }
+  const scoped = candidates
       .filter(
         (a) =>
-          Boolean(a.workspaceId) &&
+          a.workspaceId === workspaceId &&
           !a.archivedAt &&
           !a.internal &&
           !a.background &&
@@ -67,8 +76,6 @@ export async function listWorkspaceAgents(
         };
       });
 
-  const scoped = mapEntries(entries).filter((a) => a.isCurrentWorkspace);
-
   scoped.sort((a, b) => {
     if (a.isCurrentAgent !== b.isCurrentAgent) return a.isCurrentAgent ? -1 : 1;
     if (a.isCurrentWorkspace !== b.isCurrentWorkspace) return a.isCurrentWorkspace ? -1 : 1;
@@ -76,6 +83,28 @@ export async function listWorkspaceAgents(
   });
 
   return scoped;
+}
+
+type EditorSession = { lastAgentId?: string | null };
+
+// Keep the chosen ID even if it temporarily disappears. Only a verified
+// workspace member may be mounted as AgentChat or used for a send.
+export async function loadEditorRecipients(
+  current: string | null,
+  opener: string | null | undefined,
+  readSession: () => Promise<EditorSession | null>,
+  list: (preferred: string | null) => Promise<AgentOption[]>,
+) {
+  const saved = current ? { lastAgentId: current } : await readSession().catch(() => null);
+  // A failed preference read is different from a workspace with no preference.
+  const preferred = saved ? saved.lastAgentId || opener || null : null;
+  const agents = (await list(preferred)).filter(a => a.isCurrentWorkspace);
+  const id = preferred ?? (saved && agents.length === 1 ? agents[0]!.id : null);
+  return { agents, id };
+}
+
+export function editorRecipient(agents: readonly AgentOption[], id: string | null) {
+  return agents.find(a => a.id === id && a.isCurrentWorkspace);
 }
 
 export async function sendMessageToAgent(

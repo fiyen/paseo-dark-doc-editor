@@ -12,19 +12,19 @@ import { ActivityIndicator, Platform, Pressable, ScrollView, Text, View } from "
 import {
   type DocCategoryFilter,
   type DocFormatKind,
-  docPendingCount,
   formatDocTypeBadge,
-  formatFileSize,
   formatModifiedDateTime,
-  isTempOrBackupDoc,
+  matchesRole, docRole, type RoleFilter,
   matchesDocCategory,
   matchesDocQuery,
 } from "../shared/doc-organize";
-import { getEngineStatusRpc, listHomeRpc } from "../shared/rpc";
+import { getEngineStatusRpc, listHomeRpc, setFileRoleRpc } from "../shared/rpc";
 import { DEFAULT_SETTINGS, editorSettings } from "../shared/settings";
 import { DOC_SCREEN_ID, HOME_SCREEN_ID, SETTINGS_ID } from "./handoff";
 import { usePluginI18n } from "./i18n";
 import { ImeSafeTextInput } from "./ime-safe-input";
+import { downloadWebDocument } from "./web";
+import { DocumentPickerRow, RoleFilters, useDocumentDownload } from "./native-document-download";
 import { NativeDocEditor } from "./native-editor";
 import { useDocEditorApi } from "./panel";
 import { WebDocWorkspaceHost } from "./web-workspace";
@@ -50,7 +50,9 @@ export function createHomeScreen(client: PluginClientContext): ComponentType<Plu
     const [filter, setFilter] = useState("");
     const [filterResetSeq, setFilterResetSeq] = useState(0);
     const [category, setCategory] = useState<DocCategoryFilter>("all");
-    const [hideTemp, setHideTemp] = useState(true);
+    const [role, setRole] = useState<RoleFilter>("working");
+    const callSetRole = useRpc(setFileRoleRpc);
+    const downloads = useDocumentDownload("", true, locale, Platform.OS === "web" ? downloadWebDocument : undefined);
 
     const homeQuery = useQuery({
       queryKey: ["dark-doc-editor", "home"],
@@ -68,15 +70,11 @@ export function createHomeScreen(client: PluginClientContext): ComponentType<Plu
     const workspaces = homeQuery.data?.workspaces ?? [];
     const hasQuery = filter.trim().length > 0;
     const totalAllRawDocs = workspaces.reduce((sum, ws) => sum + ws.documents.length, 0);
-    const totalTempCount = workspaces.reduce(
-      (sum, ws) => sum + ws.documents.filter((d) => isTempOrBackupDoc(d)).length,
-      0,
-    );
-
     const baseWorkspaces = workspaces
       .map((ws) => ({
         ...ws,
         documents: ws.documents.filter((d) => {
+          if (!matchesRole(d, role, hasQuery)) return false;
           if (hasQuery) {
             return (
               matchesDocQuery(d, filter) ||
@@ -84,7 +82,6 @@ export function createHomeScreen(client: PluginClientContext): ComponentType<Plu
               ws.workspace.toLowerCase().includes(filter.trim().toLowerCase())
             );
           }
-          if (hideTemp && isTempOrBackupDoc(d)) return false;
           return true;
         }),
       }))
@@ -293,6 +290,7 @@ export function createHomeScreen(client: PluginClientContext): ComponentType<Plu
           ) : null}
         </View>
 
+        <RoleFilters theme={theme} locale={locale} value={role} onChange={setRole} />
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
           {categoryChips.map((chip) => {
             const active = category === chip.id;
@@ -323,29 +321,8 @@ export function createHomeScreen(client: PluginClientContext): ComponentType<Plu
               </Pressable>
             );
           })}
-
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setHideTemp((v) => !v)}
-            style={{
-              marginLeft: "auto",
-              paddingHorizontal: 9,
-              paddingVertical: 5,
-              borderRadius: 999,
-              borderWidth: 1,
-              borderColor: hideTemp && !hasQuery ? colors.accent : colors.border,
-              backgroundColor: hideTemp && !hasQuery ? colors.surface2 : colors.surface1,
-            }}
-          >
-            <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, fontWeight: "500" }}>
-              {hideTemp
-                ? layout.compact
-                  ? t("home.hideTempCompact")
-                  : t("home.hideTempFull", { count: totalTempCount })
-                : t("home.showTemp")}
-            </Text>
-          </Pressable>
         </View>
+        {downloads.error ? <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>{downloads.error}</Text> : null}
 
         {homeQuery.isError ? (
           <View
@@ -440,87 +417,20 @@ export function createHomeScreen(client: PluginClientContext): ComponentType<Plu
                     </Text>
                   ) : null}
                 </View>
-                {ws.documents.map((doc) => {
-                  const pending = docPendingCount(doc);
-                  const badge = formatDocTypeBadge(doc.ext);
-                  const badgeColor = kindColor(badge.kind);
-                  const isTemp = isTempOrBackupDoc(doc);
+                {[...ws.documents].sort((a, b) => Number(docRole(b) === "target") - Number(docRole(a) === "target")).map((doc) => {
+                  const id = JSON.stringify([ws.workspaceId, doc.relPath]);
                   return (
-                    <Pressable
-                      key={`${ws.workspaceId}:${doc.relPath}`}
-                      accessibilityRole="button"
-                      onPress={() =>
-                        openScreen({
-                          screenId: DOC_SCREEN_ID,
-                          params: { workspaceId: ws.workspaceId, relPath: doc.relPath },
-                        })
-                      }
-                      style={{
-                        backgroundColor: colors.surface1,
-                        borderColor: colors.border,
-                        borderWidth: 1,
-                        borderRadius: 10,
-                        paddingHorizontal: layout.compact ? 11 : 13,
-                        paddingVertical: layout.compact ? 10 : 12,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 10,
+                    <DocumentPickerRow key={id} doc={doc} theme={theme} locale={locale}
+                      badgeColor={kindColor(formatDocTypeBadge(doc.ext).kind)} current={false}
+                      busy={downloads.busyPath === id} progress={downloads.progress} disabled={downloads.busyPath !== null}
+                      onSetRole={async role => {
+                        await callSetRole({ workspaceId: ws.workspaceId, relPath: doc.relPath, role });
+                        await homeQuery.refetch();
                       }}
-                    >
-                      <View style={{ flex: 1, gap: 4 }}>
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                          <View
-                            style={{
-                              paddingHorizontal: 5,
-                              paddingVertical: 1.5,
-                              borderRadius: 4,
-                              borderWidth: 1,
-                              borderColor: badgeColor,
-                              backgroundColor: colors.surface2,
-                            }}
-                          >
-                            <Text style={{ color: badgeColor, fontSize: 10, fontWeight: "700" }}>
-                              {badge.label}
-                            </Text>
-                          </View>
-                          <Text
-                            numberOfLines={layout.compact ? 2 : 1}
-                            style={{
-                              flex: 1,
-                              color: colors.foreground,
-                              fontWeight: "600",
-                              fontSize: layout.compact ? 13.5 : 14,
-                            }}
-                          >
-                            {doc.name}
-                          </Text>
-                        </View>
-                        <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
-                          {formatModifiedDateTime(doc.mtimeMs, undefined, locale)} · {formatFileSize(doc.size)}
-                          {doc.folder ? ` · ${doc.folder}/` : ""}
-                          {isTemp ? ` · ${t("web.pickerTempBadge")}` : ""}
-                        </Text>
-                      </View>
-                      {pending > 0 ? (
-                        <View
-                          style={{
-                            paddingHorizontal: 8,
-                            paddingVertical: 3,
-                            borderRadius: 999,
-                            backgroundColor: colors.accent,
-                          }}
-                        >
-                          <Text style={{ color: colors.accentForeground, fontSize: 11.5, fontWeight: "700" }}>
-                            {t("home.pendingCount", { count: pending })}
-                          </Text>
-                        </View>
-                      ) : (
-                        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-                          {t("home.openAction")}
-                        </Text>
-                      )}
-                    </Pressable>
+                      onDownload={() => void downloads.download(doc.relPath, ws.workspaceId)}
+                      onSelect={() => openScreen({
+                        screenId: DOC_SCREEN_ID, params: { workspaceId: ws.workspaceId, relPath: doc.relPath },
+                      })} />
                   );
                 })}
               </View>
@@ -549,6 +459,7 @@ export function createDocScreen(client: PluginClientContext): ComponentType<Plug
     if (Platform.OS !== "web") {
       return (
         <NativeDocEditor
+          onOpenAgent={navigation?.openAgent ? id => navigation.openAgent({ agentId: id }) : undefined}
           theme={theme}
           layout={layout}
           workspaceId={workspaceId}
@@ -590,7 +501,6 @@ function WebDocScreen({
 
   const api = useDocEditorApi(
     workspaceId,
-    null,
     () => {
       void client.openSettings?.(SETTINGS_ID);
     },

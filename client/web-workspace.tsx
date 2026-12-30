@@ -1,4 +1,4 @@
-import { type PluginHostProps, useComposers } from "@getpaseo/plugin/client";
+import { type PluginHostProps, useAgent, useComposers } from "@getpaseo/plugin/client";
 import { AgentChat } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
@@ -20,7 +20,6 @@ export interface WebDocWorkspaceHostProps {
   initialAgentId?: string | null;
   lockedRelPath?: string | null;
   initialDarkPaper?: boolean;
-  agentStatus?: string | null;
   onRelPathChange?: (relPath: string | null) => void;
   onDirtyChange?: (dirty: boolean) => void;
   onHandle?: (handle: DocEditorHandle | null) => void;
@@ -36,6 +35,17 @@ const HIDDEN_VIEWPORT: ChatViewportState = {
   hideComposer: false,
 };
 
+function RecipientStatus({ id, handle }: {
+  id: string; handle: { current: DocEditorHandle | null };
+}) {
+  const status = useAgent(id, agent => agent.status);
+  useEffect(() => {
+    handle.current?.setAgentStatus(status ?? null);
+    return () => handle.current?.setAgentStatus(null);
+  }, [handle, id, status]);
+  return null;
+}
+
 export function WebDocWorkspaceHost({
   api,
   theme,
@@ -44,7 +54,6 @@ export function WebDocWorkspaceHost({
   initialAgentId,
   lockedRelPath,
   initialDarkPaper,
-  agentStatus,
   onRelPathChange,
   onDirtyChange,
   onHandle,
@@ -61,9 +70,12 @@ export function WebDocWorkspaceHost({
   );
   const activeComposers = typeof useComposers === "function" ? useComposers(composerSelector) : [];
   const activeComposerRef = useRef(activeComposers);
-  activeComposerRef.current = activeComposers;
+  activeComposerRef.current = chatViewport.agentId ? activeComposers : [];
 
-  const insertToNativeComposer = useCallback((text: string): boolean => {
+  const composerAgentRef = useRef(chatViewport.agentId);
+  composerAgentRef.current = chatViewport.agentId;
+  const insertToNativeComposer = useCallback((text: string, recipient: string): boolean => {
+    if (composerAgentRef.current !== recipient) return false;
     const target = activeComposerRef.current[0];
     if (!target) return false;
     try {
@@ -114,7 +126,7 @@ export function WebDocWorkspaceHost({
       onRelPathChange: (relPath) => latestRef.current.onRelPathChange?.(relPath),
       onDirtyChange: (dirty) => latestRef.current.onDirtyChange?.(dirty),
       onChatViewportChange: handleChatViewportChange,
-      onInsertToNativeComposer: (text) => latestRef.current.insertToNativeComposer(text),
+      onInsertToNativeComposer: (text, recipient) => latestRef.current.insertToNativeComposer(text, recipient),
     });
     handleRef.current = handle;
     latestRef.current.onHandle?.(handle);
@@ -126,7 +138,7 @@ export function WebDocWorkspaceHost({
       setChatViewport(HIDDEN_VIEWPORT);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, initialAgentId, lockedRelPath]);
+  }, [api, lockedRelPath]);
 
   useEffect(() => {
     handleRef.current?.setTheme(toWebTheme(theme.colors));
@@ -135,10 +147,6 @@ export function WebDocWorkspaceHost({
   useEffect(() => {
     handleRef.current?.setLocale?.(locale);
   }, [locale]);
-
-  useEffect(() => {
-    handleRef.current?.setAgentStatus(agentStatus ?? null);
-  }, [agentStatus]);
 
   const canRenderAgentChat =
     typeof AgentChat === "function" ||
@@ -153,6 +161,7 @@ export function WebDocWorkspaceHost({
     <View style={{ flex: 1, position: "relative", overflow: "hidden" }}>
       <View ref={hostRef} style={{ flex: 1, position: "relative", overflow: "hidden" }} />
 
+      {chatViewport.agentId ? <RecipientStatus id={chatViewport.agentId} handle={handleRef} /> : null}
       {chatViewport.agentId ? (
         <View
           pointerEvents={showDockedChat ? "auto" : "none"}

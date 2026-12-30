@@ -1,9 +1,11 @@
+import { docRole } from "../shared/doc-organize";
 import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
   DOC_EXTENSIONS,
   type DocExt,
+  type FileLabel,
   isHtmlExt,
   isImageExt,
   isSlideExt,
@@ -130,6 +132,7 @@ export interface ScannedDoc {
 export interface ScanDocsOptions {
   maxFiles?: number;
   maxImages?: number;
+  labels?: ReadonlyMap<string, FileLabel>;
 }
 
 export async function scanWorkspaceDocs(
@@ -138,6 +141,7 @@ export async function scanWorkspaceDocs(
 ): Promise<ScannedDoc[]> {
   const maxFiles = typeof maxOrOpts === "number" ? maxOrOpts : (maxOrOpts.maxFiles ?? 360);
   const maxImages = typeof maxOrOpts === "number" ? 120 : (maxOrOpts.maxImages ?? 120);
+  const labels = typeof maxOrOpts === "number" ? undefined : maxOrOpts.labels;
   const results: ScannedDoc[] = [];
   const realRoot = await realpath(root).catch(() => root);
   // Scan generously before sorting by mtimeMs so newly modified Word/PPT/HTML/image files are never dropped,
@@ -204,6 +208,23 @@ export async function scanWorkspaceDocs(
 
   await walk(realRoot, 0);
 
+  // A marked manuscript may fall outside the walk budget in a project with many previews.
+  if (labels?.size) {
+    const seen = new Set(results.map(d => d.relPath));
+    for (const [relPath, label] of labels) {
+      if (seen.has(relPath) || label.role === "process" || !getDocExt(relPath)) continue;
+      try {
+        const { absPath, ext } = await resolveDocPath(realRoot, relPath);
+        if (absPath !== path.resolve(realRoot, relPath)) continue;
+        const st = await stat(absPath);
+        if (!st.isFile()) continue;
+        const folder = path.posix.dirname(relPath);
+        results.push({ relPath, absPath, name: path.basename(absPath), folder: folder === "." ? "" : folder,
+          ext, size: st.size, mtimeMs: st.mtimeMs, version: makeFileVersion(st.size, st.mtimeMs) });
+      } catch { /* Stale marks do not resurrect missing files. */ }
+    }
+  }
+
   // Category-balanced retention: sort each format bucket by mtimeMs desc so thousands of images
   // never push out Word, PPT, or HTML files from the workspace list.
   const wordDocs: ScannedDoc[] = [];
@@ -217,11 +238,15 @@ export async function scanWorkspaceDocs(
     else wordDocs.push(item);
   }
 
-  const byMtimeDesc = (a: ScannedDoc, b: ScannedDoc) => b.mtimeMs - a.mtimeMs;
-  wordDocs.sort(byMtimeDesc);
-  pptDocs.sort(byMtimeDesc);
-  htmlDocs.sort(byMtimeDesc);
-  imageDocs.sort(byMtimeDesc);
+  const priority = (d: ScannedDoc) => {
+    const role = labels?.get(d.relPath)?.role ?? docRole(d);
+    return role === "target" ? 3 : role === "demo" ? 2 : role === "reference" ? 1 : role === "process" ? -1 : 0;
+  };
+  const byPriority = (a: ScannedDoc, b: ScannedDoc) => priority(b) - priority(a) || b.mtimeMs - a.mtimeMs;
+  wordDocs.sort(byPriority);
+  pptDocs.sort(byPriority);
+  htmlDocs.sort(byPriority);
+  imageDocs.sort(byPriority);
 
   const balanced = [
     ...wordDocs.slice(0, 150),
@@ -229,6 +254,6 @@ export async function scanWorkspaceDocs(
     ...htmlDocs.slice(0, 100),
     ...imageDocs.slice(0, maxImages),
   ];
-  balanced.sort(byMtimeDesc);
-  return balanced.length > maxFiles ? balanced.slice(0, maxFiles) : balanced;
+  balanced.sort(byPriority);
+  return balanced.slice(0, maxFiles).sort((a, b) => b.mtimeMs - a.mtimeMs);
 }

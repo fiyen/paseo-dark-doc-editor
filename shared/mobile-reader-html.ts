@@ -37,6 +37,7 @@ export interface MobilePagePinItem {
   w?: number;
   h?: number;
   paragraph?: { x: number; y: number; w: number; h: number };
+  textBox?: boolean;
   status: "open" | "sent" | "resolved" | "selected";
 }
 
@@ -670,6 +671,13 @@ export function buildMobilePageFrameHtml(
     layoutPageTextLayer(entry, pw, ph);
   }
 
+  function positionTextRect(div, b) {
+      div.style.left = Math.max(0, b.x * 100 - 0.3) + "%";
+      div.style.top = Math.max(0, b.y * 100 - 0.15) + "%";
+      div.style.width = Math.min(100, b.w * 100 + 0.6) + "%";
+      div.style.height = Math.max(1.2, b.h * 100 + 0.3) + "%";
+  }
+
   function renderPageHighlights(entry) {
     entry.hlEl.innerHTML = "";
     if (state.boxMode) return;
@@ -690,10 +698,7 @@ export function buildMobilePageFrameHtml(
       var b = list[k];
       var div = document.createElement("div");
       div.className = "hl-box";
-      div.style.left = Math.max(0, b.x * 100 - 0.3) + "%";
-      div.style.top = Math.max(0, b.y * 100 - 0.15) + "%";
-      div.style.width = Math.min(100, b.w * 100 + 0.6) + "%";
-      div.style.height = Math.max(1.2, b.h * 100 + 0.3) + "%";
+      positionTextRect(div, b);
       frag.appendChild(div);
     }
     entry.hlEl.appendChild(frag);
@@ -715,10 +720,13 @@ export function buildMobilePageFrameHtml(
       if (p.w && p.h && (p.status === "selected" || (p.w > 0.005 && p.h > 0.005))) {
         var boxDiv = document.createElement("div");
         boxDiv.className = "pin-box " + (p.status || "open");
-        boxDiv.style.left = (p.x * 100) + "%";
-        boxDiv.style.top = (p.y * 100) + "%";
-        boxDiv.style.width = (p.w * 100) + "%";
-        boxDiv.style.height = (p.h * 100) + "%";
+        if (p.textBox) positionTextRect(boxDiv, p);
+        else {
+          boxDiv.style.left = (p.x * 100) + "%";
+          boxDiv.style.top = (p.y * 100) + "%";
+          boxDiv.style.width = (p.w * 100) + "%";
+          boxDiv.style.height = (p.h * 100) + "%";
+        }
         frag.appendChild(boxDiv);
         // Tiny labels need all their pixels. Their number is still in the list.
         if (p.status === "selected" && p.h * height < 18) continue;
@@ -736,7 +744,8 @@ export function buildMobilePageFrameHtml(
       }
       var dot = document.createElement("div");
       dot.className = "pin-dot " + (p.status || "open");
-      dot.style.left = (p.x * 100) + "%";
+      // Keep the badge outside the first word, including when zoomed or panned.
+      dot.style.left = p.textBox ? "max(14px, calc(" + (p.x * 100) + "% - 17px))" : (p.x * 100) + "%";
       dot.style.top = (p.y * 100) + "%";
       dot.textContent = String(p.number);
       (function (pg, pinId) {

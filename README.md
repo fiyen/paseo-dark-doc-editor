@@ -1,4 +1,4 @@
-# <img src="assets/icon.png" width="44" height="44" alt=""> Dark Doc Editor 2.0 for Paseo
+# <img src="assets/icon.png" width="44" height="44" alt=""> Dark Doc Editor 2.1 for Paseo
 
 [English guide](GUIDE.md) · [中文使用指南](GUIDE.zh-CN.md) · [Release notes / 更新说明](CHANGELOG.md) · [Install / 安装](#install)
 
@@ -7,6 +7,12 @@ Review Word, WPS, PowerPoint, HTML and images beside a [Paseo](https://paseo.sh)
 在 Paseo 会话旁打开文档、演示、网页或图片。可以把图表与结论一起框给助手核对，选中一句话定向改稿，也可以边读边标记，最后一次提交。
 
 ![Dark Doc Editor 2.0 showing two selected areas and separate review notes](assets/slide-review.png)
+
+## New in 2.1 / 本版更新
+
+- **Present and review.** Start from the current slide in a compatible desktop ONLYOFFICE editor. Right-drag to capture a visible animation step. 在「放映」中单击推进动画，右键拖动框选当前画面。
+- **Find and download files.** Filter by purpose, request automatic labels from the selected chat, or mark a file yourself. 在「切换文档」中按用途筛选，点文件旁的箭头下载已保存的原件。人工标记优先。
+- **Keep review context.** Desktop notes can include attachments. The editor remembers your chosen recipient per workspace. 存为标记时可保留附件。切换 Paseo 会话不会改变手动选定的文档会话。
 
 ## Try it in a minute / 一分钟上手
 
@@ -84,10 +90,10 @@ paseo plugin update dark-doc-editor
 paseo plugin add fiyen/dark-doc-editor
 ```
 
-**New installation pinned to 2.0.1 / 按 Git 标签首次安装**
+**New installation pinned to 2.1.0 / 按 Git 标签首次安装**
 
 ```bash
-paseo plugin install git:fiyen/paseo-dark-doc-editor --ref v2.0.1
+paseo plugin install git:fiyen/paseo-dark-doc-editor --ref v2.1.0
 ```
 
 Verify with `paseo plugin ls` and reopen the file tab. Direct Git installs and registry installs have different update paths. [Paseo publishing and update rules](https://paseo.sh/docs/plugins/publishing#plugin-registry)
@@ -97,18 +103,20 @@ Verify with `paseo plugin ls` and reopen the file tab. Direct Git installs and r
 | Files | What you can do | 使用提示 |
 | --- | --- | --- |
 | DOCX | Select text, review tracked paragraphs and patch text in paragraphs and table cells | 编辑模式使用 ONLYOFFICE，审阅模式可按段落定位 |
-| PPTX | Select shapes and text, draw multiple regions, present slides and inspect speaker notes | 选中对象或右键画框，可把当前页和选区带到会话 |
+| PPTX | Play supported animations in ONLYOFFICE and select a region from the current frame | 桌面放映时可右键框住动画中的画面，手机放映使用静态页图 |
 | DOC, WPS, RTF, ODT, PPT, DPS, ODP | Preview or open in a compatible Office editor. Convert to DOCX or PPTX before structured edits | 转换后先检查版式，并保留原文件 |
 | HTML, HTM | Interact with live pages, preview printed pages and revise identifiable text blocks | 先切到目标画面再框选。动态生成的文字可能需要修改源码 |
 | PNG, JPG, JPEG, WEBP, GIF, BMP, SVG | View, select, annotate and send visual references | 具体图像修改能力取决于目标会话和可用工具 |
 
 ## Built-in Agent Tools / 内置 Agent 工具
 
-When an interactive Paseo agent opens, Dark Doc Editor registers five tools automatically:
+Dark Doc Editor registers seven tools for interactive Paseo agents that support plugin tools.
 
 | Tool | Purpose |
 | --- | --- |
-| `doc_editor_list` | List Word, WPS, and PowerPoint files in the workspace with annotation, comment, revision, and edit counts |
+| `doc_editor_list` | List supported files with their roles and review counts |
+| `doc_editor_auto_label` | Read and classify a user-requested batch of unmarked files in the selected session |
+| `doc_editor_file_roles` | Find existing target paths and label generated files in batches. Manual labels take priority. |
 | `doc_editor_read_feedback` | Read open pin annotations, native Word/PowerPoint comments, tracked changes, and user edit diffs |
 | `doc_editor_read_structure` | Inspect HTML text blocks (`h:N`), indexed `.docx` paragraphs/tables (`p:N`, `t:T:rR:cC:pP`) and `.pptx` slides/tables/notes (`s:S:sh:H:p:P`, `s:S:t:T:rR:cC:pP`, `s:S:note:p:P`) |
 | `doc_editor_patch_paragraphs` | Update text in DOCX, PPTX and HTML blocks by ID with optional one-shot annotation resolution |
@@ -166,7 +174,7 @@ Configure options in Paseo under **Settings > Plugins > Dark Doc Editor**:
 
 - The plugin runs with the daemon user's permissions. It reads workspace files, writes requested edits, and keeps review state, backups and conflicts under `.paseo-doc-editor/`. Rendered pages are cached under `~/.cache/dark-doc-editor/` on the host. Treat caches and backups as sensitive.
 - The bridge listens on host network interfaces, prefers port 18791 and uses temporary access URLs for documents. Restrict access to trusted networks. The configured ONLYOFFICE server receives files opened there. Open only trusted HTML, whose scripts and external resources may access the network.
-- Interactive agents can use five document tools and receive instructions for editing and read-only questions. Sending an instruction or invoking tools can disclose paths, file content, quoted text, images including context outside the selection, comments, diffs, attachments and tool results to the configured AI provider.
+- Interactive agents can use seven document tools and receive instructions for editing and read-only questions. Sending an instruction or invoking tools can disclose paths, file content, quoted text, images including context outside the selection, comments, diffs, attachments and tool results to the configured AI provider.
 - 插件按守护进程用户权限运行。文档服务器可接收打开的文件，HTML 脚本和外部资源可能联网。选区图、周边文字、批注和工具读取的内容可能传给模型服务商。请核对会话和文件授权，妥善保管备份、预览缓存和访问链接。
 - The managed Git build installs the locked runtime packages `jszip`, `sharp` and `html2canvas` with npm lifecycle scripts disabled. Optional Docker and font scripts can make privileged host changes. Read them before use.
 

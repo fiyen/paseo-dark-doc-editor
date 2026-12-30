@@ -11,7 +11,10 @@ import {
   convertToDocxRpc,
   deleteAnnotationRpc,
   dispatchBlockEditRpc,
+  downloadDocumentRpc,
   editBlockTextRpc,
+  reviewOfficeConflictRpc,
+  acknowledgeOfficePatchRpc,
   forceSaveOnlyofficeRpc,
   getDocumentRpc,
   getDocumentVersionRpc,
@@ -21,6 +24,9 @@ import {
   getPageImageRpc,
   getWorkspaceSessionRpc,
   listDocumentsRpc,
+  startLabelingRpc,
+  labelingProgressRpc,
+  setFileRoleRpc,
   listHomeRpc,
   prepareFeedbackRpc,
   confirmDeliveryRpc,
@@ -34,6 +40,7 @@ import {
   uploadFontFileRpc,
 } from "../shared/rpc";
 import {
+  MAX_ATTACHMENT_BYTES,
   getImageMimeType,
   isEditableBlocksExt,
   isHtmlExt,
@@ -43,7 +50,6 @@ import {
 import type { EditorSettings } from "../shared/settings";
 import {
   checkOnlyofficeHealth,
-  triggerOnlyofficeForceSave,
   type LocalBridgeServer,
 } from "./bridge";
 import { inspectFontSyncStatus, runFontSync, saveUploadedFontFile } from "./fonts";
@@ -54,6 +60,7 @@ import { detectLibreOffice, renderDocumentPages } from "./renderer";
 import {
   convertDocumentToDocx,
   editDocumentBlocks,
+  reviewOfficeConflict,
   getDocumentVersionInfo,
   listWorkspaceDocSummaries,
   loadDocumentDetail,
@@ -62,6 +69,9 @@ import {
   prepareTargetedBlockDispatch,
 } from "./service";
 import * as store from "./store";
+import { labelingProgress, startLabeling } from "./auto-label";
+import { updateFileRoles } from "./file-roles";
+import { readDocumentChunk } from "./document-download";
 import { listWorkspaces, makeFileVersion, resolveDocPath, workspaceRoot } from "./workspace";
 
 export function registerHandlers(
@@ -100,6 +110,19 @@ export function registerHandlers(
       startScriptPath: path.join(pluginRootDir, "scripts", "start-onlyoffice.sh"),
       recommendedMode,
     };
+  });
+
+  server.handle(downloadDocumentRpc, async ({ workspaceId, relPath, offset, revision }, { paseo }) =>
+    readDocumentChunk(await workspaceRoot(paseo, workspaceId), relPath, offset, revision));
+
+  server.handle(startLabelingRpc, async ({ workspaceId, agentId, files }, { paseo }) =>
+    startLabeling(await workspaceRoot(paseo, workspaceId), workspaceId, agentId, files));
+  server.handle(labelingProgressRpc, async ({ workspaceId, batchId }) => labelingProgress(workspaceId, batchId));
+
+  server.handle(setFileRoleRpc, async ({ workspaceId, relPath, role }, { paseo }) => {
+    const root = await workspaceRoot(paseo, workspaceId);
+    const [updated] = await updateFileRoles(root, [{ relPath, role }], "manual");
+    return { fileLabel: updated.fileLabel };
   });
 
   server.handle(listDocumentsRpc, async ({ workspaceId }, { paseo }) => {
@@ -218,6 +241,7 @@ export function registerHandlers(
     const root = await workspaceRoot(paseo, input.workspaceId);
     const { relPath } = await resolveDocPath(root, input.relPath);
     const annotation = await store.addAnnotation(root, relPath, {
+      uploads: input.uploads,
       page: input.page,
       x: input.x,
       y: input.y,
@@ -367,9 +391,17 @@ export function registerHandlers(
     return { removed };
   });
 
-  server.handle(forceSaveOnlyofficeRpc, async ({ sessionKey }) => {
-    const settings = await getSettings();
-    return triggerOnlyofficeForceSave(settings.onlyofficeUrl, settings.onlyofficeJwtSecret, sessionKey);
+  server.handle(reviewOfficeConflictRpc, async ({ workspaceId, relPath, at }, { paseo }) =>
+    reviewOfficeConflict(await workspaceRoot(paseo, workspaceId), relPath, at));
+
+  server.handle(acknowledgeOfficePatchRpc, async ({ workspaceId, relPath, sessionKey, version }, { paseo }) => {
+    const { absPath } = await resolveDocPath(await workspaceRoot(paseo, workspaceId), relPath);
+    return { ok: await bridge.acknowledgeOfficePatch(absPath, sessionKey, version) };
+  });
+
+  server.handle(forceSaveOnlyofficeRpc, async ({ workspaceId, relPath, sessionKey }, { paseo }) => {
+    const { absPath } = await resolveDocPath(await workspaceRoot(paseo, workspaceId), relPath);
+    return bridge.forceSave(absPath, sessionKey);
   });
 
   server.handle(getFontSyncStatusRpc, async ({ workspaceId, relPath }, { paseo }) => {
@@ -401,7 +433,7 @@ export function registerHandlers(
   server.handle(uploadChatAttachmentRpc, async ({ workspaceId, fileName, mimeType, base64 }, { paseo }) => {
     const root = await workspaceRoot(paseo, workspaceId);
     const buf = Buffer.from(base64, "base64");
-    const maxBytes = 25 * 1024 * 1024;
+    const maxBytes = MAX_ATTACHMENT_BYTES;
     if (buf.length === 0) {
       throw new Error("上传文件为空");
     }

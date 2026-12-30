@@ -113,3 +113,19 @@ describe("mobile review selections", () => {
     }
   });
 });
+
+it("dispatches the union of the highlighted rows, not the mobile tap, even after a page change", () => {
+  const boxes = [
+    { blockId: "p:23", text: "two-line", x: 0.073, y: 0.216, w: 0.87, h: 0.025 },
+    { blockId: "p:23", text: "paragraph", x: 0.073, y: 0.241, w: 0.36, h: 0.025 },
+  ];
+  const tap: MobileSelection = { page: 2, x: 0.235, y: 0.237, blockIds: ["p:23"], boxes, quote: "two-line paragraph" };
+  const target = groupSelections([tap])!;
+  expect(target).toMatchObject({ page: 2, x: 0.073, y: 0.216 });
+  expect(target.w).toBeCloseTo(0.87);
+  expect(target.h).toBeCloseTo(0.05);
+  expect(target.x + target.w!).toBeLessThan(1);
+  expect(groupSelections([{ ...tap, x: 0.84, y: 0.226 }])).toEqual(target);
+  expect(groupSelections([{ ...tap, boxes: [boxes[1]!], isFree: true }])?.y).toBe(0.241);
+  expect(groupSelections([{ ...tap, isRegion: true }])?.x).toBe(0.235);
+});

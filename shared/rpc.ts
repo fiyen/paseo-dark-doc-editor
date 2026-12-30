@@ -2,11 +2,15 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import {
   annotationSchema,
+  noteUploadSchema,
+  preparedNoteFileSchema,
   deliverySchema,
   regionsSchema,
   visualBundleSchema,
   annotationStatusSchema,
   docSummarySchema,
+  fileRoleSchema,
+  fileLabelSchema,
   documentDetailSchema,
   engineStatusSchema,
   fontSyncStatusSchema,
@@ -26,6 +30,53 @@ export const getEngineStatusRpc = defineRpc({
   name: "doc_editor.get_engine_status",
   input: z.object({}),
   output: engineStatusSchema,
+});
+
+const downloadChunkSchema = z.object({
+  name: z.string().min(1),
+  mimeType: z.string().min(1),
+  size: z.number().int().positive(),
+  revision: z.string().length(64),
+  offset: z.number().int().nonnegative(),
+  data: z.string().min(1),
+});
+export type DownloadChunk = z.infer<typeof downloadChunkSchema>;
+export const downloadDocumentRpc = defineRpc({
+  name: "doc_editor.download_document",
+  input: docInput.extend({
+    offset: z.number().int().nonnegative(),
+    revision: z.string().length(64).optional(),
+  }),
+  output: downloadChunkSchema,
+});
+
+const labelingProgress = z.object({
+  batchId: z.string(),
+  total: z.number().int().nonnegative(),
+  marked: z.number().int().nonnegative(),
+  skipped: z.number().int().nonnegative(),
+});
+export type LabelingProgress = z.infer<typeof labelingProgress>;
+
+export const startLabelingRpc = defineRpc({
+  name: "doc_editor.start_labeling",
+  input: workspaceInput.extend({
+    agentId: z.string().min(1),
+    files: z.array(z.object({ relPath: z.string().min(1), version: z.string().min(1) })).min(1).max(361),
+  }),
+  output: labelingProgress,
+});
+
+export const labelingProgressRpc = defineRpc({
+  name: "doc_editor.labeling_progress",
+  input: workspaceInput.extend({ batchId: z.string().min(1) }),
+  output: labelingProgress.nullable(),
+});
+
+export const setFileRoleRpc = defineRpc({
+  name: "doc_editor.set_file_role",
+  input: docInput.extend({ role: fileRoleSchema.nullable() }),
+  output: z.object({ fileLabel: fileLabelSchema.nullable() }),
 });
 
 export const listDocumentsRpc = defineRpc({
@@ -117,6 +168,7 @@ export const getDocumentVersionRpc = defineRpc({
 export const addAnnotationRpc = defineRpc({
   name: "doc_editor.add_annotation",
   input: docInput.extend({
+    uploads: z.array(noteUploadSchema).optional(),
     page: z.number().int().min(1),
     x: z.number().min(0).max(1),
     y: z.number().min(0).max(1),
@@ -216,6 +268,7 @@ export const prepareFeedbackRpc = defineRpc({
   output: z.object({
     prompt: z.string(),
     visuals: visualBundleSchema.optional(),
+    noteFiles: z.array(preparedNoteFileSchema).optional(),
     delivery: deliverySchema,
     counts: z.object({
       annotations: z.number().int(),
@@ -290,6 +343,23 @@ export const clearResolvedAnnotationsRpc = defineRpc({
   output: z.object({ removed: z.number().int() }),
 });
 
+export const reviewOfficeConflictRpc = defineRpc({
+  name: "doc_editor.review_office_conflict",
+  input: docInput.extend({ at: z.number() }),
+  output: z.object({
+    version: z.string(),
+    rows: z.array(z.object({
+      blockId: z.string(), disk: z.string(), editor: z.string(), safe: z.boolean(),
+    })),
+  }),
+});
+
+export const acknowledgeOfficePatchRpc = defineRpc({
+  name: "doc_editor.acknowledge_office_patch",
+  input: docInput.extend({ sessionKey: z.string().min(1), version: z.string().min(1) }),
+  output: z.object({ ok: z.boolean() }),
+});
+
 export const forceSaveOnlyofficeRpc = defineRpc({
   name: "doc_editor.force_save_onlyoffice",
   input: docInput.extend({
@@ -298,6 +368,8 @@ export const forceSaveOnlyofficeRpc = defineRpc({
   output: z.object({
     ok: z.boolean(),
     message: z.string(),
+    reload: z.boolean().optional(),
+    snapshotPath: z.string().optional(),
   }),
 });
 

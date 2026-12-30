@@ -88,7 +88,14 @@ export type PreferredMode = z.infer<typeof preferredModeSchema>;
 export const annotationStatusSchema = z.enum(["open", "sent", "resolved"]);
 export type AnnotationStatus = z.infer<typeof annotationStatusSchema>;
 
+export const FILE_ROLES = ["target", "demo", "reference", "process"] as const;
+export const fileRoleSchema = z.enum(FILE_ROLES);
+export type FileRole = z.infer<typeof fileRoleSchema>;
+export const fileLabelSchema = z.object({ role: fileRoleSchema, source: z.enum(["manual", "ai"]) });
+export type FileLabel = z.infer<typeof fileLabelSchema>;
+
 export const docSummarySchema = z.object({
+  fileLabel: fileLabelSchema.optional(),
   relPath: z.string(),
   name: z.string(),
   folder: z.string(),
@@ -202,7 +209,32 @@ export const regionsSchema = z.array(z.object({
 })).max(MAX_REGIONS);
 export type Region = z.infer<typeof regionsSchema>[number];
 
+// Only these references belong in document state. File bytes travel at save/send time.
+export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+const noteFileInfo = z.object({
+  fileName: z.string().min(1).max(255),
+  mimeType: z.string().min(1).max(160),
+});
+export const noteUploadSchema = noteFileInfo.extend({
+  base64: z.string().min(1).max(Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4),
+});
+export type NoteUpload = z.infer<typeof noteUploadSchema>;
+export const noteFileSchema = noteFileInfo.extend({
+  id: z.string().regex(/^[a-f0-9]{64}$/),
+  size: z.number().int().positive().max(MAX_ATTACHMENT_BYTES),
+});
+export type NoteFile = z.infer<typeof noteFileSchema>;
+export const preparedNoteFileSchema = noteFileSchema.extend({
+  note: z.number().int().positive(),
+  payload: z.discriminatedUnion("type", [
+    z.object({ type: z.literal("image"), data: z.string().min(1) }),
+    z.object({ type: z.literal("uploaded_file"), path: z.string().min(1) }),
+  ]),
+});
+export type PreparedNoteFile = z.infer<typeof preparedNoteFileSchema>;
+
 export const annotationSchema = z.object({
+  attachments: z.array(noteFileSchema).optional(),
   id: z.string(),
   number: z.number().int(),
   status: annotationStatusSchema,
@@ -232,6 +264,10 @@ export const annotationSchema = z.object({
   targetAgentTitle: z.string().optional(),
 });
 export type Annotation = z.infer<typeof annotationSchema>;
+
+export function pendingNoteFileCount(notes: readonly Annotation[]): number {
+  return notes.reduce((n, a) => n + (a.status === "open" ? a.attachments?.length ?? 0 : 0), 0);
+}
 
 /** One note number, independently projected for every region on both clients. */
 export function annotationParts(note: Annotation): Annotation[] {
@@ -269,6 +305,7 @@ export const agentPatchItemSchema = z.object({
 export type AgentPatchItem = z.infer<typeof agentPatchItemSchema>;
 
 export const lastAgentPatchSchema = z.object({
+  baseVersion: z.string().optional(),
   version: z.string(),
   at: z.number(),
   patches: z.array(agentPatchItemSchema),

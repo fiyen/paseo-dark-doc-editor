@@ -102,7 +102,14 @@ export function distinctSelections(list: readonly MobileSelection[]): MobileSele
 export function groupSelections(items: readonly MobileSelection[]): MobileSelection | null {
   const all = distinctSelections(items);
   if (all.length === 0 || all.length > MAX_REGIONS) return null;
-  if (all.length === 1) return all[0]!;
+  if (all.length === 1) {
+    const sel = all[0]!;
+    // Taps and keyboard selections have a focus point, not a rectangle origin.
+    // Use precisely the rows highlighted on THIS page, including free text ranges.
+    if (sel.isRegion || !sel.boxes.length) return sel;
+    const { x, y, w, h } = asRegion(sel);
+    return { ...sel, x, y, w, h };
+  }
   const regions = all.map(asRegion);
   const {page,x,y,w,h}=regions[0]!;
   const quote=regions.map((r,i)=>"#"+(i+1)+" "+(r.quote || r.ids?.[0] || "")).join(" / ").slice(0,980);

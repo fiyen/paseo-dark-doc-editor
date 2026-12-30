@@ -1,4 +1,4 @@
-# Dark Doc Editor 2.0 for Paseo
+# Dark Doc Editor 2.1 for Paseo
 
 Review Word, WPS, presentations, HTML and images beside a Paseo conversation. The registry ID is `fiyen/dark-doc-editor`. The manifest ID is `dark-doc-editor`. Check the installed source and actual runtime ID with `paseo plugin ls` before updating.
 
@@ -15,7 +15,7 @@ Review Word, WPS, presentations, HTML and images beside a Paseo conversation. Th
 
 - [Manifest](paseo-plugin.json) requires Paseo 0.21.6 or newer. [Package](package.json) and [lock](package-lock.json) declare jszip, html2canvas and sharp. Optional host tools include LibreOffice, Poppler, Chrome or Chromium and ONLYOFFICE.
 - [Client](index.client.tsx) contributes sidebar, command, agent and file panels, settings and `/docedit`. [Server](index.server.ts) attaches document tools and edit/question instructions to interactive agents.
-- [Tools](server/tools.ts) support discovery, reading feedback, inspecting structure, patching text blocks and resolving notes. Text-block writes support DOCX, PPTX and HTML/HTM. Use a current block ID and review the version before writing.
+- [Tools](server/tools.ts) support discovery, workspace file roles, user-requested batch labeling, reading feedback, inspecting structure, patching text blocks and resolving notes. Text-block writes support DOCX, PPTX and HTML/HTM. Use a current block ID and review the version before writing.
 - [Prompt generation](shared/prompts.ts) separates questions, revisions and batch feedback. Ask mode requests read-only answers. A saved plugin note and a native document comment are separate records.
 - [Visual delivery](client/visual-delivery.ts) associates captures with numbered selections. Check for missing previews. Never treat a placeholder coordinate as a verified page.
 - [Settings](shared/settings.ts) are host scoped. [Bridge](server/bridge.ts) serves document sessions. Restrict network access and keep all secrets and session URLs out of reports.

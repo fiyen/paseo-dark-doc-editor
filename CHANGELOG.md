@@ -1,5 +1,23 @@
 # Dark Doc Editor release notes / 更新说明
 
+## Dark Doc Editor 2.1.0 · 2026-12-31
+
+[中文使用指南](https://github.com/fiyen/paseo-dark-doc-editor/blob/v2.1.0/GUIDE.zh-CN.md) · [English guide](https://github.com/fiyen/paseo-dark-doc-editor/blob/v2.1.0/GUIDE.md)
+
+### 放映时框选动画，按用途整理文件
+
+- **PPT 放映**。桌面端从当前页开始播放 ONLYOFFICE 支持的动画。单击或按右方向键推进。右键拖动或按住 Alt 拖动，框住当前画面后可提问、修改或存为标记。选区按实际放映页定位，排除黑边。手机端仍使用静态页图。桌面端可在「审阅」的更多菜单中选择「静态放映」。
+- **用途筛选与自动标注**。在「切换文档」中按用途筛选，点文件旁的标签设置用途。点「自动标注」可让所选会话根据相对路径和会话内容为匹配的未标记文件分类。人工标签优先。兼容会话会收到沿用已有稿件路径的指引。
+- **下载与附件**。点文件旁的下载箭头获取已保存的原件。兼容的手机端可通过系统面板保存或分享。桌面端可将附件随选区存为标记，稍后随标记一起发送。每个附件上限 25 MB。副本保存在工作区，删除标记后仍保留。
+- **接收会话与保存**。编辑器按工作区记住手动选择的接收会话。会话不可用时暂停发送。改进了 ONLYOFFICE 保存确认和 Word 并发编辑处理，保留相互冲突的版本供核对。修正手机端 Word 段落选区与标记的对齐。
+
+### Review live slides and organize workspace files
+
+- **Present slides.** Desktop playback starts on the current slide. Click or press Right Arrow to advance supported ONLYOFFICE animations. Right-drag or Alt-drag to capture the visible frame, with the correct slide number and no black margins. Mobile uses static slides. On desktop, use **Review → More → Static slideshow** for the same fallback.
+- **Organize files.** Filter by purpose or label files manually. Auto-label asks the selected chat to classify matching unmarked files using relative paths and chat context. Manual labels take precedence. Compatible agents receive guidance to reuse existing output paths.
+- **Download and attach.** Download saved originals from the file list. Compatible mobile clients open the system share sheet. Desktop notes accept files up to 25 MB each. Sending pending notes includes their attachments. Removing a note leaves the workspace copies on disk.
+- **Keep the intended recipient and edits.** Each workspace remembers the chosen editor chat and pauses sending if it becomes unavailable. This update improves ONLYOFFICE save confirmation, preserves conflicting Word edits for comparison and corrects mobile paragraph marker alignment.
+
 ## Dark Doc Editor 2.0.1 · 2026-12-27
 
 This release adds a plugin icon and separate English and Simplified Chinese galleries. Each shows PowerPoint selection, a three-step [HTML walkthrough](https://github.com/fiyen/paseo-dark-doc-editor/blob/v2.0.1/assets/quick-start.png), a live chart, a selected image region, Word review, ONLYOFFICE editing and a simulated mobile view. The desktop images show Paseo 0.22.4 with sample content. The guides explain how to prepare WPS files for paragraph edits. Runtime code, permissions and dependencies are unchanged.

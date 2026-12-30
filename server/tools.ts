@@ -1,7 +1,10 @@
 import { readFile } from "node:fs/promises";
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { isAnnotationOpen, isEditableBlocksExt, isEditableOoxmlExt } from "../shared/types";
+import { autoLabelTool } from "./auto-label";
+import { docRole } from "../shared/doc-organize";
+import { listMarkedFiles, updateFileRoles } from "./file-roles";
+import { fileRoleSchema, isAnnotationOpen, isEditableBlocksExt, isEditableOoxmlExt } from "../shared/types";
 import { isWordParagraphPin } from "../shared/word-pins";
 import { parseOoxmlBuffer } from "./ooxml";
 import { editDocumentBlocks, listWorkspaceDocSummaries } from "./service";
@@ -17,6 +20,30 @@ function fail(message: string) {
 }
 
 export function createDocEditorTools(): AgentToolDefinition[] {
+  const rolesTool = defineAgentTool({
+    name: "doc_editor_file_roles",
+    title: "Look up and classify workspace outputs",
+    description: "Without files, find stable workspace paths by role (default all marked non-process files). With files, register generated files in one batch. No file is renamed or modified. Human labels are protected.",
+    input: z.object({
+      role: fileRoleSchema.optional().describe("For lookup only. Use target for the working manuscript."),
+      files: z.array(z.object({ relPath: z.string().min(1), role: fileRoleSchema })).min(1).max(100).optional()
+        .describe("Existing files in this workspace. Roles: target, demo, reference or process."),
+    }),
+    async execute({ role, files }, { agent }) {
+      try {
+        if (!files) {
+          const rows = await listMarkedFiles(agent.cwd, role);
+          return ok(JSON.stringify(rows), { files: rows });
+        }
+        if (role) return fail("Use role for lookup or files for registration, separately.");
+        const updated = await updateFileRoles(agent.cwd, files, "ai");
+        return ok(JSON.stringify(updated), { files: updated });
+      } catch {
+        return fail("Could not read or save labels. Check the catalog and use distinct, existing workspace-relative files.");
+      }
+    },
+  });
+
   const listTool = defineAgentTool({
     name: "doc_editor_list",
     title: "List workspace Word, PowerPoint, HTML, and image files",
@@ -30,7 +57,7 @@ export function createDocEditorTools(): AgentToolDefinition[] {
       }
       const lines = documents.map(
         (d) =>
-          `- ${d.relPath} (${d.ext}, ${Math.round(d.size / 1024)} KB) · 标记:${d.openAnnotations} · 原生批注:${d.nativeComments} · 修订:${d.trackedChanges} · 用户直接修改:${d.pendingUserEdits}`,
+          `- ${d.relPath} (${d.ext}, ${Math.round(d.size / 1024)} KB) · 用途:${docRole(d)} · 标记:${d.openAnnotations} · 原生批注:${d.nativeComments} · 修订:${d.trackedChanges} · 用户直接修改:${d.pendingUserEdits}`,
       );
       return ok(lines.join("\n"), { documents });
     },
@@ -257,5 +284,5 @@ export function createDocEditorTools(): AgentToolDefinition[] {
     },
   });
 
-  return [listTool, readFeedbackTool, readStructureTool, patchTool, resolveTool];
+  return [listTool, rolesTool, autoLabelTool, readFeedbackTool, readStructureTool, patchTool, resolveTool];
 }

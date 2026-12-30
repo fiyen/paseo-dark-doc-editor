@@ -36,12 +36,10 @@ import { previewAnnotations, type PreviewAnnotation } from "../shared/word-pins"
 import {
   type DocCategoryFilter,
   type DocFormatKind,
-  docPendingCount,
   formatDocTypeBadge,
-  formatFileSize,
-  formatModifiedDateTime,
+  formatAttachmentSize,
   groupDocsByRecency,
-  isTempOrBackupDoc,
+  matchesRole, defaultDocPath, type RoleFilter,
   matchesDocCategory,
   matchesDocQuery,
 } from "../shared/doc-organize";
@@ -56,7 +54,7 @@ import {
   getHtmlSourceRpc,
   getPageImageRpc,
   getWorkspaceSessionRpc,
-  listDocumentsRpc,
+  listDocumentsRpc, setFileRoleRpc, startLabelingRpc, labelingProgressRpc,
   prepareFeedbackRpc,
   confirmDeliveryRpc,
   saveWorkspaceSessionRpc,
@@ -72,6 +70,7 @@ import {
   isAiNativeComment,
   noteDelivery,
   annotationParts,
+  pendingNoteFileCount,
   MAX_REGIONS,
   type Region,
   type Delivery,
@@ -108,7 +107,8 @@ import {
 } from "../shared/mobile-selection";
 import { describeRegions } from "../shared/prompts";
 import { isChineseLocale } from "../shared/i18n";
-import { type AgentOption, listWorkspaceAgents, sendMessageToAgent } from "./agents";
+import { AutoLabelRun, labelCandidates, noLabelRun } from "./auto-label";
+import { type AgentOption, editorRecipient, loadEditorRecipients, listWorkspaceAgents, sendMessageToAgent } from "./agents";
 import { ImeSafeTextInput } from "./ime-safe-input";
 import { usePluginI18n } from "./i18n";
 import {
@@ -119,6 +119,7 @@ import {
   type ViewportCropRect,
   type ViewportPoint,
 } from "./native-crop-overlay";
+import { DocumentPickerRow, RoleFilters, useDocumentDownload } from "./native-document-download";
 import { NativeViewerSurface } from "./native-viewer-surface";
 import { MobileSelectionTray } from "./native-selection-tray";
 import { useMobileInsets } from "./native-insets";
@@ -134,6 +135,7 @@ interface NativeDocEditorProps {
   workspaceId: string;
   initialRelPath: string | null;
   agentId?: string;
+  onOpenAgent?: (id: string) => void;
   onBack?: () => void;
 }
 
@@ -162,6 +164,7 @@ export function NativeDocEditor({
   workspaceId,
   initialRelPath,
   agentId,
+  onOpenAgent,
   onBack,
 }: NativeDocEditorProps) {
   const colors = theme.colors;
@@ -260,7 +263,6 @@ export function NativeDocEditor({
   const liveHtmlReqSeqRef = useRef(0);
   const workspaceSessionRef = useRef<{
     lastRelPath: string | null;
-    lastAgentId?: string | null;
     docs: Record<
       string,
       {
@@ -273,7 +275,7 @@ export function NativeDocEditor({
         updatedAt: number;
       }
     >;
-  }>({ lastRelPath: null, lastAgentId: null, docs: {} });
+  }>({ lastRelPath: null, docs: {} });
   const pendingRestorePosRef = useRef<{
     relPath: string;
     page?: number;
@@ -294,7 +296,18 @@ export function NativeDocEditor({
   const [pickerQuery, setPickerQuery] = useState("");
   const [pickerQueryResetSeq, setPickerQueryResetSeq] = useState(0);
   const [pickerCategory, setPickerCategory] = useState<DocCategoryFilter>("all");
-  const [pickerHideTemp, setPickerHideTemp] = useState(true);
+  const [pickerRole, setPickerRole] = useState<RoleFilter>("working");
+  const callSetRole = useRpc(setFileRoleRpc);
+  const callStartLabeling = useRpc(startLabelingRpc);
+  const callLabelingProgress = useRpc(labelingProgressRpc);
+  const labeling = useMemo(() => new AutoLabelRun(), [workspaceId]);
+  const [labelState, setLabelState] = useState(noLabelRun);
+  const [labelRecipient, setLabelRecipient] = useState<string | null>(null);
+  const [showLabelAgents, setShowLabelAgents] = useState(false);
+  useEffect(() => {
+    setLabelState(noLabelRun);
+    return () => labeling.dispose();
+  }, [labeling]);
   const [refreshingDocs, setRefreshingDocs] = useState(false);
   const [agentPickerOpen, setAgentPickerOpen] = useState(false);
 
@@ -447,8 +460,13 @@ export function NativeDocEditor({
   } | null>(null);
 
   // Agents & composer state
-  const [agents, setAgents] = useState<AgentOption[]>([]);
-  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(agentId ?? null);
+  const [recipients, setRecipients] = useState<{ workspaceId: string; agents: AgentOption[]; id: string | null } | null>(null);
+  const agentLoadSeq = useRef(0);
+  const agents = recipients?.workspaceId === workspaceId ? recipients.agents : [];
+  const preferredAgentId = recipients?.workspaceId === workspaceId ? recipients.id : null;
+  const activeAgent = editorRecipient(agents, preferredAgentId);
+  const selectedAgentId = activeAgent?.id ?? null;
+  const recipientPrompt = t(preferredAgentId ? "common.recipientMissing" : "mobile.chooseSession");
   const [composerMode, setComposerMode] = useState<MobileComposerMode>("edit");
   const [inlineDocCompose, setInlineDocCompose] = useState<MobileComposerMode | null>(null);
   const [recentSentBanner, setRecentSentBanner] = useState<{
@@ -512,7 +530,7 @@ export function NativeDocEditor({
   );
   const mobileNativeComposers = typeof useComposers === "function" ? useComposers(mobileComposerSelector) : [];
   const mobileNativeComposersRef = useRef(mobileNativeComposers);
-  mobileNativeComposersRef.current = mobileNativeComposers;
+  mobileNativeComposersRef.current = activeAgent ? mobileNativeComposers : [];
 
   const insertTargetToNativeMobileComposer = useCallback(
     (override?: {
@@ -607,18 +625,30 @@ export function NativeDocEditor({
     [],
   );
 
-  const refreshAgentsList = useCallback(async () => {
+  const downloads = useDocumentDownload(workspaceId, docPickerOpen, locale);
+
+  const refreshAgentsList = useCallback(async (saved?: Promise<{ lastAgentId?: string | null } | null>) => {
+    const seq = ++agentLoadSeq.current;
     try {
-      const list = await listWorkspaceAgents(paseo, workspaceId, agentId, locale);
-      setAgents(list);
-      setSelectedAgentId((prev) =>
-        prev && list.some((a) => a.id === prev) ? prev : (list[0]?.id ?? null),
-      );
-      return list;
+      const result = await loadEditorRecipients(preferredAgentId, agentId,
+        () => saved ?? callGetWorkspaceSession({ workspaceId }),
+        id => listWorkspaceAgents(paseo, workspaceId, id, locale));
+      if (seq === agentLoadSeq.current) setRecipients({ workspaceId, ...result });
+      return result.agents;
     } catch {
       return [] as AgentOption[];
     }
-  }, [paseo, workspaceId, agentId, locale]);
+  }, [preferredAgentId, agentId, callGetWorkspaceSession, paseo, workspaceId, locale]);
+
+  const chooseRecipient = (id: string) => {
+    if (!editorRecipient(agents, id) || sending) return;
+    const seq = ++agentLoadSeq.current;
+    setRecipients({ workspaceId, agents, id });
+    setAgentPickerOpen(false);
+    void callSaveWorkspaceSession({ workspaceId, lastAgentId: id }).catch(() => {
+      if (seq === agentLoadSeq.current) notify(t("common.recipientNotSaved"), "error");
+    });
+  };
 
   const refreshDocsOnly = useCallback(async () => {
     setRefreshingDocs(true);
@@ -633,18 +663,21 @@ export function NativeDocEditor({
   }, [callListDocs, workspaceId]);
 
   const openDocPickerSheet = useCallback(() => {
+    setLabelRecipient(null);
+    setShowLabelAgents(false);
     setDocPickerOpen(true);
     void refreshDocsOnly();
-  }, [refreshDocsOnly]);
+    void refreshAgentsList();
+  }, [refreshDocsOnly, refreshAgentsList]);
 
   const flushWorkspaceSession = useCallback(
-    (override?: { relPath?: string | null; lastAgentId?: string | null }) => {
+    (override?: { relPath?: string | null }) => {
       if (saveSessionTimerRef.current) {
         clearTimeout(saveSessionTimerRef.current);
         saveSessionTimerRef.current = null;
       }
       const targetRel = override?.relPath !== undefined ? override.relPath : selectedPathRef.current;
-      if (!targetRel && override?.lastAgentId === undefined) return;
+      if (!targetRel) return;
       const docPos = targetRel
         ? {
             page: Math.max(1, currentPageRef.current),
@@ -662,13 +695,9 @@ export function NativeDocEditor({
           updatedAt: Date.now(),
         };
       }
-      if (override?.lastAgentId !== undefined) {
-        workspaceSessionRef.current.lastAgentId = override.lastAgentId;
-      }
       void callSaveWorkspaceSession({
         workspaceId,
         ...(targetRel ? { lastRelPath: targetRel } : {}),
-        ...(override?.lastAgentId !== undefined ? { lastAgentId: override.lastAgentId } : {}),
         ...(targetRel && docPos ? { docPath: targetRel, docPos } : {}),
       }).catch(() => {});
     },
@@ -689,6 +718,7 @@ export function NativeDocEditor({
 
   useEffect(() => {
     return () => {
+      agentLoadSeq.current++;
       flushWorkspaceSessionRef.current();
     };
   }, [workspaceId]);
@@ -802,37 +832,26 @@ export function NativeDocEditor({
       setError(null);
       try {
         const needAgents = agentsLoadedForWsRef.current !== workspaceId;
-        const [listRes, agentList, savedSession] = await Promise.all([
+        const readSession = callGetWorkspaceSession({ workspaceId }).catch(() => null);
+        const [listRes, savedSession] = await Promise.all([
           callListDocs({ workspaceId }),
-          needAgents
-            ? listWorkspaceAgents(paseo, workspaceId, agentId, locale).catch(() => [] as AgentOption[])
-            : Promise.resolve(null),
-          callGetWorkspaceSession({ workspaceId }).catch(() => null),
+          readSession,
+          needAgents ? refreshAgentsList(readSession) : null,
         ]);
         if (epoch !== loadEpoch.current) return;
         if (savedSession) {
           workspaceSessionRef.current = {
             lastRelPath: savedSession.lastRelPath,
-            lastAgentId: savedSession.lastAgentId ?? null,
             docs: { ...savedSession.docs },
           };
         }
         setDocs(listRes.documents);
-        if (agentList !== null) {
-          agentsLoadedForWsRef.current = workspaceId;
-          setAgents(agentList);
-          const sessionAgentId = savedSession?.lastAgentId ?? workspaceSessionRef.current.lastAgentId ?? null;
-          setSelectedAgentId((prev) => {
-            if (prev && agentList.some((a) => a.id === prev)) return prev;
-            if (sessionAgentId && agentList.some((a) => a.id === sessionAgentId)) return sessionAgentId;
-            return agentList[0]?.id ?? null;
-          });
-        }
+        if (needAgents) agentsLoadedForWsRef.current = workspaceId;
 
         const rememberedPath = savedSession?.lastRelPath ?? workspaceSessionRef.current.lastRelPath ?? null;
         const rememberedValid =
           rememberedPath && listRes.documents.some((d) => d.relPath === rememberedPath) ? rememberedPath : null;
-        const chosen = targetPath ?? rememberedValid ?? listRes.documents[0]?.relPath ?? null;
+        const chosen = targetPath ?? rememberedValid ?? defaultDocPath(listRes.documents) ?? null;
         if (!chosen) {
           setSelectedPath(null);
           selectedPathRef.current = null;
@@ -936,9 +955,8 @@ export function NativeDocEditor({
       callGetHtmlSource,
       callGetWorkspaceSession,
       callSaveWorkspaceSession,
-      paseo,
+      refreshAgentsList,
       workspaceId,
-      agentId,
       locale,
     ],
   );
@@ -1178,6 +1196,7 @@ export function NativeDocEditor({
     [detail, currentPage],
   );
 
+  const pendingFiles = useMemo(() => pendingNoteFileCount(detail?.annotations ?? []), [detail]);
   const openFeedbackCount = useMemo(() => {
     if (!detail) return 0;
     return (
@@ -1202,6 +1221,7 @@ export function NativeDocEditor({
       list.push({
         id: a.id, number: a.number, x: proj.x, y: proj.y, w: proj.w, h: proj.h, status: a.status,
         paragraph: a.paragraphLocation?.rect,
+        textBox: !!a.blockId && !!proj.w && !!proj.h && isWordExt(detail?.ext ?? "") && !a.coordSpace,
       });
       map.set(livePage, list);
     }
@@ -1211,7 +1231,7 @@ export function NativeDocEditor({
       map.set(r.page,list);
     });
     return map;
-  }, [markerParts,detail?.pages,markedAreas]);
+  }, [markerParts,detail?.pages,detail?.ext,markedAreas]);
 
   const pageAnns: Annotation[] = useMemo(
     () =>
@@ -2219,11 +2239,6 @@ export function NativeDocEditor({
     [canUseHtmlFrame, postToPageFrame, zoomTo],
   );
 
-  const activeAgent = useMemo(
-    () => agents.find((a) => a.id === selectedAgentId) ?? agents[0] ?? null,
-    [agents, selectedAgentId],
-  );
-
   const commitPageDraft = () => {
     editingPageRef.current = false;
     const trimmed = pageDraft.trim();
@@ -2234,8 +2249,12 @@ export function NativeDocEditor({
     jumpToPage(Number(trimmed));
   };
 
-  const sendPrepared = async (agent: string, result: {prompt: string; visuals?: import("../shared/types").VisualBundle}) => {
-    const outgoing = await visualCache.outgoing(result.prompt, result.visuals, locale);
+  const sendPrepared = async (agent: string, result: {
+    prompt: string;
+    visuals?: import("../shared/types").VisualBundle;
+    noteFiles?: import("../shared/types").PreparedNoteFile[];
+  }) => {
+    const outgoing = await visualCache.outgoing(result.prompt, result.visuals, locale, undefined, result.noteFiles);
     if (result.visuals && (selectedPathRef.current !== selectedPath ||
         detailRef.current?.version !== result.visuals.version)) throw new Error(t("review.changedSelection"));
     await sendMessageToAgent(paseo, agent, outgoing.prompt, outgoing.media);
@@ -2396,7 +2415,7 @@ export function NativeDocEditor({
     dispatchBusy.current = true;
     setSending(true);
     try {
-      const targetAgentId = agents.find(a => a.isCurrentWorkspace && a.id === selectedAgentId)?.id ?? null;
+      const targetAgentId = selectedAgentId;
       if (!targetAgentId) {
         throw new Error(t("common.noActiveAgentError"));
       }
@@ -2415,8 +2434,8 @@ export function NativeDocEditor({
             blockId: selectedTarget.blockId,
             regions: selectedTarget.regions,
             page: selectedTarget.page ?? loc?.page ?? 1,
-            x: selectedTarget.x ?? loc?.centerX ?? 0.5,
-            y: selectedTarget.y ?? loc?.centerY ?? 0.5,
+            x: selectedTarget.x ?? loc?.rect.x ?? 0.5,
+            y: selectedTarget.y ?? loc?.rect.y ?? 0.5,
             w: selectedTarget.w ?? loc?.rect.w,
             h: selectedTarget.h ?? loc?.rect.h,
             selectedText: selectedTarget.selectedText,
@@ -2458,8 +2477,8 @@ export function NativeDocEditor({
           blockId: selectedTarget.blockId,
           regions: selectedTarget.regions,
           page: selectedTarget.page ?? loc?.page ?? 1,
-          x: selectedTarget.x ?? loc?.centerX ?? 0.5,
-          y: selectedTarget.y ?? loc?.centerY ?? 0.5,
+          x: selectedTarget.x ?? loc?.rect.x ?? 0.5,
+          y: selectedTarget.y ?? loc?.rect.y ?? 0.5,
           w: selectedTarget.w ?? loc?.rect.w,
           h: selectedTarget.h ?? loc?.rect.h,
           selectedText: selectedTarget.selectedText,
@@ -2527,7 +2546,7 @@ export function NativeDocEditor({
       notify(isAsk ? t("mobile.needAskInput") : t("mobile.needEditInput"), "info");
       return;
     }
-    const targetAgentId = agents.find(a => a.isCurrentWorkspace && a.id === selectedAgentId)?.id ?? null;
+    const targetAgentId = selectedAgentId;
     if (!targetAgentId) {
       notify(t("common.noActiveAgentError"), "error");
       return;
@@ -2539,6 +2558,7 @@ export function NativeDocEditor({
     try {
       const primaryBlockId = actionTarget.blockIds[0] ?? null;
       const loc = primaryBlockId ? blockPageMap.get(primaryBlockId) : null;
+      const pageRect = loc?.page === actionTarget.page ? loc.rect : undefined;
       const effectiveHash = actionTarget.htmlHash || (!actionTarget.regions && isLiveHtmlActive ? htmlHashRef.current || undefined : undefined);
       const effectiveSr = actionTarget.scrollRatio ?? (!actionTarget.regions && isLiveHtmlActive ? scrollRatioRef.current : undefined);
       const res = await callDispatchBlock({
@@ -2548,10 +2568,10 @@ export function NativeDocEditor({
         blockId: primaryBlockId,
         regions: dispatchRegions(actionTarget, detail.version),
         page: actionTarget.page ?? loc?.page ?? 1,
-        x: actionTarget.saveX ?? actionTarget.x ?? loc?.centerX ?? 0.5,
-        y: actionTarget.saveY ?? actionTarget.y ?? loc?.centerY ?? 0.5,
-        w: actionTarget.saveW ?? actionTarget.w ?? loc?.rect.w,
-        h: actionTarget.saveH ?? actionTarget.h ?? loc?.rect.h,
+        x: actionTarget.saveX ?? actionTarget.x ?? loc?.rect.x ?? 0.5,
+        y: actionTarget.saveY ?? actionTarget.y ?? loc?.rect.y ?? 0.5,
+        w: actionTarget.saveW ?? actionTarget.w ?? pageRect?.w,
+        h: actionTarget.saveH ?? actionTarget.h ?? pageRect?.h,
         ...(effectiveHash ? { htmlHash: effectiveHash } : {}),
         ...(actionTarget.htmlPageSig ? { htmlPageSig: actionTarget.htmlPageSig } : {}),
         ...(actionTarget.coordSpace ? { coordSpace: actionTarget.coordSpace } : {}),
@@ -2661,7 +2681,8 @@ export function NativeDocEditor({
     setTab("chat");
   };
 
-  const canSwitchDoc = (!initialRelPath && docs.length > 0) || docs.length > 1 || Boolean(onBack);
+  // Even a single-file workspace needs the picker for its download button.
+  const canSwitchDoc = docs.length > 0 || !!detail || Boolean(onBack);
   const croppedActive = zoom > 1.05;
   const pageCount = Math.max(1, detail?.pages.length ?? 1);
   const docDisplayTitle = detail?.name ?? selectedPath?.split("/").pop() ?? t("app.screenTitle");
@@ -3213,7 +3234,7 @@ export function NativeDocEditor({
                 numberOfLines={1}
                 style={{ flex: 1, color: colors.foreground, fontSize: 13, fontWeight: "600" }}
               >
-                {activeAgent ? activeAgent.title : t("mobile.chooseSession")}
+                {activeAgent?.title ?? recipientPrompt}
               </Text>
               <Icon name="ChevronDown" size={14} color={colors.foregroundMuted} />
             </Pressable>
@@ -3282,16 +3303,17 @@ export function NativeDocEditor({
               >
                 <Text numberOfLines={1} style={{ flex: 1, color: colors.foreground, fontSize: 12 }}>
                   {t("web.pendingBarText", { count: openFeedbackCount })}
+                  {pendingFiles > 0 ? t("web.attachBadge", { count: pendingFiles }) : null}
                 </Text>
                 <Pressable
-                  disabled={sending || agents.length === 0}
+                  disabled={sending || !activeAgent}
                   onPress={() => void handleSendToAgent(true)}
                   style={{
                     paddingHorizontal: 10,
                     paddingVertical: 5,
                     borderRadius: 12,
                     backgroundColor: colors.accent,
-                    opacity: sending || agents.length === 0 ? 0.45 : 1,
+                    opacity: sending || !activeAgent ? 0.45 : 1,
                   }}
                 >
                   <Text style={{ color: colors.accentForeground, fontSize: 11.5, fontWeight: "700" }}>
@@ -3312,7 +3334,7 @@ export function NativeDocEditor({
                 <View style={{ flex: 1, padding: 24, alignItems: "center", justifyContent: "center", gap: 8 }}>
                   <Icon name="MessageSquare" size={24} color={colors.foregroundMuted} />
                   <Text style={{ color: colors.foregroundMuted, fontSize: 13, textAlign: "center" }}>
-                    {selectedAgentId ? t("mobile.noChatEmbed") : t("mobile.noActiveSession")}
+                    {selectedAgentId ? t("mobile.noChatEmbed") : preferredAgentId || agents.length ? recipientPrompt : t("mobile.noActiveSession")}
                   </Text>
                 </View>
               )}
@@ -3471,7 +3493,7 @@ export function NativeDocEditor({
                     </View>
 
                     <Pressable
-                      disabled={sending || agents.length === 0 || !extraInstructionHasText}
+                      disabled={sending || !activeAgent || !extraInstructionHasText}
                       onPress={() => void handleSendToAgent(false)}
                       style={{
                         height: 34,
@@ -3482,7 +3504,7 @@ export function NativeDocEditor({
                         justifyContent: "center",
                         gap: 4,
                         backgroundColor: composerMode === "ask" ? ASK_BLUE : colors.accent,
-                        opacity: sending || agents.length === 0 || !extraInstructionHasText ? 0.4 : 1,
+                        opacity: sending || !activeAgent || !extraInstructionHasText ? 0.4 : 1,
                       }}
                     >
                       <Icon
@@ -3667,7 +3689,7 @@ export function NativeDocEditor({
                             }}
                             style={{
                               position: "absolute",
-                              left: Math.max(4, ann.x * renderedPageWidth - 13),
+                              left: Math.max(4, ann.x * renderedPageWidth - (ann.blockId && ann.w && !ann.coordSpace ? 30 : 13)),
                               top: Math.max(4, ann.y * renderedPageHeight - 13),
                               width: 26,
                               height: 26,
@@ -4427,7 +4449,7 @@ export function NativeDocEditor({
                       }}
                     >
                       <Text numberOfLines={1} style={{ flex: 1, color: colors.foreground, fontSize: 10.5 }}>
-                        {activeAgent ? activeAgent.title : t("mobile.chooseSession")}
+                        {activeAgent?.title ?? recipientPrompt}
                       </Text>
                       <Icon name="ChevronDown" size={10} color={colors.foregroundMuted} />
                     </Pressable>
@@ -4475,7 +4497,7 @@ export function NativeDocEditor({
                   <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                     <View />
                     <Pressable
-                      disabled={sending || !extraInstructionHasText}
+                      disabled={sending || !activeAgent || !extraInstructionHasText}
                       onPress={() => void handleSendInlineSelection()}
                       style={{
                         height: 32,
@@ -4485,7 +4507,7 @@ export function NativeDocEditor({
                         alignItems: "center",
                         gap: 4,
                         backgroundColor: inlineDocCompose === "ask" ? ASK_BLUE : colors.accent,
-                        opacity: sending || !extraInstructionHasText ? 0.4 : 1,
+                        opacity: sending || !activeAgent || !extraInstructionHasText ? 0.4 : 1,
                       }}
                     >
                       <Icon
@@ -4654,7 +4676,7 @@ export function NativeDocEditor({
                         }}
                       >
                         <Text numberOfLines={1} style={{ flex: 1, color: colors.foreground, fontSize: 11 }}>
-                          {activeAgent ? activeAgent.title : t("mobile.chooseSession")}
+                          {activeAgent?.title ?? recipientPrompt}
                         </Text>
                         <Icon name="ChevronDown" size={11} color={colors.foregroundMuted} />
                       </Pressable>
@@ -4732,7 +4754,7 @@ export function NativeDocEditor({
                         }}
                       />
                       <Pressable
-                        disabled={sending || !extraInstructionHasText}
+                        disabled={sending || !activeAgent || !extraInstructionHasText}
                         onPress={() => void handleSendInlineSelection()}
                         style={{
                           height: 32,
@@ -4742,7 +4764,7 @@ export function NativeDocEditor({
                           alignItems: "center",
                           gap: 4,
                           backgroundColor: inlineDocCompose === "ask" ? ASK_BLUE : colors.accent,
-                          opacity: sending || !extraInstructionHasText ? 0.4 : 1,
+                          opacity: sending || !activeAgent || !extraInstructionHasText ? 0.4 : 1,
                         }}
                       >
                         <Icon
@@ -5139,6 +5161,14 @@ export function NativeDocEditor({
                             </Text>
                           ) : null}
                           <Text style={{ color: colors.foreground, fontSize: 13 }}>{ann.body}</Text>
+                          {ann.attachments?.map((file, i) => (
+                            <View key={i} style={{ flexDirection: "row", gap: 5, alignItems: "center" }}>
+                              <Icon name="Paperclip" size={13} color={colors.foregroundMuted} />
+                              <Text style={{ flex: 1, color: colors.foregroundMuted, fontSize: 12 }} numberOfLines={1}>
+                                {file.fileName} · {formatAttachmentSize(file.size)}
+                              </Text>
+                            </View>
+                          ))}
                           {ann.resolution ? (
                             <Text style={{ color: colors.statusSuccess, fontSize: 12 }}>✓ {ann.resolution}</Text>
                           ) : null}
@@ -5195,11 +5225,11 @@ export function NativeDocEditor({
                                 {hasEditDraft ? `${t("common.edit")} · ${t("mobile.draftBadge")}` : t("common.edit")}
                               </Text>
                             </Pressable>
-                            {ann.targetAgentId && agents.some(a => a.id === ann.targetAgentId) ? (
+                            {ann.targetAgentId && (onOpenAgent || ann.targetAgentId === selectedAgentId) && agents.some(a => a.id === ann.targetAgentId) ? (
                               <Pressable
                                 onPress={() => {
-                                  setSelectedAgentId(ann.targetAgentId!);
-                                  setTab("chat");
+                                  if (ann.targetAgentId === selectedAgentId) setTab("chat");
+                                  else onOpenAgent?.(ann.targetAgentId!);
                                 }}
                                 style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.surface2 }}
                               >
@@ -5413,12 +5443,12 @@ export function NativeDocEditor({
                 }}
               >
                 <Text numberOfLines={1} style={{ flex: 1, color: colors.foreground, fontSize: 12 }}>
-                  {activeAgent ? activeAgent.title : t("mobile.chooseSession")}
+                  {activeAgent?.title ?? recipientPrompt}
                 </Text>
                 <Icon name="ChevronDown" size={13} color={colors.foregroundMuted} />
               </Pressable>
               <Pressable
-                disabled={sending || agents.length === 0 || openFeedbackCount === 0}
+                disabled={sending || !activeAgent || openFeedbackCount === 0}
                 onPress={() => void handleSendToAgent(true)}
                 style={{
                   height: 36,
@@ -5427,7 +5457,7 @@ export function NativeDocEditor({
                   alignItems: "center",
                   justifyContent: "center",
                   backgroundColor: colors.accent,
-                  opacity: sending || agents.length === 0 || openFeedbackCount === 0 ? 0.4 : 1,
+                  opacity: sending || !activeAgent || openFeedbackCount === 0 ? 0.4 : 1,
                 }}
               >
                 <Text style={{ color: colors.accentForeground, fontWeight: "700", fontSize: 12.5 }}>
@@ -5587,8 +5617,8 @@ export function NativeDocEditor({
                       {
                         blockId: actionBlock.id,
                         page: loc?.page,
-                        x: loc?.centerX,
-                        y: loc?.centerY,
+                        x: loc?.rect.x,
+                        y: loc?.rect.y,
                         quote: actionBlock.text,
                       },
                       "ask",
@@ -5613,8 +5643,8 @@ export function NativeDocEditor({
                       {
                         blockId: actionBlock.id,
                         page: loc?.page,
-                        x: loc?.centerX,
-                        y: loc?.centerY,
+                        x: loc?.rect.x,
+                        y: loc?.rect.y,
                         quote: actionBlock.text,
                       },
                       "edit",
@@ -6221,14 +6251,17 @@ export function NativeDocEditor({
               return colors.accent;
             };
             const hasQuery = pickerQuery.trim().length > 0;
-            const tempCount = docs.filter((d) => isTempOrBackupDoc(d)).length;
-            const baseFiltered = docs.filter((d) => {
-              if (!matchesDocQuery(d, pickerQuery)) return false;
-              if (!hasQuery && pickerHideTemp && isTempOrBackupDoc(d) && d.relPath !== selectedPath) {
-                return false;
-              }
-              return true;
-            });
+            // An older file opened directly may fall outside the bounded recent-file list.
+            const available: DocSummary[] = detail && detail.relPath === selectedPath && !docs.some(d => d.relPath === selectedPath)
+              ? [{ relPath: detail.relPath, name: detail.name, ext: detail.ext,
+                  size: detail.size, mtimeMs: detail.mtimeMs, version: detail.version,
+                  folder: detail.relPath.split("/").slice(0, -1).join("/"), trackedChanges: detail.trackedChanges.length,
+                  openAnnotations: detail.annotations.filter(a => a.status === "open").length,
+                  nativeComments: detail.nativeComments.filter(c => !c.resolved && !c.sentToAgent && isAiNativeComment(c.text)).length,
+                  pendingUserEdits: detail.userEdits.filter(e => !e.acknowledged && !e.sentToAgent).length }, ...docs]
+              : docs;
+            const baseFiltered = available.filter(d => matchesDocQuery(d, pickerQuery) &&
+              matchesRole(d, pickerRole, hasQuery || d.relPath === selectedPath));
             const allCount = baseFiltered.length;
             let wordCount = 0;
             let pptCount = 0;
@@ -6241,7 +6274,10 @@ export function NativeDocEditor({
               else wordCount += 1;
             }
             const visibleDocs = baseFiltered.filter((d) => matchesDocCategory(d, pickerCategory));
-            const groups = groupDocsByRecency(visibleDocs, new Set(), undefined, locale);
+            const pendingLabels = labelCandidates(visibleDocs);
+            const recipient = agents.find(a => a.isCurrentWorkspace && a.id === (labelRecipient ?? selectedAgentId));
+            const canLabel = !labelState.busy && pendingLabels.length > 0 && !!recipient && !refreshingDocs;
+            const groups = groupDocsByRecency(visibleDocs, new Set(selectedPath ? [selectedPath] : []), undefined, locale);
             const catChips: Array<{ id: DocCategoryFilter; label: string; color: string }> = [
               { id: "all", label: t("home.filterAll", { count: allCount }), color: colors.accent },
               { id: "word", label: t("home.filterWord", { count: wordCount }), color: kindColor("word") },
@@ -6340,6 +6376,59 @@ export function NativeDocEditor({
                   </Pressable>
                 </View>
 
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <Pressable accessibilityRole="button" accessibilityLabel={t("mobile.switchSessionTitle")}
+                    disabled={labelState.busy}
+                    onPress={() => { setShowLabelAgents(v => !v); if (!agents.length) void refreshAgentsList(); }}
+                    style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 5, minHeight: 36 }}>
+                    <Icon name="MessageSquare" size={14} color={colors.foregroundMuted} />
+                    <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.foreground, fontSize: 12 }}>
+                      {recipient?.title ?? t("mobile.chooseSession")}
+                    </Text>
+                    <Icon name="ChevronDown" size={13} color={colors.foregroundMuted} />
+                  </Pressable>
+                  <Pressable accessibilityRole="button" accessibilityState={{ disabled: !canLabel, busy: labelState.busy }}
+                    accessibilityHint={t("auto.scope", { count: pendingLabels.length })} disabled={!canLabel}
+                    style={{ flexDirection: "row", gap: 6, alignItems: "center", minHeight: 36,
+                      paddingHorizontal: 11, borderRadius: 8, backgroundColor: colors.accent, opacity: canLabel ? 1 : 0.55 }}
+                    onPress={() => {
+                      setShowLabelAgents(false);
+                      void labeling.start({
+                        startLabeling: (agentId, files) => callStartLabeling({ workspaceId, agentId, files }),
+                        labelingProgress: batchId => callLabelingProgress({ workspaceId, batchId }),
+                        sendToAgent: (text, id) => sendMessageToAgent(paseo, id, text),
+                      }, recipient, pendingLabels, locale, (state, refresh) => {
+                        setLabelState(state);
+                        if (refresh) void refreshDocsOnly();
+                      });
+                    }}>
+                    <Icon name="WandSparkles" size={15} color={colors.accentForeground} />
+                    <Text style={{ color: colors.accentForeground, fontWeight: "600", fontSize: 12 }}>
+                      {t("auto.button") + (labelState.busy ? "…" : " (" + pendingLabels.length + ")")}
+                    </Text>
+                  </Pressable>
+                </View>
+                {showLabelAgents ? (
+                  <View style={{ gap: 3 }}>
+                    {!agents.length ? <Text style={{ color: colors.foregroundMuted }}>{t("mobile.noActiveSession")}</Text> : null}
+                    {agents.filter(a => a.isCurrentWorkspace).map(a => (
+                      <Pressable key={a.id} accessibilityRole="button" onPress={() => {
+                        setLabelRecipient(a.id);
+                        setShowLabelAgents(false);
+                      }} style={{ padding: 9, borderRadius: 6, backgroundColor: a.id === recipient?.id ? colors.surface2 : colors.surface1 }}>
+                        <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 13 }}>
+                          {a.title}{a.id === selectedAgentId ? t("common.currentTag") : ""}
+                        </Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                ) : null}
+                {labelState.message ? (
+                  <Text accessibilityLiveRegion="polite" style={{ color: labelState.error ? colors.statusDanger : colors.foregroundMuted, fontSize: 12 }}>
+                    {labelState.message}
+                  </Text>
+                ) : null}
+                <RoleFilters theme={theme} locale={locale} value={pickerRole} onChange={setPickerRole} />
                 <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
                   {catChips.map((chip) => {
                     const active = pickerCategory === chip.id;
@@ -6370,27 +6459,13 @@ export function NativeDocEditor({
                     );
                   })}
 
-                  {tempCount > 0 ? (
-                    <Pressable
-                      onPress={() => setPickerHideTemp((v) => !v)}
-                      style={{
-                        marginLeft: "auto",
-                        paddingHorizontal: 8,
-                        paddingVertical: 5,
-                        borderRadius: 999,
-                        borderWidth: 1,
-                        borderColor: pickerHideTemp && !hasQuery ? colors.accent : colors.border,
-                        backgroundColor: pickerHideTemp && !hasQuery ? colors.surface2 : colors.surface1,
-                      }}
-                    >
-                      <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
-                        {pickerHideTemp
-                          ? `${t("home.hideTempCompact")} (${tempCount})`
-                          : t("home.showTemp")}
-                      </Text>
-                    </Pressable>
-                  ) : null}
                 </View>
+
+                {downloads.error ? (
+                  <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: theme.fontSize?.sm ?? 12 }}>
+                    {downloads.error}
+                  </Text>
+                ) : null}
 
                 {groups.length === 0 ? (
                   <View
@@ -6422,87 +6497,32 @@ export function NativeDocEditor({
                           marginTop: 2,
                         }}
                       >
-                        {grp.label}
+                        {grp.id === "pinned" ? t("mobile.currentDocument") : grp.label}
                       </Text>
-                      {grp.items.map((d) => {
-                        const active = d.relPath === selectedPath;
-                        const badge = formatDocTypeBadge(d.ext);
-                        const badgeColor = kindColor(badge.kind);
-                        const pending = docPendingCount(d);
-                        const isTemp = isTempOrBackupDoc(d);
-                        return (
-                          <Pressable
-                            key={d.relPath}
-                            onPress={() => {
-                              setDocPickerOpen(false);
-                              if (d.relPath !== selectedPath) void loadListAndDoc(d.relPath);
-                            }}
-                            style={{
-                              paddingHorizontal: 11,
-                              paddingVertical: 10,
-                              borderRadius: 9,
-                              backgroundColor: active ? colors.surface2 : colors.surface1,
-                              borderWidth: 1,
-                              borderColor: active ? colors.accent : colors.border,
-                              gap: 4,
-                            }}
-                          >
-                            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                              <View
-                                style={{
-                                  paddingHorizontal: 5,
-                                  paddingVertical: 1.5,
-                                  borderRadius: 4,
-                                  borderWidth: 1,
-                                  borderColor: badgeColor,
-                                  backgroundColor: colors.surface0,
-                                }}
-                              >
-                                <Text style={{ color: badgeColor, fontSize: 9.5, fontWeight: "700" }}>
-                                  {badge.label}
-                                </Text>
-                              </View>
-                              <Text
-                                numberOfLines={2}
-                                style={{
-                                  flex: 1,
-                                  color: colors.foreground,
-                                  fontWeight: active ? "700" : "600",
-                                  fontSize: 13.5,
-                                }}
-                              >
-                                {d.name}
-                              </Text>
-                              {pending > 0 ? (
-                                <View
-                                  style={{
-                                    paddingHorizontal: 6,
-                                    paddingVertical: 2,
-                                    borderRadius: 999,
-                                    backgroundColor: colors.accent,
-                                  }}
-                                >
-                                  <Text
-                                    style={{
-                                      color: colors.accentForeground,
-                                      fontSize: 10.5,
-                                      fontWeight: "700",
-                                    }}
-                                  >
-                                    {t("home.pendingCount", { count: pending })}
-                                  </Text>
-                                </View>
-                              ) : null}
-                              {active ? <Icon name="Check" size={15} color={colors.accent} /> : null}
-                            </View>
-                            <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
-                              {formatModifiedDateTime(d.mtimeMs, undefined, locale)} · {formatFileSize(d.size)} ·{" "}
-                              {d.folder ? `${d.folder}/` : t("group.rootShort")}
-                              {isTemp ? ` · ${t("web.pickerTempBadge")}` : ""}
-                            </Text>
-                          </Pressable>
-                        );
-                      })}
+                      {grp.items.map((d) => (
+                        <DocumentPickerRow
+                          key={d.relPath}
+                          doc={d}
+                          theme={theme}
+                          locale={locale}
+                          current={d.relPath === selectedPath}
+                          badgeColor={kindColor(formatDocTypeBadge(d.ext).kind)}
+                          busy={downloads.busyPath === d.relPath}
+                          progress={downloads.progress}
+                          disabled={downloads.busyPath !== null || (savingBlock && d.relPath === selectedPath)}
+                          onSetRole={async role => {
+                            const { fileLabel } = await callSetRole({ workspaceId, relPath: d.relPath, role });
+                            const next = { ...d, fileLabel: fileLabel ?? undefined };
+                            setDocs(prev => prev.some(item => item.relPath === d.relPath)
+                              ? prev.map(item => item.relPath === d.relPath ? next : item) : [next, ...prev]);
+                          }}
+                          onDownload={() => void downloads.download(d.relPath)}
+                          onSelect={() => {
+                            setDocPickerOpen(false);
+                            if (d.relPath !== selectedPath) void loadListAndDoc(d.relPath);
+                          }}
+                        />
+                      ))}
                     </View>
                   ))
                 )}
@@ -6510,7 +6530,7 @@ export function NativeDocEditor({
                 <Text style={{ color: colors.foregroundMuted, fontSize: 11, textAlign: "center", marginTop: 2 }}>
                   {refreshingDocs
                     ? t("mobile.pickerRefreshing")
-                    : t("mobile.pickerFooterStats", { shown: visibleDocs.length, total: docs.length })}
+                    : t("mobile.pickerFooterStats", { shown: visibleDocs.length, total: available.length })}
                 </Text>
               </>
             );
@@ -6532,8 +6552,7 @@ export function NativeDocEditor({
                 <Pressable
                   key={a.id}
                   onPress={() => {
-                    setSelectedAgentId(a.id);
-                    setAgentPickerOpen(false);
+                    chooseRecipient(a.id);
                   }}
                   style={{
                     padding: 11,
@@ -6779,8 +6798,8 @@ export function NativeDocEditor({
                         {
                           blockId: c.blockId,
                           page: loc?.page,
-                          x: loc?.centerX,
-                          y: loc?.centerY,
+                          x: loc?.rect.x,
+                          y: loc?.rect.y,
                           selectedText: c.quotedText || undefined,
                           quote: blk?.text || c.quotedText || c.text,
                         },
@@ -6806,8 +6825,8 @@ export function NativeDocEditor({
                         {
                           blockId: c.blockId,
                           page: loc?.page,
-                          x: loc?.centerX,
-                          y: loc?.centerY,
+                          x: loc?.rect.x,
+                          y: loc?.rect.y,
                           selectedText: c.quotedText || undefined,
                           quote: blk?.text || c.quotedText || c.text,
                         },

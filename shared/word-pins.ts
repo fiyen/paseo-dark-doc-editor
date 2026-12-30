@@ -72,11 +72,26 @@ type PreviewDoc = Pick<DocumentDetail, "ext" | "pages" | "blocks" | "annotations
 
 export function previewAnnotations(doc: PreviewDoc | null | undefined): PreviewAnnotation[] {
   if (!doc) return [];
-  if (!doc.annotations.some(a => isWordParagraphPin(doc.ext, a))) return doc.annotations;
-  const find = indexLines(doc.pages);
+  if (!isWordExt(doc.ext)) return doc.annotations;
+  const find = doc.annotations.some(a => isWordParagraphPin(doc.ext, a)) ? indexLines(doc.pages) : null;
   const blocks = new Map(doc.blocks.map(b => [b.id, b]));
   return doc.annotations.map(note => {
-    if (!isWordParagraphPin(doc.ext, note)) return note;
+    if (!isWordParagraphPin(doc.ext, note)) {
+      // Legacy mobile paragraph dispatch used tap x/y with a full paragraph's w/h.
+      // Repair only verified text anchors; never move an explicit point or visual crop.
+      if (!note.blockId || !note.w || !note.h || note.regions?.length || note.coordSpace ||
+          note.anchorSelector || !note.targetAgentId) return note;
+      const rows = doc.pages.find(p => p.page === note.page)?.boxes.filter(b => b.blockId === note.blockId);
+      if (!rows?.length) return note;
+      const r = blockLocationFromBoxes(note.page, rows).rect;
+      const text = normalizeForLocate(rows.map(b => b.text).join(""));
+      const quote = normalizeForLocate(note.quote);
+      if (!text || !quote || !(text.includes(quote) || quote.includes(text)) ||
+          Math.abs(r.w - note.w) > 0.002 || Math.abs(r.h - note.h) > 0.002 ||
+          note.x < r.x - 0.01 || note.x > r.x + r.w + 0.01 ||
+          note.y < r.y - 0.01 || note.y > r.y + r.h + 0.01) return note;
+      return { ...note, ...r };
+    }
     const block = blocks.get(note.blockId!);
     const quoted = normalizeForLocate(note.quote);
     const current = normalizeForLocate(block?.text ?? "");
@@ -85,7 +100,7 @@ export function previewAnnotations(doc: PreviewDoc | null | undefined): PreviewA
       return { ...note, paragraphLocation: null };
     }
     const quote = quoted === markup && current ? block.text : note.quote;
-    const loc = find(new Set([markup, current]), quoted);
+    const loc = find!(new Set([markup, current]), quoted);
     if (!loc) return { ...note, quote, paragraphLocation: null };
     const first = loc.boxes[0]!;
     // Align the number to the first line in the page margin, clear of the text.

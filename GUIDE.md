@@ -1,4 +1,4 @@
-# Dark Doc Editor 2.0 user guide
+# Dark Doc Editor 2.1 user guide
 
 [简体中文](GUIDE.zh-CN.md) · [Install or upgrade](README.md#install) · [Release notes](CHANGELOG.md)
 
@@ -13,6 +13,37 @@ Choose **Doc Editor** in the Paseo sidebar, filter by file type or search by nam
 ```
 
 Substitute your own filename. The files and rendering tools live on the Paseo daemon host. Check the file, selection preview and recipient above the input before sending.
+
+## Choose the editor chat
+
+Choose a chat in the editor’s chat or notes tab. The editor immediately saves that recipient for this workspace. Switching Paseo tabs, viewing an older note’s chat or choosing a different recipient for one auto-label request leaves this preference intact. Desktop and mobile restore the same workspace choice on reopen.
+
+Before you make a choice, the editor suggests the chat that opened the document. If your chosen chat becomes unavailable, sending pauses until the chat returns or you select another one.
+
+## Find files by purpose
+
+In **Switch Document** or the document home screen, use the role button next to a file to mark it as **Target**, **Demo**, **Reference** or **Process**. A lock indicates a manual choice, which AI cannot replace. **Reset to auto** clears the label. Roles follow workspace-relative paths and leave file names, content and review comments intact.
+
+- **Working files** hides process files. The picker keeps the current file, pinned files and pending work visible. Targets have their own group.
+- Search includes hidden process files. Select **Process** or **All roles** to browse them. Combine a role with any format filter.
+- Unmarked previews, dated archive folders and files under the top-level outputs and experiments folders are treated as process files. Reclassify any deliverables there as targets.
+- Interactive Paseo sessions that support tools and added instructions are prompted to look up stable paths, revise authorized targets in place and label outputs in batches. This guidance does not control other programs. Label a new path after an external rename.
+
+### Auto-label existing files
+
+In **Switch Document**, search or filter first if needed. The **Auto-label** count shows how many unmarked files match. Check the chat beside the button. It defaults to the active editor chat and can be switched to another chat in this workspace.
+
+One click queues a single request. The chat uses paths and conversation context to label files in batches. Uncertain, changed or already labeled files are skipped. The list shows progress and refreshes after completion. If the chat cannot use the Dark Doc Editor tool, check its reply before retrying.
+
+## Download originals
+
+On desktop, click the download arrow beside a file. In the picker, pending changes in the current ONLYOFFICE document must sync successfully before the transfer starts.
+
+### On your phone
+
+Tap the filename at the top to open **Switch Document**. The current file appears first. Tap the download icon beside any file to transfer it over the current Paseo connection without switching documents or opening a browser.
+
+Wait for edits to finish saving. The transfer uses the last saved original on the host. Keep the list open while the file transfers. Large files show a percentage. Choose where to save the file or which app to open it with in the system share sheet. Options vary by device and installed apps.
 
 ## Ask about an HTML chart
 
@@ -46,10 +77,14 @@ In Edit, select text in ONLYOFFICE. Check the quote and destination in the side 
 | Pick a whole object | Alt-click an identifiable PPTX shape or HTML element | The selection follows the object bounds when available |
 | Link distant areas | Hold Ctrl or ⌘ while adding areas. In Review you can change pages between selections | Up to 24 regions. Specify which are references and which should change |
 | Refine a box in Review | Drag the edges or the interior. Focus a box and press the arrow keys | Shift increases the step. Escape cancels a drag |
-| Present slides | Choose Present. Click to advance, drag to select, rotate the view or open speaker notes | Use the side panel when docked and the in-slide note popover in full screen |
+| Present slides | Choose Present in Edit or Review. Click or press Right Arrow to advance the animation or slide | Right-drag, Alt-drag or turn on box selection. Use the side panel to save a note, ask a question or request a change |
 | Review an interactive HTML presentation | Navigate to the intended step before drawing | The plugin can record route, element, animation step and scroll position. Check the target again if the page changes |
 
-Use **Edit** for native Office formatting, moving objects and Word change tracking. Use **Review** for paginated reading or cross-page selections without ONLYOFFICE. **Present** uses rendered slides. Embedded media and native PowerPoint animations may not play. Use live preview for interactive HTML.
+Use **Edit** for native Office formatting, moving objects and Word change tracking. Use **Review** for paginated reading or cross-page selections without ONLYOFFICE. Use live preview for interactive HTML.
+
+**Mark an animation step.** Desktop playback starts on the current slide in ONLYOFFICE when available. Wait for the element to appear, then draw a box to capture that part of the live frame. Hold Ctrl or ⌘ to add another region. Drawing does not advance the show. Automatic timings continue. The side panel also works in full screen. Close it to resume keyboard navigation. Esc cancels a selection in progress or exits the show. Animation and media support depend on ONLYOFFICE. If your version is incompatible, use **Review → More → Static slideshow**.
+
+Mobile and desktop installations without ONLYOFFICE use rendered slides with rotation, speaker notes and selection. This mode does not play object animations.
 
 **Insert in chat** puts a text reference into Paseo’s own composer on desktop, where you can add your own attachments. To include a selection image automatically, use the plugin's Ask or Revise action.
 
@@ -74,6 +109,10 @@ Focus the plugin panel first. The embedded editor, a web page or a text field ca
 4. Check the selection count, then choose a note, question or revision. Move the tray if it covers content in landscape. Failed pages retry automatically and can also be tapped to retry.
 
 ## Notes, comments and edits
+
+On desktop or web, select a paragraph or region and choose **Revise**. Paste an image, drop files or use the paperclip. Choose **Save Note** or press Ctrl + Shift + Enter (⌘ + Shift + Enter on macOS). Each file can be up to 25 MB. A note with only attachments is marked as reference material.
+
+The note lists file names and sizes. Copies stay in the workspace under `.paseo-doc-editor/`, outside the original document. Sending pending notes includes the associated files and their note numbers. A missing or changed copy stops the batch. Removing a note leaves saved file copies in the workspace.
 
 | Purpose | Action | What happens |
 | --- | --- | --- |

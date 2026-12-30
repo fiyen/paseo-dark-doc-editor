@@ -1,5 +1,5 @@
 import { isChineseLocale } from "../shared/i18n";
-import { liveCaptureSchema, type ChatMediaPayload, type VisualBundle } from "../shared/types";
+import { liveCaptureSchema, type ChatMediaPayload, type PreparedNoteFile, type VisualBundle } from "../shared/types";
 
 export function liveCapture(value: unknown) {
   const result = liveCaptureSchema.safeParse(value);
@@ -25,7 +25,33 @@ export class SelectionImages {
     for (const wake of this.waiting) wake();
   }
 
-  async outgoing(prompt: string, visuals: VisualBundle | undefined, locale: string, manual?: ChatMediaPayload) {
+  async outgoing(
+    prompt: string, visuals: VisualBundle | undefined, locale: string, manual?: ChatMediaPayload,
+    noteFiles?: readonly PreparedNoteFile[],
+  ) {
+    const result = await this.withSelections(prompt, visuals, locale, manual);
+    if (!noteFiles?.length) return result;
+
+    // Region crops and any manually added images already occupy the first indices.
+    const images = [...(result.media?.images ?? [])];
+    const attachments = [...(result.media?.attachments ?? [])];
+    const zh = isChineseLocale(locale);
+    const lines = noteFiles.map(({ note, payload, fileName, mimeType, size, id }) => {
+      const ref = payload.type === "image"
+        ? (zh ? "附图 " : "Image ") + images.push({ data: payload.data, mimeType })
+        : (zh ? "文件 " : "File ") + attachments.push({
+            type: "uploaded_file", id, fileName, mimeType, size, path: payload.path,
+          });
+      return (zh ? "标记 #" : "Note #") + note + " · " + ref + " · " + fileName;
+    });
+    return {
+      ...result,
+      prompt: result.prompt + "\n\n" + lines.join("\n"),
+      media: { ...(images.length ? { images } : {}), ...(attachments.length ? { attachments } : {}) },
+    };
+  }
+
+  private async withSelections(prompt: string, visuals: VisualBundle | undefined, locale: string, manual?: ChatMediaPayload) {
     if (!visuals) return { prompt, media: manual, incomplete:false };
     const ids = visuals.items.map(item=>item.live).filter((id): id is string => !!id);
     const ready = () => ids.every(id=>this.frames.has(id));

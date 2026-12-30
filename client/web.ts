@@ -1,3 +1,6 @@
+import { AutoLabelRun, labelCandidates, type AutoLabelApi, type LabelFile } from "./auto-label";
+import { transferFile, type ReadFileChunk } from "./file-transfer";
+import { FILE_ROLES, type FileLabel, type FileRole } from "../shared/types";
 import { describeRegions } from "../shared/prompts";
 import { SelectionImages, liveCapture } from "./visual-delivery";
 import type { VisualBundle } from "../shared/types";
@@ -8,6 +11,8 @@ import type {
   ChatImageAttachment,
   ChatMediaPayload,
   ChatUploadedFileAttachment,
+  NoteUpload,
+  PreparedNoteFile,
   Delivery,
   DocBlock,
   DocSummary,
@@ -36,12 +41,13 @@ import {
   docPendingCount,
   formatDocTypeBadge,
   formatExactDateTime,
+  formatAttachmentSize,
   formatFileSize,
   formatModifiedDateTime,
   formatRelativeTime,
   groupDocsByFolder,
   groupDocsByRecency,
-  isTempOrBackupDoc,
+  docRole, matchesRole, roleName, defaultDocPath, ROLE_FILTERS, type RoleFilter,
   matchesDocCategory,
   matchesDocQuery,
 } from "../shared/doc-organize";
@@ -53,6 +59,8 @@ import {
   type UiLocale,
 } from "../shared/i18n";
 import {
+  MAX_ATTACHMENT_BYTES,
+  pendingNoteFileCount,
   annotationParts,
   noteDelivery,
   isAiNativeComment,
@@ -77,7 +85,7 @@ import {
   computeSlideFitRect,
 } from "../shared/slideshow";
 import { extractOriginHost, normalizeOrigin, probeFastestBridgeOrigin } from "../shared/bridge-probe";
-import type { AgentOption } from "./agents";
+import { editorRecipient, loadEditorRecipients, type AgentOption } from "./agents";
 
 // Minimal DOM declarations so this plugin typechecks cleanly without adding "DOM" to tsconfig lib.
 interface MinimalCSSStyle {
@@ -344,7 +352,30 @@ export interface WebThemeColors {
   statusDanger: string;
 }
 
-export interface DocEditorApi {
+export async function downloadWebDocument(
+  read: ReadFileChunk, relPath: string, active: () => boolean, progress: (percent: number) => void,
+) {
+  if (Platform.OS !== "web") return;
+  const buffers: ArrayBuffer[] = [];
+  const info = await transferFile(read, relPath, active, (part, end) => {
+    const decoded = atob(part.data);
+    if (decoded.length !== end - part.offset) throw new Error("Invalid chunk");
+    const bytes = new Uint8Array(decoded.length);
+    for (let i = 0; i < decoded.length; i++) bytes[i] = decoded.charCodeAt(i);
+    buffers.push(bytes.buffer);
+  }, progress);
+  if (!info || !active()) return;
+  const url = URL.createObjectURL(new Blob(buffers, { type: info.mimeType }));
+  const link = el("a");
+  link.setAttribute("href", url);
+  link.setAttribute("download", info.name);
+  // Keep the local Blob alive while the WebView picks up the download.
+  try { link.click?.(); } finally { window.setTimeout(() => URL.revokeObjectURL(url), 60_000); }
+}
+
+export interface DocEditorApi extends AutoLabelApi {
+  readFileChunk: ReadFileChunk;
+  setFileRole(relPath: string, role: FileRole | null): Promise<{ fileLabel: FileLabel | null }>;
   getEngineStatus(): Promise<EngineStatus>;
   listDocuments(): Promise<{ documents: DocSummary[]; version: string }>;
   getDocument(
@@ -374,6 +405,7 @@ export interface DocEditorApi {
   addAnnotation(
     relPath: string,
     input: {
+      uploads?: NoteUpload[];
       page: number;
       x: number;
       y: number;
@@ -425,6 +457,7 @@ export interface DocEditorApi {
   ): Promise<{
     prompt: string;
     visuals?: VisualBundle;
+    noteFiles?: PreparedNoteFile[];
     delivery: Delivery;
     counts: { annotations: number; nativeComments: number; trackedChanges: number; userEdits: number };
   }>;
@@ -472,7 +505,12 @@ export interface DocEditorApi {
   ): Promise<void>;
   clearAcknowledgedEdits(relPath: string, opts?: { includeAll?: boolean; ids?: string[] }): Promise<void>;
   clearResolvedAnnotations?(relPath: string): Promise<void>;
-  forceSaveOnlyoffice(relPath: string, sessionKey: string): Promise<{ ok: boolean; message: string }>;
+  reviewOfficeConflict(relPath: string, at: number): Promise<{
+    version: string;
+    rows: Array<{ blockId: string; disk: string; editor: string; safe: boolean }>;
+  }>;
+  acknowledgeOfficePatch(relPath: string, sessionKey: string, version: string): Promise<{ ok: boolean }>;
+  forceSaveOnlyoffice(relPath: string, sessionKey: string): Promise<{ ok: boolean; message: string; reload?: boolean; snapshotPath?: string }>;
   getFontSyncStatus?(relPath?: string): Promise<FontSyncStatus>;
   uploadFontFile?(fileName: string, base64: string): Promise<{ savedPath: string; size: number }>;
   uploadChatAttachment?(
@@ -518,7 +556,7 @@ export interface DocEditorApi {
       blockId?: string;
     };
   }): Promise<void>;
-  listAgents(): Promise<AgentOption[]>;
+  listAgents(preferredId?: string | null): Promise<AgentOption[]>;
   sendToAgent(text: string, targetAgentId?: string, media?: ChatMediaPayload): Promise<void>;
   openAgent?(agentId: string): void;
   openSettings?(): void;
@@ -546,7 +584,7 @@ export interface DocEditorMountOptions {
   onRelPathChange?: (relPath: string | null) => void;
   onDirtyChange?: (dirty: boolean) => void;
   onChatViewportChange?: (viewport: ChatViewportState) => void;
-  onInsertToNativeComposer?: (text: string) => boolean;
+  onInsertToNativeComposer?: (text: string, recipient: string) => boolean;
 }
 
 export interface DocEditorHandle {
@@ -658,8 +696,9 @@ const EDITOR_CSS = `
   padding: 46px 12px 12px;
 }
 .dde-picker-panel {
-  width: min(600px, calc(100% - 12px));
-  max-height: min(74%, 620px);
+  width: min(750px, 100%);
+  max-height: min(88%, 680px);
+  container-type: inline-size;
   background: var(--dde-surface);
   color: var(--dde-fg);
   border: 1px solid var(--dde-border);
@@ -682,8 +721,17 @@ const EDITOR_CSS = `
   align-items: center;
   gap: 6px;
 }
-.dde-picker-search-row .dde-input {
-  flex: 1;
+.dde-picker-search-row .dde-input { flex:1; min-width:0; }
+.dde-auto-controls { display:flex; gap:6px; align-items:center; }
+.dde-auto-controls .dde-auto-recipient { width:clamp(114px,24cqw,180px); text-overflow:ellipsis; }
+.dde-auto-controls .dde-auto-label { height:30px; padding:0 10px; font-size:12px; }
+.dde-auto-controls .dde-btn.primary:hover:not(:disabled) { background:var(--dde-accent); filter:brightness(1.08); }
+.dde-auto-status { font-size:11.5px; color:var(--dde-muted); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.dde-auto-status.failed { color:var(--dde-danger); }
+@container (max-width:540px) {
+  .dde-picker-search-row { flex-wrap:wrap; }
+  .dde-auto-controls { flex:1 0 100%; order:1; }
+  .dde-auto-controls .dde-auto-recipient { flex:1; min-width:0; max-width:none; }
 }
 .dde-picker-filters {
   display: flex;
@@ -691,6 +739,56 @@ const EDITOR_CSS = `
   justify-content: space-between;
   gap: 6px;
   flex-wrap: wrap;
+}
+.dde-picker-filters .dde-group { flex-wrap:wrap; max-width:100%; }
+.dde-picker-filters .dde-btn { font-size:12px; padding:4px 7px; }
+.dde-roles {
+  display:flex; flex-wrap:wrap; align-items:center; gap:4px;
+  flex-basis:100%; padding-bottom:7px; border-bottom:1px solid var(--dde-border);
+}
+.dde-roles button {
+  display:inline-flex; gap:5px; align-items:baseline; color:var(--dde-muted);
+  border:0; padding:6px 9px; border-radius:6px; background:transparent; font:inherit;
+  font-size:12px; cursor:pointer; white-space:nowrap;
+}
+.dde-roles button span { font-size:10.5px; font-variant-numeric:tabular-nums; }
+.dde-roles button:hover { background:var(--dde-surface2); color:var(--dde-fg); }
+.dde-roles button[aria-pressed=true] {
+  font-weight:650; color:var(--dde-accent);
+  background:color-mix(in srgb, var(--dde-accent) 12%, var(--dde-surface));
+}
+.dde-roles button:last-child { margin-left:auto; }
+.dde-role-tag {
+  position:relative; display:inline-flex; align-items:center; justify-content:center; gap:5px;
+  border:1px solid var(--dde-border); background:var(--dde-bg); padding:4px 7px;
+  border-radius:6px; font-size:11px; font-weight:500; line-height:15px; white-space:nowrap;
+}
+.dde-role-tag svg { width:12px; height:12px; }
+.dde-role-tag.target { color:var(--dde-accent); font-weight:650; }
+.dde-role-tag.demo { color:var(--dde-warning); }
+.dde-role-tag.reference { color:var(--dde-fg); }
+.dde-role-tag:hover,.dde-role-tag:focus-within { border-color:var(--dde-accent); color:var(--dde-accent); }
+.dde-role-tag select { position:absolute; inset:0; width:100%; height:100%; opacity:0; cursor:pointer; }
+.dde-picker-row-meta .dde-star-btn { width:28px; height:28px; display:inline-grid; place-items:center; }
+.dde-star-btn.pinned svg { fill:currentColor; }
+.dde-star-btn.dde-download:hover,.dde-picker-row.current .dde-download { color:var(--dde-accent); }
+.dde-download:disabled { opacity:0.55; cursor:wait; font-size:10px; }
+@container (max-width:565px) {
+  .dde-picker-foot span:last-child { display:none; }
+  .dde-picker-panel .dde-picker-row { gap:4px; padding:7px 4px; }
+  .dde-picker-panel .dde-picker-row-meta { gap:2px; }
+  .dde-roles { flex-wrap:nowrap; overflow-x:auto; scrollbar-width:thin; }
+  .dde-roles button { padding:4px 6px; }
+  .dde-role-tag { padding:3px 5px; }
+  .dde-picker-filters .dde-btn { font-size:11px; padding:4px; }
+}
+@container (max-width:430px) {
+  .dde-picker-row-meta .dde-role-tag.unmarked svg { display:none; }
+  .dde-picker-row-title-wrap .dde-picker-row-title { white-space:normal; overflow-wrap:anywhere; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
+  .dde-picker-row-title-wrap { flex-wrap:wrap; }
+  .dde-picker-row-meta .dde-pill { font-size:10px; padding:2px; }
+  .dde-picker-panel .dde-picker-filters .dde-group { flex-wrap:nowrap; overflow-x:auto; }
+  .dde-picker-filters .dde-btn { white-space:nowrap; }
 }
 .dde-picker-list {
   flex: 1;
@@ -892,6 +990,10 @@ const EDITOR_CSS = `
 .dde-dot.online { background: var(--dde-success); box-shadow: 0 0 5px var(--dde-success); }
 .dde-dot.offline { background: var(--dde-muted); opacity: 0.65; }
 .dde-spacer { flex: 1; min-width: 8px; }
+.dde-toolbar .dde-play-hint {flex:1 1 auto;min-width:0;text-align:center;color:var(--dde-muted);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@container (max-width:760px) { .dde-toolbar .dde-play-hint {visibility:hidden} }
+.dde-root:fullscreen .dde-play-hint {visibility:hidden}
+.dde-root:fullscreen .dde-statusbar {display:none}
 .dde-badge {
   display: inline-flex;
   align-items: center;
@@ -1983,6 +2085,11 @@ ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 */
 const glyphs = {
+  WandSparkles: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72\"></path><path d=\"m14 7 3 3\"></path><path d=\"M5 6v4\"></path><path d=\"M19 14v4\"></path><path d=\"M10 2v2\"></path><path d=\"M7 8H3\"></path><path d=\"M21 16h-4\"></path><path d=\"M11 3H9\"></path></svg>",
+  Download: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M12 15V3\"></path><path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\"></path><path d=\"m7 10 5 5 5-5\"></path></svg>",
+  Star: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.12 2.12 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.12 2.12 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.12 2.12 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.12 2.12 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.12 2.12 0 0 0 1.597-1.16z\"></path></svg>",
+  Tag: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z\"></path><circle cx=\"7.5\" cy=\"7.5\" r=\".5\" fill=\"currentColor\"></circle></svg>",
+  LockKeyhole: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"16\" r=\"1\"></circle><rect x=\"3\" y=\"10\" width=\"18\" height=\"12\" rx=\"2\"></rect><path d=\"M7 10V7a5 5 0 0 1 10 0v3\"></path></svg>",
   "PanelRight": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"></rect><path d=\"M15 3v18\"></path></svg>",
   "Presentation": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M2 3h20\"></path><path d=\"M21 3v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V3\"></path><path d=\"m7 21 5-5 5 5\"></path></svg>",
   "Scan": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 7V5a2 2 0 0 1 2-2h2\"></path><path d=\"M17 3h2a2 2 0 0 1 2 2v2\"></path><path d=\"M21 17v2a2 2 0 0 1-2 2h-2\"></path><path d=\"M7 21H5a2 2 0 0 1-2-2v-2\"></path></svg>",
@@ -2053,7 +2160,14 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   let fontStatus: FontSyncStatus | null = null;
   let documents: DocSummary[] = [];
   let agents: AgentOption[] = [];
-  let selectedAgentId: string | null = options.initialAgentId ?? null;
+  let selectedAgentId: string | null = null;
+  let agentLoadSeq = 0;
+  let sessionRead: ReturnType<NonNullable<DocEditorApi["getWorkspaceSession"]>> | undefined;
+  // Share the initial read between document restoration and recipient restoration.
+  function readSession() {
+    if (!options.api.getWorkspaceSession) return Promise.resolve({ lastRelPath: null, lastAgentId: null, docs: {}, updatedAt: 0 });
+    return sessionRead ??= options.api.getWorkspaceSession().finally(() => { sessionRead = undefined; });
+  }
   let selectedRelPath: string | null = options.lockedRelPath ?? options.initialRelPath;
   let detail: DocumentDetail | null = null;
   let mode: EditorMode = "canvas";
@@ -2063,6 +2177,11 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   let slideshowNotesOpen = false;
   let slideshowRotated = false;
   let slideshowWheelAt = 0;
+  // A native show runs inside the existing editor. Never rebuild that frame
+  // to switch slides, open the composer or update the presentation controls.
+  let player: { page: number; total: number; sideWasOpen: boolean } | null = null;
+  let pendingPlay: { page?: number; timer: number } | null = null;
+  let slideReady = false;
   let quickPinMode = false;
   let sideTab: SideTab = "chat";
   let composerMode: ComposerMode = "edit";
@@ -2126,7 +2245,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     return !destroyed && !loading && !!detail && selectedRelPath === detail.relPath;
   }
   function activeRecipient() {
-    return agents.find(a => a.id === selectedAgentId && a.isCurrentWorkspace)?.id;
+    return editorRecipient(agents, selectedAgentId)?.id;
   }
   async function acknowledge(path: string, delivery: Delivery) {
     if (!delivery.notes.length && !delivery.edits.length && !delivery.comments.length) return;
@@ -2189,7 +2308,62 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   let ooStagingPromoteTimer: number | null = null;
   let ooStagingAbortTimer: number | null = null;
   let ooPluginReady = false;
-  let suppressOoDirtyUntil = 0;
+  let ooEditSeq = 0;
+  let patchReceipt: Promise<boolean> | null = null;
+  let savingOffice = false;
+
+  async function flushOffice(relPath: string, key: string, manual = false): Promise<boolean> {
+    const seq = ooEditSeq;
+    const stillHere = () => !destroyed && selectedRelPath === relPath && detail?.onlyofficeSessionKey === key;
+    if (!stillHere()) return false;
+    if (manual) {
+      savingOffice = true;
+      showToast(t("web.syncingOoDisk"));
+      renderToolbar();
+    }
+    try {
+      if (patchReceipt) await patchReceipt;
+      // A force request before the editor transfers recent keystrokes can
+      // otherwise return "no changes" for the PREVIOUS content.
+      const deadline = Date.now() + 6000;
+      while (stillHere() && seq === ooEditSeq && ooDirty && Date.now() < deadline) {
+        await new Promise<void>(resolve => window.setTimeout(resolve, 100));
+      }
+      if (!stillHere() || seq !== ooEditSeq) return false;
+      if (ooDirty) throw new Error(t("web.saveUnconfirmed"));
+      const result = await options.api.forceSaveOnlyoffice(relPath, key);
+      if (!stillHere()) return false;
+      if (!result.ok) {
+        ooPendingDiskFlush = true;
+        options.onDirtyChange?.(true);
+        if (result.snapshotPath) showToast(t("web.staleConflictEdits", { path: result.snapshotPath }), 9000);
+        else showToast(t("web.saveUnconfirmed"), 7000);
+        return false;
+      }
+      if (ooEditSeq !== seq || ooDirty) {
+        if (manual) showToast(t("web.saveMoreEdits"));
+        return false;
+      }
+      ooDirty = false;
+      ooPendingDiskFlush = false;
+      options.onDirtyChange?.(false);
+      if (result.reload) await seamlessReloadOnlyOffice(relPath);
+      else await refreshSideData(relPath);
+      if (manual && selectedRelPath === relPath && seq === ooEditSeq) showToast(t("web.saveVerified"));
+      return selectedRelPath === relPath && seq === ooEditSeq;
+    } catch {
+      if (stillHere()) {
+        ooPendingDiskFlush = true;
+        options.onDirtyChange?.(true);
+        showToast(t("web.saveUnconfirmed"), 7000);
+      }
+      return false;
+    } finally {
+      if (manual) savingOffice = false;
+      if (!destroyed) renderToolbar();
+    }
+  }
+
   let ooAutoFlushTimer: number | null = null;
   let ooPendingDiskFlush = false;
   let lastSeenConflictAt = 0;
@@ -2199,6 +2373,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   let readPosSaveTimer: number | null = null;
   let suppressScrollSaveUntil = 0;
   let pendingInPlacePatch: {
+    key: string;
+    count: number;
     relPath: string;
     version: string;
     timer: number;
@@ -2273,10 +2449,15 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   let modalEl: MinimalElement | null = null;
   let popoverEl: MinimalElement | null = null;
   let pickerEl: MinimalElement | null = null;
+  const labeling = new AutoLabelRun();
+  let updateLabelControls: (() => void) | null = null;
+  let redrawLabelResults: (() => void) | null = null;
   let pickerQuery = "";
   let pickerView: PickerView = "recent";
   let pickerCategory: DocCategoryFilter = "all";
-  let pickerHideTemp = true;
+  let pickerRole: RoleFilter = "working";
+  let downloadingPath: string | null = null;
+  let downloadPercent: number | null = null;
   let pickerFocusIdx = 0;
   const collapsedFolders = new Set<string>();
   const pinnedDocs = new Set<string>();
@@ -2299,7 +2480,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       for (const p of JSON.parse(savedPins) as string[]) pinnedDocs.add(p);
     }
     const savedHide = localStorage?.getItem(HIDE_TEMP_KEY);
-    if (savedHide === "false") pickerHideTemp = false;
+    if (savedHide === "false") pickerRole = "all";
     const savedWidth = Number(localStorage?.getItem(SIDE_WIDTH_KEY));
     if (Number.isFinite(savedWidth) && savedWidth >= 300 && savedWidth <= 680) {
       sideWidth = Math.round(savedWidth);
@@ -2336,7 +2517,6 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       void options.api
         .saveWorkspaceSession?.({
           lastRelPath: selectedRelPath,
-          ...(selectedAgentId ? { lastAgentId: selectedAgentId } : {}),
           docPath: relPath,
           ...(pos
             ? {
@@ -2479,7 +2659,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   }
   function saveHideTemp(): void {
     try {
-      localStorage?.setItem(HIDE_TEMP_KEY, String(pickerHideTemp));
+      localStorage?.setItem(HIDE_TEMP_KEY, String(pickerRole !== "all"));
     } catch {
       // ignore
     }
@@ -2582,6 +2762,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     previewUrl?: string;
   }
   let pendingAttachments: PendingWebAttachment[] = [];
+  let readingAttachments = 0;
   const footerAttachStrip = el("div", "dde-attach-strip");
   footerAttachStrip.style.display = "none";
   const footerFileInput = el("input");
@@ -2666,7 +2847,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       emitChatViewport({ visible: false, agentId: null, left: 0, top: 0, width: 0, height: 0, hideComposer: false });
       return;
     }
-    const activeAgentId = selectedAgentId ?? agents[0]?.id ?? null;
+    const activeAgentId = activeRecipient() ?? null;
     const hasOverlay = Boolean(modalEl || popoverEl || pickerEl || toolsMenu);
     const shouldShow = sideOpen && sideTab === "chat" && !hasOverlay && Boolean(activeAgentId);
     const hideComposer = Boolean(selectedTarget || extraInstruction || pendingAttachments.length || unconfirmed);
@@ -2711,6 +2892,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   }
   const onWindowResize = () => {
     syncChatViewport();
+    if (player) renderToolbar();
     if (mode === "canvas" && !slideshowMode) syncZoomAndPaper();
   };
   window.addEventListener("resize", onWindowResize);
@@ -3198,13 +3380,14 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       } else {
         chip.appendChild(icon(el("span"), "FileText", att.fileName));
       }
-      const sizeKb = att.size < 1024 ? `${att.size}B` : att.size < 1024 * 1024 ? `${(att.size / 1024).toFixed(0)}KB` : `${(att.size / (1024 * 1024)).toFixed(1)}MB`;
-      const label = el("span", "dde-attach-name", `${att.fileName} (${sizeKb})`);
-      label.title = `${att.fileName} (${sizeKb})`;
+      const size = formatAttachmentSize(att.size);
+      const label = el("span", "dde-attach-name", `${att.fileName} (${size})`);
+      label.title = `${att.fileName} (${size})`;
       chip.appendChild(label);
       const rmBtn = el("button", "dde-attach-remove", "×");
       rmBtn.title = t("web.removeAttachmentTitle");
       rmBtn.addEventListener("click", () => {
+        if (sending) return;
         pendingAttachments = pendingAttachments.filter((x) => x.id !== att.id);
         renderAttachmentStrip();
         syncFooterSendButton();
@@ -3219,7 +3402,18 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     if (!readyToSend() || sending) return;
     const epoch = loadEpoch;
     if (!files || files.length === 0) return;
-    const maxBytes = 25 * 1024 * 1024;
+    readingAttachments++;
+    syncFooterSendButton();
+    try {
+      await readWebFiles(files, epoch);
+    } finally {
+      readingAttachments--;
+      if (!destroyed) syncFooterSendButton();
+    }
+  }
+
+  async function readWebFiles(files: ArrayLike<MinimalFileLike>, epoch: number): Promise<void> {
+    const maxBytes = MAX_ATTACHMENT_BYTES;
     let added = 0;
     for (let i = 0; i < files.length; i += 1) {
       const f = files[i];
@@ -3286,11 +3480,16 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   }
 
   function handleAgentSelectionChange(nextId: string | null): void {
-    selectedAgentId = nextId || null;
-    syncFooterSendButton();
+    if (!nextId || !editorRecipient(agents, nextId) || sending) return;
+    agentLoadSeq++;
+    selectedAgentId = nextId;
+    // Only an explicit editor picker change may persist the workspace recipient.
+    void options.api.saveWorkspaceSession?.({ lastAgentId: nextId }).catch(() => {
+      if (!destroyed && selectedAgentId === nextId) showToast(t("common.recipientNotSaved"), 6000);
+    });
     renderToolbar();
     if (sideTab === "chat") renderSide();
-    else scheduleChatViewportSync();
+    else renderSideFooter();
   }
 
   chatAgentSelect.addEventListener("change", () => handleAgentSelectionChange(chatAgentSelect.value || null));
@@ -3460,6 +3659,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
 
   function closePicker(): void {
     if (pickerEl) {
+      updateLabelControls = null;
+      redrawLabelResults = null;
       pickerEl.remove();
       pickerEl = null;
       renderToolbar();
@@ -3485,16 +3686,63 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     searchInput.placeholder = t("web.pickerSearchPlaceholder");
     searchInput.value = pickerQuery;
 
-    const refreshPickerBtn = el("button", "dde-btn subtle", "↻");
-    refreshPickerBtn.title = t("web.pickerRefreshTitle");
+    const refreshPickerBtn = icon(el("button", "dde-btn subtle"), "RefreshCw", t("web.pickerRefreshTitle"));
+    const autoControls = el("div", "dde-auto-controls");
+    const recipient = el("select", "dde-select dde-auto-recipient");
+    recipient.setAttribute("aria-label", t("mobile.switchSessionTitle"));
+    const autoBtn = el("button", "dde-btn primary dde-auto-label");
+    const autoStatus = el("div", "dde-auto-status");
+    autoStatus.setAttribute("role", "status");
+    let candidatesForLabels: LabelFile[] = [];
+    let recipientId = activeRecipient() ?? null;
+    const labelAgent = () => agents.find(a => a.isCurrentWorkspace && a.id === recipientId);
+    const populateRecipients = () => {
+      if (!recipientId) recipientId = activeRecipient() ?? null;
+      populateAgentSelect(recipient, recipientId);
+      recipient.value = labelAgent()?.id ?? "";
+      recipient.title = labelAgent()?.title ?? t("common.noActiveAgentError");
+    };
+    populateRecipients();
+    updateLabelControls = () => {
+      const count = candidatesForLabels.length;
+      const { message, busy, error } = labeling.state;
+      autoStatus.textContent = message;
+      autoStatus.title = message;
+      autoStatus.style.display = message ? "block" : "none";
+      autoStatus.className = "dde-auto-status" + (error ? " failed" : "");
+      recipient.disabled = busy || !agents.length;
+      autoBtn.disabled = busy || !count || !labelAgent();
+      const hint = !count ? t("auto.empty") : !labelAgent() ? t("common.noActiveAgentError") : t("auto.scope", { count });
+      icon(autoBtn, "WandSparkles", hint, t("auto.button") + (busy ? "…" : " (" + count + ")"));
+      autoBtn.setAttribute("aria-label", t("auto.button") + " (" + count + ")");
+      autoBtn.setAttribute("aria-busy", String(busy));
+    };
+    recipient.addEventListener("change", () => {
+      recipientId = recipient.value;
+      recipient.title = labelAgent()?.title ?? "";
+      updateLabelControls?.();
+    });
+    autoBtn.addEventListener("click", () => {
+      if (autoBtn.disabled) return;
+      void labeling.start(options.api, labelAgent(), candidatesForLabels, currentLocale, (_state, refresh) => {
+        updateLabelControls?.();
+        if (refresh && !destroyed) {
+          void refreshList().then(() => redrawLabelResults?.()).catch(() => showToast(t("auto.check")));
+        }
+      });
+    });
+    autoControls.appendChild(recipient);
+    autoControls.appendChild(autoBtn);
 
     const filtersBar = el("div", "dde-picker-filters");
     const listWrap = el("div", "dde-picker-list");
     const foot = el("div", "dde-picker-foot");
 
     searchRow.appendChild(searchInput);
+    searchRow.appendChild(autoControls);
     searchRow.appendChild(refreshPickerBtn);
     top.appendChild(searchRow);
+    top.appendChild(autoStatus);
     top.appendChild(filtersBar);
     panel.appendChild(top);
     panel.appendChild(listWrap);
@@ -3514,9 +3762,30 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       filtersBar.innerHTML = "";
       listWrap.innerHTML = "";
 
-      const tempDocsCount = documents.filter((d) => isTempOrBackupDoc(d)).length;
       const pendingDocsCount = documents.filter((d) => docPendingCount(d) > 0).length;
       const hasQuery = pickerQuery.trim().length > 0;
+      const candidates = documents.filter(d => matchesDocQuery(d, pickerQuery) &&
+        (pickerView !== "pending" || docPendingCount(d) > 0));
+      const visible = (d: DocSummary, filter: RoleFilter) =>
+        matchesRole(d, filter, hasQuery || pinnedDocs.has(d.relPath) || d.relPath === selectedRelPath);
+      const roles = el("div", "dde-roles");
+      for (const id of ROLE_FILTERS) {
+        const count = candidates.filter(d => visible(d, id) && matchesDocCategory(d, pickerCategory)).length;
+        const btn = el("button", "", roleName(id, currentLocale));
+        btn.setAttribute("aria-pressed", String(pickerRole === id));
+        btn.dataset.role = id;
+        btn.appendChild(el("span", "", String(count)));
+        if (id === "working") btn.title = t("role.hint");
+        btn.addEventListener("click", () => {
+          pickerRole = id;
+          if (id === "working" || id === "all") saveHideTemp();
+          pickerFocusIdx = 0;
+          listWrap.scrollTop = 0;
+          renderPickerContent();
+        });
+        roles.appendChild(btn);
+      }
+      filtersBar.appendChild(roles);
 
       // View mode buttons
       const viewGroup = el("div", "dde-group");
@@ -3537,14 +3806,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       filtersBar.appendChild(viewGroup);
 
       // Base filter before category so All / Word / PPT counts stay accurate
-      const baseFiltered = documents.filter((d) => {
-        if (!matchesDocQuery(d, pickerQuery)) return false;
-        if (pickerView === "pending" && docPendingCount(d) === 0) return false;
-        if (!hasQuery && pickerHideTemp && isTempOrBackupDoc(d) && !pinnedDocs.has(d.relPath) && d.relPath !== selectedRelPath) {
-          return false;
-        }
-        return true;
-      });
+      const baseFiltered = candidates.filter(d => visible(d, pickerRole));
 
       let wordCount = 0;
       let pptCount = 0;
@@ -3576,24 +3838,10 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       }
       filtersBar.appendChild(catGroup);
 
-      // Hide temp/backup toggle
-      const hideBtn = el(
-        "button",
-        `dde-btn subtle${pickerHideTemp && !hasQuery ? " active" : ""}`,
-        pickerHideTemp
-          ? t("web.pickerHideTemp", { count: tempDocsCount })
-          : t("web.pickerShowTemp", { count: tempDocsCount }),
-      );
-      hideBtn.title = t("web.pickerHideTempTitle");
-      hideBtn.addEventListener("click", () => {
-        pickerHideTemp = !pickerHideTemp;
-        saveHideTemp();
-        pickerFocusIdx = 0;
-        renderPickerContent();
-      });
-      filtersBar.appendChild(hideBtn);
-
       const filtered = baseFiltered.filter((d) => matchesDocCategory(d, pickerCategory));
+      candidatesForLabels = labelCandidates(filtered);
+      updateLabelControls?.();
+      if (pickerFocusIdx >= filtered.length) pickerFocusIdx = Math.max(0, filtered.length - 1);
 
       flatSelectable = [];
 
@@ -3604,7 +3852,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         const isCurrent = doc.relPath === selectedRelPath;
         const isPinned = pinnedDocs.has(doc.relPath);
         const pending = docPendingCount(doc);
-        const isTemp = isTempOrBackupDoc(doc);
+        const role = docRole(doc);
         const badge = formatDocTypeBadge(doc.ext);
         const badgeMod =
           badge.kind === "ppt"
@@ -3626,7 +3874,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         const subParts = [
           doc.folder || t("group.rootShort"),
           formatFileSize(doc.size),
-          isTemp ? t("web.pickerTempBadge") : null,
+          formatModifiedDateTime(doc.mtimeMs, undefined, currentLocale),
         ].filter(Boolean);
         const subLine = el("div", "dde-picker-row-sub", subParts.join(" · "));
         mainCol.appendChild(titleWrap);
@@ -3636,12 +3884,55 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         if (pending > 0) {
           meta.appendChild(el("span", "dde-pill open", t("home.pendingCount", { count: pending })));
         }
-        const timeEl = el("span", undefined, formatModifiedDateTime(doc.mtimeMs, undefined, currentLocale));
-        timeEl.title = `${formatExactDateTime(doc.mtimeMs)} (${formatRelativeTime(doc.mtimeMs, undefined, currentLocale)})`;
-        meta.appendChild(timeEl);
+        subLine.title = doc.relPath + " · " + formatExactDateTime(doc.mtimeMs);
+        mainCol.title = doc.relPath;
+        const source = doc.fileLabel?.source ?? "auto";
+        const sourceLabel = t(("role." + source) as MessageKey);
+        const label = t("role.set") + " · " + roleName(role, currentLocale) + " · " + sourceLabel;
+        const tag = icon(el("label", "dde-role-tag " + role), source === "manual" ? "LockKeyhole" : "Tag",
+          label, roleName(role, currentLocale));
+        const select = el("select");
+        select.setAttribute("aria-label", label + " · " + doc.name);
+        select.title = label;
+        const placeholder = el("option", "", roleName(role, currentLocale) + " · " + sourceLabel);
+        placeholder.value = "";
+        placeholder.disabled = true;
+        select.appendChild(placeholder);
+        for (const value of FILE_ROLES) {
+          const opt = el("option", "", roleName(value, currentLocale));
+          opt.value = value;
+          select.appendChild(opt);
+        }
+        if (doc.fileLabel) {
+          const reset = el("option", "", t("role.clear"));
+          reset.value = "auto";
+          select.appendChild(reset);
+        }
+        select.value = "";
+        tag.addEventListener("click", e => e.stopPropagation());
+        select.addEventListener("change", async () => {
+          const next = FILE_ROLES.find(v => v === select.value) ?? null;
+          if (!next && select.value !== "auto") return;
+          select.disabled = true;
+          const scroll = listWrap.scrollTop;
+          try {
+            const { fileLabel } = await options.api.setFileRole(doc.relPath, next);
+            documents = documents.map(d => d.relPath === doc.relPath ? { ...d, fileLabel: fileLabel ?? undefined } : d);
+            if (pickerEl === backdrop) {
+              renderPickerContent();
+              listWrap.scrollTop = scroll;
+            }
+          } catch {
+            select.disabled = false;
+            select.value = "";
+            showToast(t("role.error"));
+          }
+        });
+        tag.appendChild(select);
+        meta.appendChild(tag);
 
-        const star = el("button", `dde-star-btn${isPinned ? " pinned" : ""}`, isPinned ? "★" : "☆");
-        star.title = isPinned ? t("web.pickerUnpinTitle") : t("web.pickerPinTitle");
+        const star = icon(el("button", `dde-star-btn${isPinned ? " pinned" : ""}`), "Star",
+          isPinned ? t("web.pickerUnpinTitle") : t("web.pickerPinTitle"));
         star.addEventListener("click", (e) => {
           e.stopPropagation();
           if (pinnedDocs.has(doc.relPath)) pinnedDocs.delete(doc.relPath);
@@ -3650,6 +3941,52 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           renderPickerContent();
         });
         meta.appendChild(star);
+        const download = icon(el("button", "dde-star-btn dde-download"), "Download",
+          t("mobile.downloadLabel", { name: doc.relPath }));
+        download.dataset.path = doc.relPath;
+        download.disabled = downloadingPath !== null;
+        if (downloadingPath === doc.relPath) download.textContent = downloadPercent === null ? "…" : downloadPercent + "%";
+        download.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          if (downloadingPath) return;
+          const path = doc.relPath;
+          const active = () => !destroyed;
+          downloadingPath = path;
+          downloadPercent = null;
+          // Preserve the scroll position and keyboard focus, including if the user
+          // changes filters or reopens the picker while a download is running.
+          const update = () => {
+            if (!active()) return;
+            for (const btn of Array.from(pickerEl?.querySelectorAll?.(".dde-download") ?? [])) {
+              btn.disabled = downloadingPath !== null;
+              if (btn.dataset.path !== path) continue;
+              btn.setAttribute("aria-busy", String(btn.disabled));
+              if (btn.disabled) btn.textContent = "…";
+              else icon(btn, "Download", t("mobile.downloadLabel", { name: path }));
+            }
+          };
+          update();
+          try {
+            if (path === selectedRelPath && mode === "onlyoffice" && (ooDirty || ooPendingDiskFlush || savingOffice)) {
+              if (savingOffice || !detail?.onlyofficeSessionKey) { showToast(t("web.saveUnconfirmed")); return; }
+              if (ooAutoFlushTimer !== null) { window.clearTimeout(ooAutoFlushTimer); ooAutoFlushTimer = null; }
+              if (!await flushOffice(path, detail.onlyofficeSessionKey, true)) return;
+            }
+            await downloadWebDocument(options.api.readFileChunk, path, active, percent => {
+              downloadPercent = percent;
+              const current = pickerEl?.querySelector(".dde-download[aria-busy=true]");
+              if (current) current.textContent = percent + "%";
+            });
+          } catch {
+            if (active()) showToast(t("mobile.downloadFailed"));
+          } finally {
+            downloadingPath = null;
+            downloadPercent = null;
+            update();
+          }
+        });
+        download.setAttribute("aria-busy", String(downloadingPath === doc.relPath));
+        meta.appendChild(download);
 
         row.appendChild(mainCol);
         row.appendChild(meta);
@@ -3700,11 +4037,20 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         pickerFocusIdx = Math.max(0, flatSelectable.length - 1);
       }
 
+      if (document.activeElement === searchInput && pickerFocusIdx > 0) {
+        listWrap.querySelector(".dde-picker-row.kbd-active")?.scrollIntoView?.({ block: "nearest" });
+      }
       foot.innerHTML = "";
       foot.appendChild(
         el("span", undefined, t("web.pickerFooterStats", { shown: filtered.length, total: documents.length })),
       );
       foot.appendChild(el("span", undefined, t("web.pickerFooterKeys")));
+    };
+
+    redrawLabelResults = () => {
+      const scroll = listWrap.scrollTop;
+      renderPickerContent();
+      listWrap.scrollTop = scroll;
     };
 
     searchInput.addEventListener("input", () => {
@@ -3738,16 +4084,17 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     const triggerPickerRefresh = () => {
       refreshPickerBtn.disabled = true;
       refreshPickerBtn.textContent = "…";
-      void refreshList()
+      void Promise.all([refreshList(), refreshAgents()])
         .then(() => {
-          if (destroyed) return;
+          if (destroyed || pickerEl !== backdrop) return;
+          populateRecipients();
           renderToolbar();
-          if (pickerEl) renderPickerContent();
+          renderPickerContent();
         })
         .catch(() => {})
         .finally(() => {
           refreshPickerBtn.disabled = false;
-          refreshPickerBtn.textContent = "↻";
+          icon(refreshPickerBtn, "RefreshCw", t("web.pickerRefreshTitle"));
         });
     };
     refreshPickerBtn.addEventListener("click", triggerPickerRefresh);
@@ -3813,36 +4160,25 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     }
   }
 
-  function populateAgentSelect(selectEl: MinimalElement, filterQuery = ""): void {
+  function populateAgentSelect(selectEl: MinimalElement, preferredId = selectedAgentId): void {
     selectEl.innerHTML = "";
-    const fq = filterQuery.trim().toLowerCase();
-    const matched = agents.filter(
-      (a) => !fq || a.title.toLowerCase().includes(fq) || a.shortId.toLowerCase().includes(fq),
-    );
-    if (matched.length === 0) {
-      const emptyOpt = el("option", undefined, agents.length === 0 ? t("web.noAgentsOption") : t("web.noMatchAgentOption"));
+    if (!editorRecipient(agents, preferredId)) {
+      const prompt = preferredId || selectedAgentId ? "common.recipientMissing"
+        : agents.length ? "mobile.chooseSession" : "web.noAgentsOption";
+      const emptyOpt = el("option", undefined, t(prompt));
       emptyOpt.value = "";
+      emptyOpt.disabled = true;
       selectEl.appendChild(emptyOpt);
-      return;
     }
-    const wsAgents = matched.filter((a) => a.isCurrentWorkspace);
-    const otherAgents = matched.filter((a) => !a.isCurrentWorkspace);
-    const preferredId =
-      selectedAgentId && matched.some((a) => a.id === selectedAgentId)
-        ? selectedAgentId
-        : (matched[0]?.id ?? null);
-
-    const appendOpt = (a: AgentOption, prefix: string) => {
+    for (const a of agents) {
       const statusTag = a.status === "running" ? t("common.runningTag") : "";
-      const curTag = a.isCurrentAgent ? t("common.currentTag") : "";
-      const opt = el("option", undefined, `${prefix}${a.title}${curTag}${statusTag}`);
+      const curTag = a.id === selectedAgentId ? t("common.currentTag") : "";
+      const opt = el("option", undefined, `${a.title}${curTag}${statusTag}`);
       opt.value = a.id;
       if (a.id === preferredId) opt.setAttribute("selected", "selected");
       selectEl.appendChild(opt);
-    };
-    for (const a of wsAgents) appendOpt(a, "");
-    for (const a of otherAgents.slice(0, 20)) appendOpt(a, t("common.otherWorkspaceTag"));
-    if (preferredId) selectEl.value = preferredId;
+    }
+    selectEl.value = editorRecipient(agents, preferredId)?.id ?? "";
   }
 
   function locateBlockOnCanvas(blockId: string): boolean {
@@ -3970,6 +4306,69 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       showToast(t("review.changed"), 8500, {label:t("review.compare"), onClick:openComparison});
     },350);
   }
+  type ConflictNotice = NonNullable<Awaited<ReturnType<DocEditorApi["getDocumentVersion"]>>["lastStaleConflict"]>;
+  let officeConflict: { path: string; notice: ConflictNotice } | null = null;
+
+  async function compareOfficeConflict() {
+    const conflict = officeConflict;
+    if (!conflict || selectedRelPath !== conflict.path) return;
+    const { path, notice } = conflict;
+    const seq = ooEditSeq;
+    try {
+      const preview = await options.api.reviewOfficeConflict(path, notice.at);
+      if (destroyed || selectedRelPath !== path || officeConflict !== conflict) return;
+      closeModal();
+      const bg = el("div", "dde-modal-backdrop");
+      const pane = el("div", "dde-modal dde-compare");
+      pane.setAttribute("role", "dialog");
+      pane.appendChild(el("h3", undefined, t("web.saveCompare")));
+      pane.appendChild(el("div", "dde-modal-hint", t("web.saveDiffHint")));
+      pane.appendChild(el("div", "dde-modal-hint", notice.snapshotPath));
+      if (!preview.rows.length) pane.appendChild(el("div", "dde-modal-hint", t("web.saveNoTextDiff")));
+      for (const row of preview.rows) {
+        const pair = el("div", "dde-pair");
+        const disk = el("div", "dde-before");
+        const copy = el("div", "dde-after");
+        disk.appendChild(el("b", undefined, t("web.saveOriginal") + " · " + row.blockId));
+        copy.appendChild(el("b", undefined, t("web.saveCopy")));
+        disk.appendChild(el("p", undefined, row.disk));
+        copy.appendChild(el("p", undefined, row.editor));
+        pair.appendChild(disk);
+        pair.appendChild(copy);
+        pane.appendChild(pair);
+        if (!row.safe) continue;
+        const use = el("button", "dde-btn", t("web.saveUseText"));
+        use.addEventListener("click", async () => {
+          if (officeConflict !== conflict || selectedRelPath !== path || seq !== ooEditSeq || savingOffice) {
+            showToast(t("review.changedSelection"));
+            return;
+          }
+          use.disabled = true;
+          try {
+            await options.api.editBlockText(path, row.blockId, row.editor, preview.version);
+            if (selectedRelPath !== path || seq !== ooEditSeq) return;
+            closeModal();
+            showToast(t("web.blockSavedToast"));
+            await loadDoc(path);
+          } catch (error) {
+            showToast(error instanceof Error ? error.message : t("web.saveUnconfirmed"));
+            use.disabled = false;
+          }
+        });
+        pane.appendChild(use);
+      }
+      const close = el("button", "dde-btn primary", t("common.close"));
+      close.addEventListener("click", closeModal);
+      pane.appendChild(close);
+      bg.appendChild(pane);
+      root.appendChild(bg);
+      modalEl = bg;
+      close.focus();
+    } catch {
+      showToast(t("review.changedSelection"));
+    }
+  }
+
   function openComparison() {
     if (!review || !detail || detail.relPath !== review.path || !review.afterVersion) return;
     const prior = review, doc = detail;
@@ -4121,13 +4520,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         ooAutoFlushTimer = null;
       }
       showToast(t("web.syncingOoDisk"));
-      const saved = await options.api.forceSaveOnlyoffice(selectedRelPath, detail.onlyofficeSessionKey);
-      if (!saved.ok) throw new Error(saved.message);
-      await new Promise<void>((r) => window.setTimeout(() => r(), 1000));
-      await refreshSideData(selectedRelPath);
-      ooDirty = false;
-      ooPendingDiskFlush = false;
-      options.onDirtyChange?.(false);
+      if (!await flushOffice(selectedRelPath, detail.onlyofficeSessionKey)) throw new Error(t("web.saveUnconfirmed"));
     }
 
     // An editor paragraph has no PDF coordinates, even after a prior Canvas visit.
@@ -4224,7 +4617,6 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       createdAnn = { ...createdAnn, status: "sent", sentAt: Date.now() };
     }
 
-    selectedAgentId = input.targetAgentId;
     if (resolvedBlockId) {
       locatedBlockId = resolvedBlockId;
       if (!isAsk) lastDispatchedBlockId = resolvedBlockId;
@@ -4907,9 +5299,114 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     if (!toolsMenu?.contains(e.target) && !toolbar.contains(e.target)) closeTools();
   };
   window.addEventListener("mousedown", dismissTools);
+  function clearPlayRequest() {
+    if (pendingPlay) window.clearTimeout(pendingPlay.timer);
+    pendingPlay = null;
+  }
+
+  function resetPlayer() {
+    clearPlayRequest();
+    if (!player) return;
+    sideOpen = player.sideWasOpen || Boolean(selectedTarget && sideOpen);
+    player = null;
+    boxSelectMode = false;
+    slideshowNotesOpen = false;
+    stage.querySelector(".dde-slideshow-notes")?.remove();
+    if (document.fullscreenElement === root) void document.exitFullscreen?.();
+  }
+
+  function playStatic(page?: number) {
+    clearPlayRequest();
+    slideshowMode = true;
+    mode = "canvas";
+    modeUserPicked = true;
+    boxSelectMode = false;
+    slideshowPage = page ?? (selectedRelPath ? readPosMap.get(selectedRelPath)?.page : undefined) ?? 1;
+    if (selectedRelPath && !detail?.pages.length) void loadDoc(selectedRelPath);
+    else renderAll();
+  }
+
+  function playFailed() {
+    const page = pendingPlay?.page;
+    clearPlayRequest();
+    // If we came from Review it is safe to return to its rendered pages.
+    // Never unmount a live editing session just because playback failed.
+    if (page && !ooDirty && !ooPendingDiskFlush && detail?.pages.length) playStatic(page);
+    else renderToolbar();
+    showToast(t("slide.playUnavailable"), 4600);
+  }
+
+  function launchPlayer() {
+    if (!pendingPlay || !slideReady) return;
+    if (!sendCommandToOnlyOffice({type:"slide-play", page:pendingPlay.page})) playFailed();
+  }
+
+  function playPresentation() {
+    if (!detail || loading || pendingPlay || player) return;
+    const fromReview = mode === "canvas";
+    if (fromReview) captureCanvasReadPos();
+    if (!engine?.onlyofficeAvailable || !detail.onlyofficeEditorPath) { playStatic(); return; }
+    boxSelectMode = false;
+    const page = fromReview ? readPosMap.get(detail.relPath)?.page ?? 1 : undefined;
+    if (fromReview) {
+      mode = "onlyoffice";
+      renderStage();
+    }
+    pendingPlay = {page, timer:window.setTimeout(playFailed, slideReady ? 3500 : 22000)};
+    renderToolbar();
+    launchPlayer();
+  }
+
+  function playerToolbar(page: number, total: number) {
+    const button = (glyph: keyof typeof glyphs, label: string, action: () => void, active = false, text = false) => {
+      const btn = icon(el("button", "dde-btn" + (active ? " active" : "")), glyph, label, text ? label : "");
+      btn.addEventListener("click", action);
+      toolbar.appendChild(btn);
+    };
+    button("X", t("slide.exitBtn"), () => sendCommandToOnlyOffice({type:"slide-stop"}), false, true);
+    toolbar.appendChild(el("span", "dde-pill", page + " / " + total));
+    toolbar.appendChild(el("span", "dde-play-hint", t("slide.playTitle")));
+    stage.querySelector(".dde-slideshow-notes")?.remove();
+    const notes = collectSlideSpeakerNotes(detail?.blocks ?? [], page);
+    if (notes.length) {
+      button("FileText", t("slide.notesBtn"), () => {
+        slideshowNotesOpen = !slideshowNotesOpen;
+        renderToolbar();
+        sendCommandToOnlyOffice({type:"slide-focus"});
+      }, slideshowNotesOpen);
+      if (slideshowNotesOpen) stage.appendChild(el("div", "dde-slideshow-notes", notes.join("\n\n")));
+    }
+    button("Scan", boxSelectMode ? t("web.boxModeActive") : t("web.boxModeIdle"), () => {
+      boxSelectMode = !boxSelectMode;
+      if (boxSelectMode) slideshowNotesOpen = false;
+      syncIframeBoxOverlay();
+      renderToolbar();
+      sendCommandToOnlyOffice({type:"slide-focus"});
+    }, boxSelectMode, true);
+    if (root.requestFullscreen) {
+      const full = document.fullscreenElement === root;
+      button(full ? "Shrink" : "Expand", full ? t("slide.exitFullscreenBtn") : t("slide.fullscreenBtn"), async () => {
+        try {
+          if (full) await document.exitFullscreen?.();
+          else await root.requestFullscreen?.();
+        } catch (err) { showToast(err instanceof Error ? err.message : String(err)); }
+        if (destroyed || !player) return;
+        renderToolbar();
+        sendCommandToOnlyOffice({type:"slide-focus"});
+      });
+    }
+    button("PanelRight", sideOpen ? t("web.hideSide") : t("web.showSide"), () => {
+      sideOpen = !sideOpen;
+      renderSide();
+      renderToolbar();
+      if (!sideOpen) sendCommandToOnlyOffice({type:"slide-focus"});
+    }, sideOpen);
+  }
+
   function renderToolbar(): void {
     closeTools();
     toolbar.innerHTML = "";
+    if (player) { playerToolbar(player.page, player.total); return; }
     const menu = el("div", "dde-tools");
     if (reading) {
       const exit = icon(el("button", "dde-btn"), "Shrink", t("review.exit"), t("review.exit"));
@@ -5014,12 +5511,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       modeGroup.appendChild(canvasBtn);
 
       if (activeIsSlide) {
-        const playBtn = el(
-          "button",
-          `dde-btn${slideshowMode ? " active" : ""}`,
-          slideshowMode ? t("slide.exitBtn") : `▶ ${t("slide.playBtn")}`,
-        );
-        playBtn.title = t("slide.playTitle");
+        const playBtn = el("button", `dde-btn${slideshowMode ? " active" : ""}`);
+        playBtn.title = slideshowMode ? t("slide.exitBtn") : t("slide.playTitle");
+        playBtn.disabled = Boolean(pendingPlay || loading || !detail);
         playBtn.addEventListener("click", () => {
           if (slideshowMode) {
             slideshowMode = false;
@@ -5031,20 +5525,15 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
             renderAll();
             return;
           }
-          slideshowMode = true;
-          mode = "canvas";
-          modeUserPicked = true;
-          boxSelectMode = false;
-          const savedPg = selectedRelPath ? readPosMap.get(selectedRelPath)?.page : undefined;
-          slideshowPage = clampSlidePage(savedPg ?? slideshowPage, detail?.pages.length ?? 1);
-          if (selectedRelPath && (!detail || detail.pages.length === 0)) {
-            void loadDoc(selectedRelPath);
-          } else {
-            renderAll();
-          }
+          playPresentation();
         });
-        icon(playBtn, "Presentation", playBtn.title, slideshowMode ? t("slide.exitBtn") : t("slide.playBtn"));
+        icon(playBtn, "Presentation", playBtn.title, slideshowMode ? t("slide.exitBtn") : pendingPlay ? t("mobile.loadingDoc") : t("slide.playBtn"));
         modeGroup.appendChild(playBtn);
+        if (!slideshowMode && mode === "canvas" && detail?.onlyofficeEditorPath) {
+          const flat = icon(el("button","dde-btn"), "Presentation", t("slide.staticBtn"), t("slide.staticBtn"));
+          flat.addEventListener("click", () => { captureCanvasReadPos(); playStatic(); });
+          menu.appendChild(flat);
+        }
       }
 
       toolbar.appendChild(modeGroup);
@@ -5140,19 +5629,16 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         menu.appendChild(helpBtn);
       }
     } else if (activeIsOffice && detail?.onlyofficeSessionKey && engine?.onlyofficeAvailable) {
-      const syncBtn = el("button", "dde-btn subtle", ooDirty ? t("web.syncSaveDirty") : t("web.syncSave"));
+      const syncBtn = el("button", "dde-btn subtle", savingOffice ? t("web.syncingOoLatest") : (ooDirty || ooPendingDiskFlush) ? t("web.syncSaveDirty") : t("web.syncSave"));
       syncBtn.title = t("web.syncSaveTitle");
-      syncBtn.addEventListener("click", async () => {
-        if (!selectedRelPath || !detail?.onlyofficeSessionKey) return;
-        const res = await options.api.forceSaveOnlyoffice(selectedRelPath, detail.onlyofficeSessionKey);
-        showToast(res.message);
-        if (res.ok) {
-          ooDirty = false;
-          options.onDirtyChange?.(false);
-          window.setTimeout(() => {
-            if (selectedRelPath) void refreshSideData(selectedRelPath);
-          }, 900);
-        }
+      syncBtn.disabled = savingOffice;
+      // A mouse save must leave the caret in the live editor for the next keystroke.
+      syncBtn.addEventListener("mousedown", (event) => event.preventDefault());
+      syncBtn.addEventListener("click", () => {
+        if (!selectedRelPath || !detail?.onlyofficeSessionKey || savingOffice) return;
+        if (ooAutoFlushTimer !== null) window.clearTimeout(ooAutoFlushTimer);
+        ooAutoFlushTimer = null;
+        void flushOffice(selectedRelPath, detail.onlyofficeSessionKey, true);
       });
       toolbar.appendChild(syncBtn);
     }
@@ -5264,6 +5750,11 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       root.appendChild(menu);
       if (stage.clientWidth && root.getBoundingClientRect().width > 620) { menu.querySelector(":scope > button")?.focus(); }
     });
+    if (officeConflict && officeConflict.path === selectedRelPath && activeExt === "docx") {
+      const compare = icon(el("button", "dde-btn"), "Columns2", t("web.saveCompare"), t("web.saveCompare"));
+      compare.addEventListener("click", () => void compareOfficeConflict());
+      menu.appendChild(compare);
+    }
     if (review?.afterVersion && review.path === selectedRelPath) {
       const compare = icon(el("button","dde-btn"),"Columns2",t("review.compare"),t("review.compare"));
       compare.addEventListener("click", openComparison);
@@ -6536,11 +7027,13 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     ooStagingRestoreSnippets = [];
 
     if (ooIframe && ooIframe !== nextFrame) {
+      resetPlayer();
       ooIframe.remove();
     }
     nextFrame.className = "dde-oo-frame";
     ooIframe = nextFrame;
     ooIframeToken = nextToken;
+    slideReady = true;
     ooLocateSeq++;
     pendingOoLocate = null;
     ooPluginReady = true;
@@ -7135,6 +7628,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   }
 
   function renderStage(): void {
+    if (pendingPlay || player) { resetPlayer(); renderToolbar(); }
+    slideReady = false;
     activeMarqueeCleanup?.();
     closePopover();
     clearStagingIframe();
@@ -7321,7 +7816,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   }
 
   function syncFooterSendButton(): void {
-    const chosen = agents.find((a) => a.id === selectedAgentId) ?? agents[0] ?? null;
+    const chosen = editorRecipient(agents, selectedAgentId);
     const shortName = chosen
       ? chosen.title.length > 14
         ? `${chosen.title.slice(0, 13)}…`
@@ -7340,8 +7835,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     }
     const hasMedia = pendingAttachments.length > 0;
     if (unconfirmed && !sending) footerIntentHint.textContent = t("review.failure");
-    const blocked = sending || !readyToSend() || !activeRecipient();
-    const attachBadge = hasMedia ? t("web.attachBadge", { count: pendingAttachments.length }) : "";
+    const blocked = sending || readingAttachments > 0 || !readyToSend() || !activeRecipient();
+    const count = pendingAttachments.length + (!isAsk && !selectedTarget && detail ? pendingNoteFileCount(detail.annotations) : 0);
+    const attachBadge = count ? t("web.attachBadge", { count }) : "";
 
     if (isAsk) {
       footerQueueBtn.style.display = "none";
@@ -7362,7 +7858,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
 
     if (selectedTarget) {
       footerQueueBtn.style.display = detail ? "inline-flex" : "none";
-      footerQueueBtn.disabled = !readyToSend() || sending || !extraInstruction.trim() || hasMedia;
+      footerQueueBtn.disabled = !readyToSend() || sending || readingAttachments > 0 || (!extraInstruction.trim() && !hasMedia);
       footerQueueBtn.title = t(hasMedia ? "review.attachment" : "web.queueBtnTitle");
       footerSendBtn.textContent = sending
         ? t("web.sending")
@@ -7434,7 +7930,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
             : zh
             ? `${tag} 文档 \`${selectedRelPath ?? ""}\`${selectedTarget.blockId ? `（${selectedTarget.blockId}）` : ""}：\n> ${quote.slice(0, 500)}\n`
             : `${tag} Document \`${selectedRelPath ?? ""}\`${selectedTarget.blockId ? ` (${selectedTarget.blockId})` : ""}:\n> ${quote.slice(0, 500)}\n`;
-          const ok = options.onInsertToNativeComposer?.(refLine) ?? false;
+          const recipient = activeRecipient();
+          const ok = recipient && options.onInsertToNativeComposer?.(refLine, recipient);
           if (ok) {
             clearSelectedTarget({ clearLocated: false });
             renderSide();
@@ -7565,7 +8062,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       if (pendingTotal > 0) {
         chatPendingHost.style.display = "block";
         const bar = el("div", "dde-chat-pending-bar");
-        bar.appendChild(el("span", undefined, t("web.pendingBarText", { count: pendingTotal })));
+        const fileCount = pendingNoteFileCount(detail.annotations);
+        bar.appendChild(el("span", undefined, t("web.pendingBarText", { count: pendingTotal }) +
+          (fileCount ? t("web.attachBadge", {count: fileCount}) : "")));
         const sendBatchBtn = el("button", "dde-btn primary", sending ? t("web.sending") : t("web.sendBatchBtn"));
         sendBatchBtn.disabled = sending || !readyToSend() || !activeRecipient();
         sendBatchBtn.addEventListener("click", () => void sendFeedbackToAgent());
@@ -7620,12 +8119,12 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     }
 
     sideBodyEl.innerHTML = "";
-    const activeChatAgentId = selectedAgentId ?? agents[0]?.id ?? null;
+    const activeChatAgentId = activeRecipient() ?? null;
     if (sideTab === "chat") {
       sideBodyEl.className = "dde-side-body chat-slot";
       if (!activeChatAgentId) {
         const empty = el("div", "dde-chat-empty");
-        empty.appendChild(el("div", "dde-modal-hint", t("web.noActiveSessionHint")));
+        empty.appendChild(el("div", "dde-modal-hint", t(selectedAgentId ? "common.recipientMissing" : agents.length ? "mobile.chooseSession" : "web.noActiveSessionHint")));
         sideBodyEl.appendChild(empty);
       }
     } else {
@@ -7760,6 +8259,14 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       textEl.style.whiteSpace = "pre-wrap";
       textEl.style.lineHeight = "1.45";
       card.appendChild(textEl);
+      for (const file of ann.attachments ?? []) {
+        const chip = el("div", "dde-attach-chip");
+        chip.appendChild(icon(el("span"), "Paperclip", file.fileName));
+        const label = el("span", "dde-attach-name", file.fileName + " · " + formatAttachmentSize(file.size));
+        label.title = file.fileName;
+        chip.appendChild(label);
+        card.appendChild(chip);
+      }
 
       if (ann.resolution) {
         const resEl = el("div", "dde-diff-add", `✓ ${ann.resolution}`);
@@ -7803,11 +8310,14 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         });
       });
 
-      if (ann.targetAgentId && agents.some(a => a.id === ann.targetAgentId)) {
+      if (ann.targetAgentId && (options.api.openAgent || ann.targetAgentId === activeRecipient()) && editorRecipient(agents, ann.targetAgentId)) {
         const openAgBtn = el("button", "dde-btn subtle", t("common.viewSession"));
         openAgBtn.title = t("web.viewSessionTitle", { title: ann.targetAgentTitle ?? ann.targetAgentId });
         openAgBtn.addEventListener("click", () => {
-          selectedAgentId = ann.targetAgentId!;
+          if (ann.targetAgentId !== activeRecipient() && options.api.openAgent) {
+            options.api.openAgent(ann.targetAgentId!);
+            return;
+          }
           sideOpen = true;
           sideTab = "chat";
           renderSide();
@@ -8421,8 +8931,9 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
 
   async function queueSelectedTargetAsAnnotation(): Promise<void> {
     if (sending || !readyToSend() || !selectedRelPath || !detail || !selectedTarget) return;
-    if (pendingAttachments.length) { showToast(t("review.attachment")); return; }
-    const body = extraInstruction.trim();
+    if (readingAttachments) return;
+    const uploads = pendingAttachments.map(({ fileName, mimeType, base64 }) => ({ fileName, mimeType, base64 }));
+    const body = extraInstruction.trim() || (uploads.length ? t("review.referenceOnly") : "");
     if (!body) {
       footerTextarea.focus();
       showToast(t("web.needNoteBodyToast"), 2400);
@@ -8455,6 +8966,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         blockId: target.blockId,
         quote: (target.selectedText || target.paragraphText).slice(0, 1000),
         body,
+        ...(uploads.length ? { uploads } : {}),
       });
       if (detail) {
         detail.annotations = [...detail.annotations, created];
@@ -8462,6 +8974,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       clearSelectedTarget({ clearLocated: false });
       extraInstruction = "";
       footerTextarea.value = "";
+      pendingAttachments = [];
+      renderAttachmentStrip();
       showToast(t("web.noteSavedToast", { num: created.number }), 2800);
       if (selectedRelPath) {
         void options.api
@@ -8480,7 +8994,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   }
 
   async function sendFromFooter(): Promise<void> {
-    if (sending || !readyToSend()) return;
+    if (sending || readingAttachments || !readyToSend()) return;
     const isAsk = composerMode === "ask";
     const hasMedia = pendingAttachments.length > 0;
 
@@ -8552,7 +9066,6 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
               ? `[DarkDocAsk] (Currently reading \`${selectedRelPath}\`. Read-only Q&A mode: do NOT modify the document or call doc_editor_patch_paragraphs / doc_editor_resolve_notes.)\n\n${effectiveInstruction}`
               : `[DarkDocAsk] (Read-only Q&A mode: do NOT modify any document files.)\n\n${effectiveInstruction}`;
           await options.api.sendToAgent(askPrompt, targetId, media);
-          selectedAgentId = targetId;
           sideOpen = true;
           sideTab = "chat";
           showToast(t("web.sentChatToast", { title: targetTitle }), 3200);
@@ -8643,7 +9156,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   }
 
   async function sendFeedbackToAgent(): Promise<void> {
-    if (!selectedRelPath || !detail || sending || !readyToSend()) return;
+    if (!selectedRelPath || !detail || sending || readingAttachments || !readyToSend()) return;
     const targetId = activeRecipient();
     if (!targetId) { showToast(t("web.needAgentToast")); return; }
     if (pendingFeedbackCount() === 0 && !extraInstruction.trim() && !pendingAttachments.length) return;
@@ -8663,13 +9176,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           ooAutoFlushTimer = null;
         }
         showToast(t("web.syncingOoLatest"));
-        const saved = await options.api.forceSaveOnlyoffice(selectedRelPath, detail.onlyofficeSessionKey);
-        if (!saved.ok) throw new Error(saved.message);
-        await new Promise<void>((r) => window.setTimeout(() => r(), 1100));
-        await refreshSideData(selectedRelPath);
-        ooDirty = false;
-        ooPendingDiskFlush = false;
-        options.onDirtyChange?.(false);
+        if (!await flushOffice(selectedRelPath, detail.onlyofficeSessionKey)) throw new Error(t("web.saveUnconfirmed"));
       }
 
       const media = await buildOutgoingMediaPayload();
@@ -8693,7 +9200,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       });
       const targetAgent = agents.find((a) => a.id === targetId);
       if (!extraInstruction.trim() && !media && !Object.values(prepared.counts).some(Boolean)) return;
-      const outgoing = await visualCache.outgoing(prepared.prompt, prepared.visuals, currentLocale, media);
+      const outgoing = await visualCache.outgoing(prepared.prompt, prepared.visuals, currentLocale, media, prepared.noteFiles);
       if (prepared.visuals && detail?.version !== prepared.visuals.version) throw new Error(t("review.changedSelection"));
       await options.api.sendToAgent(outgoing.prompt, targetId, outgoing.media);
       if (outgoing.incomplete) showToast(t("review.visualMissing"));
@@ -8725,12 +9232,16 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   }
 
   async function refreshAgents(): Promise<void> {
+    const seq = ++agentLoadSeq;
     try {
-      const list = await options.api.listAgents();
-      agents = list.filter(a => a.isCurrentWorkspace);
-      if (!selectedAgentId || !agents.some((a) => a.id === selectedAgentId)) {
-        selectedAgentId = agents[0]?.id ?? null;
-      }
+      const result = await loadEditorRecipients(selectedAgentId, options.initialAgentId,
+        readSession, id => options.api.listAgents(id));
+      if (destroyed || seq !== agentLoadSeq) return;
+      agents = result.agents;
+      selectedAgentId = result.id;
+      // The document may have finished rendering before the agent query.
+      if (sideTab === "chat") renderSide();
+      else renderSideFooter();
     } catch {
       // Keep previous list on transient error
     }
@@ -8739,7 +9250,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
   async function refreshList(): Promise<void> {
     const [res, wsSession] = await Promise.all([
       options.api.listDocuments(),
-      options.api.getWorkspaceSession ? options.api.getWorkspaceSession().catch(() => null) : Promise.resolve(null),
+      readSession().catch(() => null),
     ]);
     documents = res.documents;
     if (wsSession?.docs) {
@@ -8761,7 +9272,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         wsSession?.lastRelPath && documents.some((d) => d.relPath === wsSession.lastRelPath)
           ? wsSession.lastRelPath
           : null;
-      selectedRelPath = remembered ?? documents[0]!.relPath;
+      selectedRelPath = remembered ?? defaultDocPath(documents)!;
       options.onRelPathChange?.(selectedRelPath);
     }
   }
@@ -8993,7 +9504,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         pruneResolvedVisualMarkers(prevAnns, fileVersionChanged);
       }
       lastKnownVersion = verInfo?.version.split("|")[0] === next.version ? verInfo.version : next.version;
-      lastSeenConflictAt = Math.max(lastSeenConflictAt, verInfo?.lastStaleConflict?.at ?? 0);
+      lastSeenConflictAt = verInfo?.lastStaleConflict?.at ?? 0;
+      officeConflict = verInfo?.lastStaleConflict ? { path: relPath, notice: verInfo.lastStaleConflict } : null;
       if (ooAutoFlushTimer !== null) {
         window.clearTimeout(ooAutoFlushTimer);
         ooAutoFlushTimer = null;
@@ -9078,7 +9590,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         !(root.getBoundingClientRect().width && root.querySelector(":hover") && target?.tagName === "BODY")) return;
     if (k === "escape" && activeMarqueeCleanup) { activeMarqueeCleanup(); return; }
     if (k === "escape" && toolsMenu) { closeTools(); return; }
-    if (k === "f8" && !slideshowMode) { e.preventDefault(); toggleReading(); return; }
+    if (k === "f8" && !slideshowMode && !player) { e.preventDefault(); toggleReading(); return; }
     if (k === "escape" && reading && !selectedTarget && !modalEl && !popoverEl && !activeMarqueeCleanup) { toggleReading(); return; }
     if (e.altKey && (k === "arrowup" || k === "arrowdown") && !slideshowMode && detail && !modalEl) {
       const notes = previewNotes().filter(a => isAnnotationOpen(a) && (mode !== "canvas" || a.paragraphLocation !== null)).sort((a,b) => a.page - b.page || a.number - b.number);
@@ -9127,6 +9639,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
           entry.overlay.className = "dde-page-overlay";
         }
         renderToolbar();
+      } else if (!hadPopup && player) {
+        sendCommandToOnlyOffice({type:"slide-stop"});
       } else if (!hadPopup && slideshowMode) {
         slideshowMode = false;
         slideshowNotesOpen = false;
@@ -9233,6 +9747,7 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       append?: boolean;
       manual?: boolean;
       page?: number;
+      total?: number;
       type?: string;
       dirty?: boolean;
       message?: string;
@@ -9271,7 +9786,36 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     if (data.type?.startsWith("slide-")) {
       if (mode !== "onlyoffice" || !detail || !isSlideExt(detail.ext) || !ooIframe ||
           e.source !== ooIframe.contentWindow || !ooIframeToken || data.sessionToken !== ooIframeToken) return;
-      if (data.type === "slide-ready") { syncIframeBoxOverlay(); syncSlideMarks(); return; }
+      if (data.type === "slide-ready") {
+        slideReady = true;
+        syncIframeBoxOverlay();
+        syncSlideMarks();
+        launchPlayer();
+        return;
+      }
+      if (data.type === "slide-play-failed") { playFailed(); return; }
+      if (data.type === "slide-playing") {
+        if (!data.page || !Number.isInteger(data.page) || data.page < 1 ||
+            !data.total || !Number.isInteger(data.total) || data.total < data.page) return;
+        clearPlayRequest();
+        if (!player) {
+          player = {page:data.page, total:data.total, sideWasOpen:sideOpen};
+          boxSelectMode = false;
+          sideOpen = false;
+          renderSide();
+        }
+        player.page = data.page;
+        player.total = data.total;
+        saveReadPos(detail.relPath, {page:data.page});
+        renderToolbar();
+        return;
+      }
+      if (data.type === "slide-ended") {
+        resetPlayer();
+        renderSide();
+        renderToolbar();
+        return;
+      }
       if (data.type === "slide-point") {
         const {page,left:x,top:y} = data;
         boxSelectMode = false;
@@ -9280,10 +9824,12 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         const boxes = detail.slideBoxes?.[page] ?? detail.pages.find(p => p.page === page)?.boxes ?? [];
         const hit = boxes.filter(b => b.elementId && b.x <= x && b.y <= y && x <= b.x+b.w && y <= b.y+b.h)
           .sort((a,b) => a.w*a.h - b.w*b.h)[0];
-        if (hit) selectRegions([{page,x:hit.x,y:hit.y,w:hit.w,h:hit.h}],true);
+        if (hit && player) sendCommandToOnlyOffice({type:"slide-capture",page,append:data.append,area:{x:hit.x,y:hit.y,w:hit.w,h:hit.h}});
+        else if (hit) selectRegions([{page,x:hit.x,y:hit.y,w:hit.w,h:hit.h}],true);
         return;
       }
       if (data.type === "slide-cancel" || data.type === "slide-unavailable") {
+        if (pendingPlay && data.type === "slide-unavailable") { playFailed(); return; }
         boxSelectMode = false;
         syncIframeBoxOverlay();
         renderToolbar();
@@ -9300,10 +9846,11 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       // Ordinary drawing edits never steal input focus or replace a pending instruction.
       if (!manual && (boxSelectMode || extraInstruction.trim() || pendingAttachments.length)) return;
       const prev = manual && data.append ? selectedTarget?.regions ?? [] : [];
-      if (manual) { boxSelectMode = false; renderToolbar(); }
+      if (manual) { boxSelectMode = false; if (player) slideshowNotesOpen = false; renderToolbar(); }
       if (prev.length >= 24) { showToast(t("review.limit")); return; }
       const capture = liveCapture(data.capture);
       if (capture) visualCache.receive(data.capture);
+      else if (player) showToast(t("review.visualMissing"));
       if (!prev.length && manual) parkSelection();
       choiceOpen = false;
       activeRect = prev.length;
@@ -9544,16 +10091,29 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
       }
     } else if (data.type === "patch-result") {
       const pending = pendingInPlacePatch;
+      if (!pending || pending.relPath !== selectedRelPath || pending.version !== data.version ||
+          pending.key !== detail?.onlyofficeSessionKey) return;
       pendingInPlacePatch = null;
-      if (pending) window.clearTimeout(pending.timer);
-      if (data.ok) {
-        suppressOoDirtyUntil = Date.now() + 2500;
-        ooDirty = false;
-        options.onDirtyChange?.(false);
-        fastPollUntil = 0;
-        if (selectedRelPath) void refreshSideData(selectedRelPath);
-        showToast(t("web.inPlacePatchedToast", { count: data.appliedCount || 1 }), 2600);
-      } else if (pending && selectedRelPath === pending.relPath) {
+      window.clearTimeout(pending.timer);
+      if (data.ok && data.appliedCount === pending.count) {
+        const receipt = options.api.acknowledgeOfficePatch(pending.relPath, pending.key, pending.version)
+          .then(r => r.ok).catch(() => false);
+        patchReceipt = receipt;
+        void receipt.then(ok => {
+          if (patchReceipt !== receipt) return;
+          patchReceipt = null;
+          if (destroyed || selectedRelPath !== pending.relPath || detail?.onlyofficeSessionKey !== pending.key) return;
+          if (ok) {
+            fastPollUntil = 0;
+            void refreshSideData(pending.relPath);
+            showToast(t("web.inPlacePatchedToast", { count: pending.count }), 2600);
+          } else if (!ooPendingDiskFlush && !ooDirty) {
+            void seamlessReloadOnlyOffice(pending.relPath, pending.fallbackBlockId);
+          } else {
+            showToast(t("web.saveUnconfirmed"), 7000);
+          }
+        });
+      } else if (!ooDirty && !ooPendingDiskFlush) {
         void seamlessReloadOnlyOffice(pending.relPath, pending.fallbackBlockId);
       }
     } else if (data.type === "selection-sync") {
@@ -9624,30 +10184,22 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
         showToast(t("web.ooLocateMissToast"), 2600);
       }
     } else if (data.type === "dirty") {
-      if (data.dirty && Date.now() < suppressOoDirtyUntil) {
-        return;
-      }
+      // ONLYOFFICE "clean" only confirms sync with its server, not our workspace.
+      // Never suppress a keystroke just because it arrived soon after an Agent edit.
       ooDirty = Boolean(data.dirty);
-      options.onDirtyChange?.(ooDirty);
-      renderToolbar();
-      if (data.dirty && mode === "onlyoffice" && selectedRelPath && detail?.onlyofficeSessionKey && engine?.onlyofficeAvailable) {
+      if (ooDirty && mode === "onlyoffice" && selectedRelPath && detail?.onlyofficeSessionKey && engine?.onlyofficeAvailable) {
+        ooEditSeq++;
         ooPendingDiskFlush = true;
         if (ooAutoFlushTimer !== null) window.clearTimeout(ooAutoFlushTimer);
         const flushPath = selectedRelPath;
         const flushKey = detail.onlyofficeSessionKey;
         ooAutoFlushTimer = window.setTimeout(() => {
           ooAutoFlushTimer = null;
-          if (destroyed || selectedRelPath !== flushPath || detail?.onlyofficeSessionKey !== flushKey) return;
-          void options.api
-            .forceSaveOnlyoffice(flushPath, flushKey)
-            .then((res) => {
-              if (res.ok && selectedRelPath === flushPath && detail?.onlyofficeSessionKey === flushKey) {
-                ooPendingDiskFlush = false;
-              }
-            })
-            .catch(() => {});
+          void flushOffice(flushPath, flushKey);
         }, 3000);
       }
+      options.onDirtyChange?.(ooDirty || ooPendingDiskFlush);
+      renderToolbar();
     } else if (data.type === "error" && data.message) {
       showToast(`ONLYOFFICE: ${data.message}`, 4000);
     }
@@ -9687,7 +10239,10 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
               c.droppedComments.length > 0
                 ? t("web.staleConflictComments", { count: c.droppedComments.length, path: snapPath })
                 : t("web.staleConflictEdits", { path: snapPath });
-            showToast(t("web.staleConflictToast", { detail: detailMsg }), 8000);
+            officeConflict = { path: curPath, notice: c };
+            renderToolbar();
+            showToast(t("web.staleConflictToast", { detail: detailMsg }), 10000,
+              detail?.ext === "docx" ? { label: t("web.saveCompare"), onClick: () => void compareOfficeConflict() } : undefined);
           }
           if (lastKnownVersion && info.version !== lastKnownVersion) {
             const prevFileVer = lastKnownVersion.split("|")[0];
@@ -9700,13 +10255,13 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
             );
             if (isOwnOoSave) {
               // This disk write came from our own current ONLYOFFICE forcesave — just refresh sidebar without reloading iframe!
-              ooPendingDiskFlush = false;
               void refreshSideData(curPath);
-            } else if (prevFileVer !== nextFileVer && !ooDirty) {
+            } else if (prevFileVer !== nextFileVer && !ooDirty && !ooPendingDiskFlush) {
               if (mode === "onlyoffice") {
                 const patchMeta = info.lastAgentPatch;
                 const canInPlace =
                   Boolean(patchMeta) &&
+                  patchMeta!.baseVersion === prevFileVer && !!detail?.onlyofficeSessionKey &&
                   patchMeta!.version === nextFileVer &&
                   patchMeta!.patches.length > 0 &&
                   patchMeta!.patches.every((p) => p.inPlaceSafe) &&
@@ -9716,13 +10271,12 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
                   if (pendingInPlacePatch) window.clearTimeout(pendingInPlacePatch.timer);
                   const fallbackBlockId = patchMeta.patches[0]?.blockId ?? lastDispatchedBlockId;
                   const timer = window.setTimeout(() => {
-                    if (pendingInPlacePatch?.version === nextFileVer) {
+                    if (pendingInPlacePatch?.version === nextFileVer && pendingInPlacePatch.relPath === curPath) {
                       pendingInPlacePatch = null;
-                      void seamlessReloadOnlyOffice(curPath, fallbackBlockId);
+                      if (!ooDirty && !ooPendingDiskFlush) void seamlessReloadOnlyOffice(curPath, fallbackBlockId);
                     }
                   }, 2500);
-                  pendingInPlacePatch = { relPath: curPath, version: nextFileVer, timer, fallbackBlockId };
-                  suppressOoDirtyUntil = Date.now() + 2500;
+                  pendingInPlacePatch = { key: detail!.onlyofficeSessionKey!, count: patchMeta.patches.length, relPath: curPath, version: nextFileVer, timer, fallbackBlockId };
                   sendCommandToOnlyOffice({
                     type: "apply-patches",
                     version: nextFileVer,
@@ -9783,6 +10337,8 @@ export function mountDocWorkspace(options: DocEditorMountOptions): DocEditorHand
     },
     destroy() {
       destroyed = true;
+      clearPlayRequest();
+      labeling.dispose();
       if (pollTimer !== null) window.clearTimeout(pollTimer);
       if (toastTimer !== null) window.clearTimeout(toastTimer);
       if (clickTimer !== null) window.clearTimeout(clickTimer);

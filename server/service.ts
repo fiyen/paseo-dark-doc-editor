@@ -1,6 +1,9 @@
+import { readFileRoles } from "./file-roles";
+import { withFileLock } from "./office-sync";
 import { extractPptxSlideElements } from "./pptx";
+import { prepareNoteFiles } from "./note-files";
 import { buildVisuals } from "./selection-visuals";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import {
   findNearestHeading,
@@ -164,7 +167,10 @@ export async function listWorkspaceDocSummaries(
   if (existing) return existing;
 
   const task = (async () => {
+    // Label data is optional when browsing. Updates always require an intact catalog.
+    const labels = await readFileRoles(root).catch(() => new Map<string, NonNullable<DocSummary["fileLabel"]>>());
     const scanned = await scanWorkspaceDocs(root, {
+      labels,
       maxFiles: fastMode ? 240 : 360,
       maxImages: fastMode ? 40 : 120,
     });
@@ -191,6 +197,7 @@ export async function listWorkspaceDocSummaries(
 
       return {
         relPath: doc.relPath,
+        fileLabel: labels.get(doc.relPath),
         name: doc.name,
         folder: doc.folder,
         ext: doc.ext,
@@ -205,7 +212,7 @@ export async function listWorkspaceDocSummaries(
     });
 
     const version = documents
-      .map((d) => `${d.relPath}:${d.version}:${d.openAnnotations}:${d.pendingUserEdits}:${d.nativeComments}`)
+      .map((d) => `${d.relPath}:${d.version}:${d.openAnnotations}:${d.pendingUserEdits}:${d.nativeComments}:${d.fileLabel?.role ?? ""}:${d.fileLabel?.source ?? ""}`)
       .join("|");
     return { documents, version };
   })();
@@ -395,6 +402,37 @@ export async function getDocumentVersionInfo(
   };
 }
 
+// The client supplies only an event timestamp. Never accept a path to a recovery
+// copy from a client, or follow a sidecar/symlink out of this document's folder.
+export async function reviewOfficeConflict(root: string, file: string, at: number) {
+  const { absPath, relPath, ext } = await resolveDocPath(root, file);
+  const notice = (await store.readDocState(root, relPath)).lastStaleConflict;
+  if (!notice || notice.at !== at || ext !== "docx") throw new Error("Conflict changed");
+  const dir = path.join(await realpath(root), ".paseo-doc-editor", "conflicts", store.docKey(relPath));
+  const snapshot = await realpath(path.resolve(root, notice.snapshotPath));
+  if (path.dirname(snapshot) !== dir || !snapshot.endsWith("_stale_oo_" + path.basename(absPath))) {
+    throw new Error("Invalid conflict snapshot");
+  }
+  const st = await stat(absPath);
+  const version = makeFileVersion(st.size, st.mtimeMs);
+  const [disk, editor] = await Promise.all([absPath, snapshot].map(async p =>
+    parseOoxmlBuffer("docx", await readFile(p))));
+  const aligned = disk.blocks.length === editor.blocks.length && disk.blocks.every((b,i) => b.id === editor.blocks[i]!.id);
+  const protectedIds = new Set([...disk.trackedChanges, ...editor.trackedChanges,
+    ...disk.nativeComments, ...editor.nativeComments].map(c => c.blockId));
+  const rows = [];
+  for (const [i, b] of disk.blocks.entries()) {
+    const other = editor.blocks[i];
+    if (other && b.text !== other.text) {
+      const safe = aligned && !protectedIds.has(b.id) && !b.hasImage && !b.hasMath &&
+        !other.hasImage && !other.hasMath && b.text.length <= 5000 && other.text.length <= 5000;
+      rows.push({ blockId: b.id, disk: b.text.slice(0,5000), editor: other.text.slice(0,5000), safe });
+    }
+    if (rows.length === 30) break;
+  }
+  return { version, rows };
+}
+
 export async function editDocumentBlocks(input: {
   root: string;
   relPath: string;
@@ -415,9 +453,14 @@ export async function editDocumentBlocks(input: {
       `Only .docx, .pptx, and .html/.htm support lossless direct block editing (got .${ext}${isOfficeExt(ext) ? `; convert to .${targetExt} first` : ""}).`,
     );
   }
+  return withFileLock(absPath, () => editLocked(input, absPath, relPath, ext));
+}
+
+async function editLocked(input: Parameters<typeof editDocumentBlocks>[0], absPath: string, relPath: string,
+  ext: Parameters<typeof patchOoxmlBuffer>[0]): ReturnType<typeof editDocumentBlocks> {
   const stBefore = await stat(absPath);
   const curFileVer = makeFileVersion(stBefore.size, stBefore.mtimeMs);
-  if (input.expectedVersion && !input.expectedVersion.startsWith(curFileVer)) {
+  if (input.expectedVersion && input.expectedVersion.split("|")[0] !== curFileVer) {
     throw new Error("Document was modified externally on disk. Please refresh before saving.");
   }
 
@@ -431,6 +474,10 @@ export async function editDocumentBlocks(input: {
 
   if (input.autoBackup) {
     await store.backupDocument(input.root, absPath, relPath).catch(() => {});
+  }
+  const latest = await stat(absPath);
+  if (makeFileVersion(latest.size, latest.mtimeMs) !== curFileVer) {
+    throw new Error("Document changed while applying edits. Refresh before saving.");
   }
   await store.atomicWriteFile(absPath, nextBytes);
   const stAfter = await stat(absPath);
@@ -468,6 +515,7 @@ export async function editDocumentBlocks(input: {
     };
   });
   const lastAgentPatch: LastAgentPatch = {
+    baseVersion: curFileVer,
     version: nextVersion,
     at: Date.now(),
     patches: patchItems,
@@ -534,6 +582,7 @@ export async function prepareAgentFeedback(input: {
         ? state.userEdits.filter((e) => !e.acknowledged)
         : [];
 
+  const noteFiles = await prepareNoteFiles(input.root, store.docKey(relPath), annotations, input.locale);
   const targets = annotations.flatMap(a => (a.regions ?? []).map((area,i) => ({area,index:i+1,note:a.number})).filter(t => t.area.visual));
   const visuals = input.expectedVersion
     ? await buildVisuals(absPath, ext, input.expectedVersion, input.renderDpi ?? 150, targets)
@@ -551,6 +600,7 @@ export async function prepareAgentFeedback(input: {
   return {
     prompt,
     visuals,
+    ...(noteFiles.length ? { noteFiles } : {}),
     delivery: {
       notes: annotations.map(a => ({ id: a.id, revision: a.updatedAt ?? a.createdAt })),
       edits: chosenEdits.map(e => ({ id: e.id, revision: e.at })),

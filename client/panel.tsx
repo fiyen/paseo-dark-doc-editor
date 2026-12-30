@@ -1,7 +1,6 @@
 import {
   type PluginAgentPanelProps,
   type PluginClientContext,
-  useAgent,
   usePaseo,
   useRpc,
   useSettings,
@@ -19,6 +18,8 @@ import {
   deleteAnnotationRpc,
   dispatchBlockEditRpc,
   editBlockTextRpc,
+  reviewOfficeConflictRpc,
+  acknowledgeOfficePatchRpc,
   forceSaveOnlyofficeRpc,
   getDocumentRpc,
   getDocumentVersionRpc,
@@ -27,6 +28,10 @@ import {
   getPageImageRpc,
   getWorkspaceSessionRpc,
   listDocumentsRpc,
+  startLabelingRpc,
+  labelingProgressRpc,
+  downloadDocumentRpc,
+  setFileRoleRpc,
   prepareFeedbackRpc,
   confirmDeliveryRpc,
   captureReviewRpc,
@@ -52,7 +57,6 @@ const tabStateSchema = z.object({
 
 export function useDocEditorApi(
   workspaceId: string,
-  defaultAgentId?: string | null,
   openSettings?: () => void,
   openAgent?: (agentId: string) => void,
   locale: UiLocale = "en",
@@ -61,6 +65,10 @@ export function useDocEditorApi(
   const calls = {
     getEngineStatus: useRpc(getEngineStatusRpc),
     listDocuments: useRpc(listDocumentsRpc),
+    startLabeling: useRpc(startLabelingRpc),
+    labelingProgress: useRpc(labelingProgressRpc),
+    downloadDocument: useRpc(downloadDocumentRpc),
+    setFileRole: useRpc(setFileRoleRpc),
     getDocument: useRpc(getDocumentRpc),
     getDocumentVersion: useRpc(getDocumentVersionRpc),
     getPageImage: useRpc(getPageImageRpc),
@@ -79,6 +87,8 @@ export function useDocEditorApi(
     setNativeCommentsResolved: useRpc(setNativeCommentsResolvedRpc),
     clearAcknowledgedEdits: useRpc(clearAcknowledgedEditsRpc),
     clearResolvedAnnotations: useRpc(clearResolvedAnnotationsRpc),
+    reviewOfficeConflict: useRpc(reviewOfficeConflictRpc),
+    acknowledgeOfficePatch: useRpc(acknowledgeOfficePatchRpc),
     forceSaveOnlyoffice: useRpc(forceSaveOnlyofficeRpc),
     getFontSyncStatus: useRpc(getFontSyncStatusRpc),
     uploadFontFile: useRpc(uploadFontFileRpc),
@@ -86,13 +96,17 @@ export function useDocEditorApi(
     syncFonts: useRpc(syncFontsRpc),
   };
 
-  const latest = useRef({ calls, paseo, defaultAgentId, openSettings, openAgent, locale });
-  latest.current = { calls, paseo, defaultAgentId, openSettings, openAgent, locale };
+  const latest = useRef({ calls, paseo, openSettings, openAgent, locale });
+  latest.current = { calls, paseo, openSettings, openAgent, locale };
 
   return useMemo<DocEditorApi>(
     () => ({
       getEngineStatus: () => latest.current.calls.getEngineStatus({}),
       listDocuments: () => latest.current.calls.listDocuments({ workspaceId }),
+      startLabeling: (agentId, files) => latest.current.calls.startLabeling({ workspaceId, agentId, files }),
+      labelingProgress: (batchId) => latest.current.calls.labelingProgress({ workspaceId, batchId }),
+      readFileChunk: (relPath, offset, revision) => latest.current.calls.downloadDocument({ workspaceId, relPath, offset, revision }),
+      setFileRole: (relPath, role) => latest.current.calls.setFileRole({ workspaceId, relPath, role }),
       getDocument: (relPath, opts) =>
         latest.current.calls.getDocument({
           workspaceId,
@@ -132,6 +146,9 @@ export function useDocEditorApi(
       clearResolvedAnnotations: async (relPath) => {
         await latest.current.calls.clearResolvedAnnotations({ workspaceId, relPath });
       },
+      reviewOfficeConflict: (relPath, at) => latest.current.calls.reviewOfficeConflict({ workspaceId, relPath, at }),
+      acknowledgeOfficePatch: (relPath, sessionKey, version) =>
+        latest.current.calls.acknowledgeOfficePatch({ workspaceId, relPath, sessionKey, version }),
       forceSaveOnlyoffice: (relPath, sessionKey) =>
         latest.current.calls.forceSaveOnlyoffice({ workspaceId, relPath, sessionKey }),
       getFontSyncStatus: (relPath) =>
@@ -140,11 +157,11 @@ export function useDocEditorApi(
       uploadChatAttachment: (fileName, mimeType, base64) =>
         latest.current.calls.uploadChatAttachment({ workspaceId, fileName, mimeType, base64 }),
       syncFonts: () => latest.current.calls.syncFonts({}),
-      listAgents: () =>
+      listAgents: (preferredId) =>
         listWorkspaceAgents(
           latest.current.paseo,
           workspaceId,
-          latest.current.defaultAgentId,
+          preferredId,
           latest.current.locale,
         ),
       sendToAgent: async (text, targetAgentId, media) => {
@@ -154,7 +171,7 @@ export function useDocEditorApi(
         }
         await sendMessageToAgent(latest.current.paseo, recipient, text, media);
       },
-      openAgent: (targetId) => latest.current.openAgent?.(targetId),
+      openAgent: openAgent ? (targetId) => latest.current.openAgent?.(targetId) : undefined,
       openSettings: latest.current.openSettings,
     }),
     [workspaceId],
@@ -196,7 +213,6 @@ function DocEditorPanel({
   const settingsState = useSettings(editorSettings);
   const { locale } = usePluginI18n();
   const [tabState, setTabState] = useTabState(tab, tabStateSchema, { relPath: null });
-  const agentStatus = useAgent(agentId, (agent) => agent.status) ?? null;
 
   const { setTitle, setModified } = tab;
   const handleRef = useRef<DocEditorHandle | null>(null);
@@ -210,7 +226,6 @@ function DocEditorPanel({
 
   const api = useDocEditorApi(
     workspaceId,
-    agentId,
     () => {
       void client.openSettings?.(SETTINGS_ID);
     },
@@ -228,6 +243,7 @@ function DocEditorPanel({
   if (Platform.OS !== "web") {
     return (
       <NativeDocEditor
+        onOpenAgent={navigation?.openAgent ? id => navigation.openAgent({ agentId: id }) : undefined}
         theme={theme}
         layout={layout}
         workspaceId={workspaceId}
@@ -245,7 +261,6 @@ function DocEditorPanel({
       initialRelPath={initialPathRef.current}
       initialAgentId={agentId}
       initialDarkPaper={darkPaperDefault}
-      agentStatus={agentStatus}
       onHandle={(h) => {
         handleRef.current = h;
       }}
